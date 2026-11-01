@@ -15,7 +15,7 @@
 #
 # Anything yt-dlp prints to its own stdout (no-op normally with
 # quiet=True) is captured and dropped; warnings go to stderr where Node
-# forwards them to the main log.
+# forwards them to the main log (see _QuietLogger).
 
 import sys
 import os
@@ -34,9 +34,15 @@ sys.path.insert(0, ZIPAPP_PATH)
 import yt_dlp  # noqa: E402
 
 
-class _SilentLogger:
-    """yt-dlp logger that swallows everything. Forward to stderr only on
-    error so Node-side log shows actual failures."""
+class _QuietLogger:
+    """yt-dlp logger that drops debug/info. Warnings and errors go to
+    stderr, which Node forwards to main.log: they are the only trace of WHY
+    a resolve failed ("cookies are no longer valid", "n challenge solving
+    failed"). Each warning text is logged once per process, because some
+    repeat on every request."""
+
+    def __init__(self):
+        self._seen = set()
 
     def debug(self, msg):
         pass
@@ -45,7 +51,9 @@ class _SilentLogger:
         pass
 
     def warning(self, msg):
-        pass
+        if msg not in self._seen:
+            self._seen.add(msg)
+            sys.stderr.write(f"[yt-dlp] {msg}\n")
 
     def error(self, msg):
         sys.stderr.write(f"[yt-dlp] {msg}\n")
@@ -56,7 +64,7 @@ _BASE_OPTS = {
     "noplaylist": True,
     "quiet": True,
     "no_warnings": True,
-    "logger": _SilentLogger(),
+    "logger": _QuietLogger(),
     # YT Music client first, plain web as fallback — matches resolveAudio
     # in ytdlp.ts. Some Premium / region-fenced tracks come back "Video
     # unavailable" under the default web client but resolve cleanly via
@@ -67,6 +75,12 @@ _BASE_OPTS = {
 # YoutubeDL instances are expensive to construct (loading 1864 extractors,
 # spinning up the requests session, parsing cookies). Cache one per
 # (browser, denoPath) combination so subsequent resolves reuse it.
+#
+# The instance reads the browser's cookies once, at construction, and eCoda
+# can run for days. The browser rotates its YouTube session meanwhile, the
+# copy here goes stale, and from then on EVERY resolve fails with "Requested
+# format is not available" (logged out, no format passes). So _resolve drops
+# a reused instance on failure and retries once on a fresh one.
 _ydl_cache: dict = {}
 
 
@@ -87,12 +101,7 @@ def _get_ydl(browser: str | None, deno_path: str | None) -> yt_dlp.YoutubeDL:
     return ydl
 
 
-def _resolve(payload: dict) -> dict:
-    video_id = payload["videoId"]
-    browser = payload.get("browser")
-    deno_path = payload.get("denoPath")
-    ydl = _get_ydl(browser, deno_path)
-    url = f"https://music.youtube.com/watch?v={video_id}"
+def _extract(ydl: yt_dlp.YoutubeDL, url: str) -> dict:
     # extract_info with download=False returns the info dict for the
     # selected format (because we set format='bestaudio'). info['url']
     # is the playable stream URL with n-sig solved.
@@ -111,6 +120,26 @@ def _resolve(payload: dict) -> dict:
         "ext": info.get("ext") or "",
         "url": stream_url,
     }
+
+
+def _resolve(payload: dict) -> dict:
+    video_id = payload["videoId"]
+    browser = payload.get("browser")
+    deno_path = payload.get("denoPath")
+    url = f"https://music.youtube.com/watch?v={video_id}"
+    key = (browser, deno_path)
+    reused = key in _ydl_cache
+    try:
+        return _extract(_get_ydl(browser, deno_path), url)
+    except Exception as err:  # noqa: BLE001
+        # A freshly built instance already has current cookies, so retrying
+        # would only repeat the same failure. The cost for a track that is
+        # really unavailable is one rebuild (~3s) per click.
+        if not reused:
+            raise
+        sys.stderr.write(f"[yt-dlp-daemon] {video_id} failed, re-reading cookies and retrying: {err}\n")
+        _ydl_cache.pop(key, None)
+        return _extract(_get_ydl(browser, deno_path), url)
 
 
 def _write(obj: dict) -> None:
