@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { Readable } from 'node:stream'
 import icon from '../../resources/icon.png?asset'
 import {
+  checkBrowserLogin,
   verifyBrowserLogin,
   startYtdlpDaemon,
   stopYtdlpDaemon,
@@ -645,13 +646,22 @@ app.whenReady().then(async () => {
     // database" — tell the renderer to ask for the permission instead of
     // claiming the user isn't signed in. Must run before ytdlpBrowserArg,
     // which for Firefox forks reads the same dir and returns null on EPERM.
+    const myEpoch = ++authEpoch
+    connectsInFlight++
+    try {
+    // A refresh still running for the previous account would write its
+    // cookies over this one's: give it a moment to finish (it sees the new
+    // epoch and discards its result either way).
+    await waitForReconnect()
     if (checkBrowserAccess(browser) === 'denied') {
       console.warn(`[auth:connect] no access to ${browser} data — Full Disk Access needed`)
       return 'needs-access'
     }
     const arg = ytdlpBrowserArg(browser)
     if (!arg) return false
-    const ok = await verifyBrowserLogin(arg)
+    const ok = await verifyBrowserLogin(arg, () => myEpoch === authEpoch)
+    // Overtaken by another Connect or a Disconnect: that one wins.
+    if (myEpoch !== authEpoch) return false
     if (ok) {
       needsAccessBrowser = null
       markSessionHealthy()
@@ -668,8 +678,16 @@ app.whenReady().then(async () => {
         .catch((err) => console.warn('[auth:connect] post-import flow failed:', err))
     }
     return ok
+    } finally {
+      connectsInFlight--
+    }
   })
   ipcMain.handle('auth:disconnect', async () => {
+    ++authEpoch
+    // A refresh in flight would re-import the old cookies after the wipe
+    // below: give it a moment (it sees the new epoch and discards them
+    // anyway), but never let Disconnect hang on a slow browser read.
+    await waitForReconnect()
     await disconnect()
     // No session, so nothing is "expired" any more: no stale banner.
     markSessionHealthy()
@@ -836,11 +854,11 @@ app.whenReady().then(async () => {
     const opts = parseResolveOptions(rawOpts)
     const browser = await getBrowser()
     if (!browser) {
-      throw new CodedError('auth', 'no browser connected')
+      throw new CodedError('not-connected', 'no browser connected')
     }
     const arg = ytdlpBrowserArg(browser)
     if (!arg) {
-      throw new CodedError('auth', 'cookies path unresolved')
+      throw new CodedError('not-connected', 'cookies path unresolved')
     }
     // Dev-only failure injection for testing the renderer's recovery:
     // ECODA_DEBUG_FAIL_IDS=id1,id2 npm run dev
@@ -1235,6 +1253,24 @@ async function silentReconnect(): Promise<void> {
 // harvestTokens: those wait on the auth gate and the session refresh, which
 // in turn wait on this.
 let reconnectInflight: Promise<RefreshOutcome> | null = null
+// Bumped by auth:connect and auth:disconnect. A refresh that started under
+// an older epoch drops its result instead of importing the old account.
+let authEpoch = 0
+// Connects running right now. A refresh started meanwhile would read the
+// previous browser's cookies and could overwrite the new ones.
+let connectsInFlight = 0
+
+// Waits for an in-flight refresh, at most a few seconds.
+function waitForReconnect(maxMs = 3000): Promise<void> {
+  if (!reconnectInflight) return Promise.resolve()
+  return Promise.race([
+    reconnectInflight.then(
+      () => undefined,
+      () => undefined
+    ),
+    new Promise<void>((resolve) => setTimeout(resolve, maxMs))
+  ])
+}
 function reconnectSession(reason: 'startup' | 'auth-error'): Promise<RefreshOutcome> {
   if (reconnectInflight) return reconnectInflight
   const p = doReconnectSession(reason).finally(() => {
@@ -1246,6 +1282,8 @@ function reconnectSession(reason: 'startup' | 'auth-error'): Promise<RefreshOutc
 
 async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<RefreshOutcome> {
   const tag = reason === 'startup' ? '[startup-reconnect]' : '[session-refresh]'
+  const epoch = authEpoch
+  if (connectsInFlight > 0) return 'error'
   const browser = await getBrowser()
   if (!browser) return 'no-browser'
   // macOS: no Full Disk Access → the cookie read can't succeed. Say so
@@ -1275,8 +1313,20 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
   console.log(`${tag} refreshing cookies for`, browser)
   const t0 = Date.now()
   try {
-    const ok = await verifyBrowserLogin(arg)
-    if (!ok) {
+    const check = await checkBrowserLogin(arg, () => epoch === authEpoch)
+    if (epoch !== authEpoch) {
+      console.warn(`${tag} superseded by connect/disconnect; result dropped`)
+      return 'error'
+    }
+    if (check === 'read-failed') {
+      // Locked cookie DB, decryption error, network, bot check: not proof
+      // of a logout, so no "session expired" banner.
+      console.warn(
+        `${tag} could not read ${browser} cookies in ${Date.now() - t0}ms (locked / decrypt / network)`
+      )
+      return 'error'
+    }
+    if (check !== 'ok') {
       console.warn(
         `${tag} verifyBrowserLogin failed in ${Date.now() - t0}ms — cookies may have expired in the browser; user will need to Disconnect+Connect`
       )
@@ -1288,6 +1338,10 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
       await importCookiesToMusicSession()
     } catch (err) {
       console.warn(`${tag} importCookiesToMusicSession failed:`, err)
+    }
+    if (epoch !== authEpoch) {
+      console.warn(`${tag} superseded by connect/disconnect; result dropped`)
+      return 'error'
     }
     markSessionHealthy()
     console.log(`${tag} done in ${Date.now() - t0}ms`)

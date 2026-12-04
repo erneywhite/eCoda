@@ -54,19 +54,36 @@ export const ERROR_KINDS: readonly ErrorKind[] = [
 ]
 
 const IPC_WRAPPER = /^Error invoking remote method '[^']*':\s*/
-const ERROR_PREFIX = /^(Error|TypeError):\s*/
+// Electron's IPC rejection carries error.toString(), so the class name
+// comes through as written in main ('CodedError: …').
+const ERROR_PREFIX = /^\w*Error:\s*/
 // Main tags its rejections with a machine-readable code. Electron puts its
 // own prefix in front, so the tag is searched, not anchored.
 const ECODA_CODE = /ECODA_ERR:([a-z-]+):/
-const ECODA_PREFIX = /^ECODA_ERR:[a-z-]+:\s*/
+const ECODA_PREFIX = /ECODA_ERR:[a-z-]+:\s*/
 
+// Codes without an entry here ('http', 'invalid', 'unknown') fall through
+// to the text rules.
 const CODE_KINDS: Record<string, ErrorKind> = {
+  'not-connected': 'notConnected',
+  'rate-limited': 'rateLimited',
   auth: 'auth',
   network: 'offline',
   timeout: 'timeout',
   unavailable: 'unavailable',
   resolve: 'noAudio'
 }
+
+// Checked before the code: main codes these texts with a broader code
+// ('auth' for a missing browser or a bot check, 'http'/'resolve' for a 429).
+const OVERRIDES: [ErrorKind, RegExp][] = [
+  [
+    'notConnected',
+    /No browser connected|cookies path unresolved|Could not resolve cookies|No SAPISID cookie|no-sapisid/i
+  ],
+  ['noAudio', /not a bot/i],
+  ['rateLimited', /HTTP Error 429|HTTP 429|Too Many Requests/i]
+]
 
 // First match wins.
 const RULES: [ErrorKind, RegExp][] = [
@@ -113,8 +130,10 @@ export function rawErrorText(e: unknown): string {
 
 export function classifyError(raw: string, opts?: { online?: boolean }): ErrorKind {
   if (opts?.online === false) return 'offline'
+  for (const [kind, re] of OVERRIDES) if (re.test(raw)) return kind
   const code = ECODA_CODE.exec(raw)
-  if (code) return CODE_KINDS[code[1]] ?? 'unknown'
+  const mapped = code && Object.hasOwn(CODE_KINDS, code[1]) ? CODE_KINDS[code[1]] : undefined
+  if (mapped) return mapped
   for (const [kind, re] of RULES) if (re.test(raw)) return kind
   return 'unknown'
 }

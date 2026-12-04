@@ -13,6 +13,7 @@ import {
   rawErrorText
 } from '../src/renderer/src/lib/human-error.ts'
 import {
+  activatesSpan,
   modHotkeysAllowed,
   plainArrowsSeek,
   spaceTogglesPlay,
@@ -75,7 +76,28 @@ const kindOf = (msg, opts) => humanizeError(msg, 'playback', opts).kind
   assert.equal(net.kind, 'offline')
   assert.equal(net.raw, 'getaddrinfo failed')
   assert.equal(kindOf('ECODA_ERR:resolve: Requested format is not available'), 'noAudio')
-  assert.equal(kindOf('ECODA_ERR:http: HTTP 403'), 'unknown')
+  // Codes without a kind of their own fall through to the text rules.
+  assert.equal(kindOf('ECODA_ERR:http: HTTP 403'), 'auth')
+  assert.equal(kindOf('ECODA_ERR:http: /browse: HTTP 429 Too Many Requests'), 'rateLimited')
+  assert.equal(kindOf('ECODA_ERR:http: HTTP 500 x'), 'unknown')
+  assert.equal(kindOf('ECODA_ERR:unknown: This playlist is private'), 'unavailable')
+  assert.equal(kindOf('ECODA_ERR:constructor: x'), 'unknown')
+  // Specific texts win over a broader code.
+  assert.equal(kindOf('ECODA_ERR:auth: no browser connected'), 'notConnected')
+  assert.equal(kindOf('ECODA_ERR:auth: cookies path unresolved'), 'notConnected')
+  assert.equal(kindOf('ECODA_ERR:auth: no-sapisid'), 'notConnected')
+  assert.equal(kindOf('ECODA_ERR:not-connected: no browser'), 'notConnected')
+  assert.equal(kindOf('ECODA_ERR:auth: Sign in to confirm you’re not a bot'), 'noAudio')
+  assert.equal(kindOf('ECODA_ERR:resolve: HTTP Error 429: Too Many Requests'), 'rateLimited')
+  assert.equal(kindOf('ECODA_ERR:auth: proxy-not-logged-in'), 'auth')
+  // The real wire shape: Electron sends error.toString(), class name included.
+  const wire = humanizeError(
+    new Error("Error invoking remote method 'metadata:home': CodedError: ECODA_ERR:http: browse: HTTP 500"),
+    'home'
+  )
+  assert.equal(wire.kind, 'unknown')
+  assert.equal(wire.raw, 'browse: HTTP 500')
+  assert.equal(wire.detail, 'browse: HTTP 500')
   assert.equal(kindOf('ECODA_ERR:auth: rejected'), 'auth')
   assert.equal(kindOf('ECODA_ERR:timeout: slow'), 'timeout')
   assert.equal(kindOf('ECODA_ERR:unavailable: gone'), 'unavailable')
@@ -119,6 +141,12 @@ const kindOf = (msg, opts) => humanizeError(msg, 'playback', opts).kind
 
   const div = info({ tag: 'DIV', focusFromPointer: false })
   assert.equal(spaceTogglesPlay(div), true)
+  // role=button/link spans: Enter always, Space only after keyboard focus.
+  assert.equal(activatesSpan('Enter', true), true)
+  assert.equal(activatesSpan('Enter', false), true)
+  assert.equal(activatesSpan(' ', false), true)
+  assert.equal(activatesSpan(' ', true), false)
+  assert.equal(activatesSpan('a', false), false)
   assert.equal(plainArrowsSeek(div), true)
   assert.equal(targetKind(info({ role: 'slider' })), 'range')
   assert.equal(targetKind(info({ role: 'menuitem' })), 'control')

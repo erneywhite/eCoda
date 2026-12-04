@@ -6,7 +6,13 @@ import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { getCookiesFilePath } from './auth'
 import { NETSCAPE_HEADER, promoteCookieDump } from './cookie-file'
 import { YtdlpDaemon, YtdlpDaemonPool } from './ytdlp-daemon'
-import { CodedError, classifyYtdlpError, isCoded } from './errors'
+import {
+  CodedError,
+  classifyLoginFailure,
+  classifyYtdlpError,
+  isCoded,
+  type LoginCheck
+} from './errors'
 import {
   checkYtdlpUpdateAfterFailure,
   getActiveYtdlpPath,
@@ -260,6 +266,11 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
       if ((err as { transport?: boolean }).transport !== true) {
         throw new CodedError(classifyYtdlpError(msg), msg)
       }
+      // A hung daemon almost always means a stalled network: a fresh spawn
+      // would wait on it for another 60 s. Report the timeout instead.
+      if ((err as { timedOut?: boolean }).timedOut === true) {
+        throw new CodedError('timeout', msg)
+      }
       console.warn('[ytdlp] daemon transport error, falling back to per-call spawn:', msg)
     }
   }
@@ -319,7 +330,24 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
 // user's private "Liked videos" playlist (LL), which requires authentication.
 // Side effect: refreshes the cookies file the library session and
 // youtubei.js read (YouTube/Google cookies only, see cookie-file.ts).
-export async function verifyBrowserLogin(browser: string): Promise<boolean> {
+//
+// `stillCurrent` is asked right before the cookies file is replaced: a
+// check overtaken by Connect/Disconnect must not write the old account's
+// cookies back.
+export async function verifyBrowserLogin(
+  browser: string,
+  stillCurrent: () => boolean = () => true
+): Promise<boolean> {
+  return (await checkBrowserLogin(browser, stillCurrent)) === 'ok'
+}
+
+// Same check with the reason for a failure: 'read-failed' (cookie DB
+// locked, decryption error, network, bot check) says nothing about the
+// login, only 'not-logged-in' does.
+export async function checkBrowserLogin(
+  browser: string,
+  stillCurrent: () => boolean = () => true
+): Promise<LoginCheck> {
   const cookieFile = getCookiesFilePath()
   // yt-dlp dumps the browser's WHOLE jar, so it writes to a scratch file
   // that is filtered and deleted below. The scratch file starts empty: with
@@ -332,7 +360,7 @@ export async function verifyBrowserLogin(browser: string): Promise<boolean> {
     writeFileSync(dumpFile, NETSCAPE_HEADER, { encoding: 'utf-8', mode: 0o600 })
   } catch (err) {
     console.warn('[verifyBrowserLogin] could not create the scratch cookies file:', err)
-    return false
+    return 'read-failed'
   }
   try {
     const [cmd, args] = ytdlpInvocation([
@@ -348,23 +376,28 @@ export async function verifyBrowserLogin(browser: string): Promise<boolean> {
       'https://www.youtube.com/playlist?list=LL'
     ])
     await run(cmd, args, { maxBuffer: 10 * 1024 * 1024, env: ytdlpEnv })
+    if (!stillCurrent()) {
+      console.warn('[verifyBrowserLogin] superseded by connect/disconnect; cookies not saved')
+      return 'read-failed'
+    }
     const { kept, dropped } = promoteCookieDump(dumpFile, cookieFile)
     console.log(`[verifyBrowserLogin] kept ${kept} YouTube/Google cookies, discarded ${dropped} others`)
-    return true
+    return 'ok'
   } catch (err) {
     // Surface the actual yt-dlp stderr so we can tell whether the failure
     // is "Firefox profile is locked, close the browser", "no YouTube login
     // in this browser", or something else. Otherwise the user just sees a
     // generic "not signed in" UI message and has nothing to act on.
     const e = err as { stderr?: string; stdout?: string; message?: string }
-    const detail = (e.stderr ?? e.stdout ?? e.message ?? '')
-      .toString()
+    const full = (e.stderr ?? e.stdout ?? e.message ?? '').toString()
+    const detail = full
       .split(/\r?\n/)
       .filter((l) => l.trim())
       .slice(-5)
       .join('\n')
-    console.warn(`[verifyBrowserLogin] yt-dlp failed for browser=${browser}:\n${detail}`)
-    return false
+    const result = classifyLoginFailure(`${full}\n${e.message ?? ''}`)
+    console.warn(`[verifyBrowserLogin] yt-dlp failed for browser=${browser} (${result}):\n${detail}`)
+    return result
   } finally {
     rmSync(dumpFile, { force: true })
   }

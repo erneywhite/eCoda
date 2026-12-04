@@ -86,14 +86,23 @@ export function locateCursor<T extends OrderRow>(
   return { index: Math.min(Math.max(cursor.index, 0), list.length), exact: false }
 }
 
+// `currentId` is the video id of the row the cursor points at. When the key
+// is not in the list (a cursor restored from a session keeps a plain video
+// id, the live rows carry setVideoIds), the cursor is re-keyed to the row
+// with that id nearest the old index, as cursorFor does.
 export function rebaseCursor<T extends OrderRow>(
   list: readonly T[],
-  cursor: ListCursor | null
+  cursor: ListCursor | null,
+  currentId?: string
 ): ListCursor | null {
   if (!cursor) return null
   const loc = locateCursor(list, cursor)
-  if (!loc.exact) return cursor
-  return { key: cursor.key, index: loc.index }
+  if (loc.exact) return { key: cursor.key, index: loc.index }
+  if (currentId !== undefined) {
+    const i = nearest(list, cursor.index, (r) => r.id === currentId)
+    if (i >= 0) return { key: rowKeyOf(list[i]), index: i }
+  }
+  return cursor
 }
 
 export function pickShuffleIndex<T extends OrderRow>(

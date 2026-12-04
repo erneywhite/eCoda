@@ -129,7 +129,56 @@ try {
     )
     assert.ok(err instanceof DaemonTransportError)
     assert.match(err.message, /timed out/)
+    assert.equal(err.timedOut, true, 'a timeout is marked, so no slow spawn fallback')
+    // Retired at once: no routing to the killed worker before its 'exit'.
+    assert.equal(d.available(), false)
     d.stop()
+  }
+
+  // Other transport errors are not marked as timeouts.
+  {
+    const { d } = make('crash', { backoff: () => 5000 })
+    const err = await d.resolve('abc', 'f', 'd').then(
+      () => null,
+      (e) => e
+    )
+    assert.equal(err?.transport, true)
+    assert.equal(err?.timedOut, false)
+    d.stop()
+  }
+
+  // Queue time does not count: three 150 ms requests in a row all finish
+  // under a 250 ms timeout, although the last one waits ~450 ms in total.
+  {
+    const { d } = make('slow', { timeoutMs: 250, backoff: () => 5000 })
+    const res = await Promise.all([
+      d.resolve('aaa', 'f', 'd'),
+      d.resolve('bbb', 'f', 'd'),
+      d.resolve('ccc', 'f', 'd')
+    ])
+    assert.deepEqual(
+      res.map((r) => r.url),
+      ['u-aaa', 'u-bbb', 'u-ccc']
+    )
+    assert.equal(d.available(), true)
+    d.stop()
+  }
+
+  // Pool: right after a timeout the next request goes to the healthy daemon.
+  {
+    const modes = ['hang', 'ok']
+    const pool = new YtdlpDaemonPool(2, () =>
+      make(modes.shift(), { timeoutMs: 200, backoff: () => 5000 }).d
+    )
+    pool.start()
+    const err = await pool.resolve('aaa', 'f', 'd').then(
+      () => null,
+      (e) => e
+    )
+    assert.equal(err?.timedOut, true)
+    const r = await pool.resolve('bbb', 'f', 'd')
+    assert.equal(r.url, 'u-bbb')
+    pool.stop()
   }
 
   // Pool: works with healthy daemons, rejects when all are broken.

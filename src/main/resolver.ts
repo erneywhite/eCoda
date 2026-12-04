@@ -33,6 +33,9 @@ const inflight = new Map<string, Inflight>()
 // Bumped on disconnect. A resolve that started under the old session must
 // not repopulate the cache with that account's URL when it lands later.
 let generation = 0
+// Bumped on sleep/resume. A resolve that was in flight across the sleep may
+// return a URL bound to the old IP: it goes back to its caller, not the cache.
+let cacheEpoch = 0
 
 let prefetchQueue: { videoId: string; browser: string }[] = []
 let prefetchWorking = false
@@ -85,12 +88,13 @@ export async function resolveCached(
 
   const t0 = Date.now()
   const gen = generation
+  const epoch = cacheEpoch
   const promise: Promise<ResolvedAudioIpc> = (async (): Promise<ResolvedAudioIpc> => {
     const result = await resolveAudio(videoId, browser)
-    if (gen === generation) {
+    if (gen === generation && epoch === cacheEpoch) {
       cache.set(videoId, result)
     } else {
-      console.log(`[resolver] session changed during resolve of ${videoId}, not caching`)
+      console.log(`[resolver] session or network changed during resolve of ${videoId}, not caching`)
     }
     console.log(
       `[resolver] yt-dlp ${videoId} in ${Date.now() - t0}ms${opts.fresh ? ' (fresh)' : ''}`
@@ -147,12 +151,15 @@ export function clearResolverCache(): void {
   prefetchQueue = []
 }
 
-// Drops cached URLs but keeps in-flight resolves (same session). Used after
-// sleep/resume: the IP has likely changed and googlevideo URLs are bound to
-// it via ip=.
+// Drops cached URLs after sleep/resume: the IP has likely changed and
+// googlevideo URLs are bound to it via ip=. Resolves still in flight return
+// to their callers but are not cached, and later callers start a new resolve
+// instead of joining one from before the sleep.
 export function dropResolverEntries(): void {
   const n = cache.size
+  cacheEpoch++
   cache.clear()
+  inflight.clear()
   prefetchQueue = []
   console.log(`[resolver] dropped ${n} cached stream URL(s)`)
 }

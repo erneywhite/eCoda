@@ -60,3 +60,11 @@ export function plainArrowsSeek(i: KeyTargetInfo): boolean {
 export function modHotkeysAllowed(i: KeyTargetInfo): boolean {
   return targetKind(i) !== 'text'
 }
+
+// Keyboard activation for a role="button"/"link" span. Space activates it
+// only when it was reached with the keyboard; after a click, Space is left
+// to the window handler, which toggles playback (same rule as native
+// buttons under spaceTogglesPlay).
+export function activatesSpan(key: string, focusFromPointer: boolean): boolean {
+  return key === 'Enter' || (key === ' ' && !focusFromPointer)
+}

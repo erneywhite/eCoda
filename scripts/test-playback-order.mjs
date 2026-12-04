@@ -173,6 +173,23 @@ const next = (list, cursor, extra = {}) =>
   assert.deepEqual(rebaseCursor([C, A, B], cur('A', 0)), cur('A', 1))
   assert.deepEqual(rebaseCursor([A, C], cur('B', 1)), cur('B', 1))
   assert.equal(rebaseCursor([A], null), null)
+  // A restored cursor keyed by a plain video id, live rows with setVideoIds:
+  // the id fallback re-keys it, so Next moves to the following row.
+  const live = [
+    { id: 'X', setVideoId: 'sx' },
+    { id: 'A', setVideoId: 'sa' },
+    { id: 'Y', setVideoId: 'sy' }
+  ]
+  const restored = cur('A', 1)
+  assert.deepEqual(rebaseCursor(live, restored), restored)
+  const healed = rebaseCursor(live, restored, 'A')
+  assert.deepEqual(healed, cur('sa', 1))
+  assert.equal(next(live, healed, { currentId: 'A' }).track, live[2])
+  // Nearest matching row to the old index wins among duplicates.
+  const dupLive = [{ id: 'A', setVideoId: 'd0' }, B, C, { id: 'A', setVideoId: 'd3' }]
+  assert.deepEqual(rebaseCursor(dupLive, cur('A', 3), 'A'), cur('d3', 3))
+  // No row with that id: the cursor is kept.
+  assert.deepEqual(rebaseCursor([B, C], cur('A', 1), 'A'), cur('A', 1))
 }
 
 console.log('playback-order: all tests passed')

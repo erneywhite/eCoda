@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import {
   CodedError,
+  classifyLoginFailure,
   classifyYtdlpError,
   codeFromUnknown,
   isCoded,
@@ -17,7 +18,17 @@ assert.equal(classifyYtdlpError('ERROR: [youtube] abc: Private video. Sign in if
 assert.equal(classifyYtdlpError('This video has been removed by the uploader'), 'unavailable')
 assert.equal(classifyYtdlpError('Video is not available in your country'), 'unavailable')
 assert.equal(classifyYtdlpError('ERROR: [youtube] abc: Requested format is not available'), 'resolve')
-assert.equal(classifyYtdlpError("Sign in to confirm you're not a bot"), 'auth')
+// A bot check is not a sign-in problem.
+assert.equal(classifyYtdlpError("Sign in to confirm you're not a bot"), 'resolve')
+assert.equal(classifyYtdlpError('Sign in to confirm your age'), 'auth')
+// YouTube's temporary throttling is worded as "Video unavailable".
+assert.equal(
+  classifyYtdlpError(
+    "ERROR: [youtube] abc: Video unavailable. This content isn't available, try again later."
+  ),
+  'rate-limited'
+)
+assert.equal(classifyYtdlpError('HTTP Error 429: Too Many Requests'), 'rate-limited')
 assert.equal(classifyYtdlpError('The provided YouTube account cookies are no longer valid'), 'auth')
 assert.equal(classifyYtdlpError('Login required'), 'auth')
 assert.equal(
@@ -31,8 +42,41 @@ assert.equal(classifyYtdlpError('Read timed out.'), 'timeout')
 assert.equal(classifyYtdlpError('weird'), 'resolve')
 assert.equal(classifyYtdlpError(''), 'resolve')
 
+// Login check failures: only a real logout is 'not-logged-in'.
+assert.equal(
+  classifyLoginFailure('ERROR: Could not copy Chrome cookie database. See https://...'),
+  'read-failed'
+)
+assert.equal(classifyLoginFailure('sqlite3.OperationalError: database is locked'), 'read-failed')
+assert.equal(classifyLoginFailure('ERROR: Failed to decrypt with DPAPI'), 'read-failed')
+assert.equal(
+  classifyLoginFailure(
+    'ERROR: [youtube:tab] LL: Unable to download API page: <urlopen error [Errno 11001] getaddrinfo failed>'
+  ),
+  'read-failed'
+)
+assert.equal(
+  classifyLoginFailure("ERROR: [youtube] Sign in to confirm you're not a bot"),
+  'read-failed'
+)
+assert.equal(
+  classifyLoginFailure('ERROR: [youtube:tab] LL: The playlist does not exist.'),
+  'not-logged-in'
+)
+assert.equal(
+  classifyLoginFailure('ERROR: [youtube:tab] LL: This playlist is private'),
+  'not-logged-in'
+)
+assert.equal(classifyLoginFailure(''), 'not-logged-in')
+
+// New codes are recognised.
+assert.equal(isCoded({ code: 'not-connected' }), true)
+assert.equal(isCoded({ code: 'rate-limited' }), true)
+
 // The code survives in the message, also behind Electron's IPC prefix.
 const ce = new CodedError('auth', 'x')
+// Electron rejects with error.toString(): it must read "Error: ECODA_ERR:...".
+assert.equal(ce.toString(), 'Error: ECODA_ERR:auth: x')
 assert.equal(ce.code, 'auth')
 assert.ok(ce instanceof Error)
 assert.equal(RE.exec(ce.message)?.[1], 'auth')

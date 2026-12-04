@@ -35,6 +35,7 @@
   import { createLatest } from './lib/latest'
   import { errorKeys, humanizeError, type ErrorContext, type HumanError } from './lib/human-error'
   import {
+    activatesSpan,
     modHotkeysAllowed,
     plainArrowsSeek,
     spaceTogglesPlay,
@@ -1049,6 +1050,10 @@
   type RequestKind = 'user' | 'auto' | 'crossfade' | 'recover'
   type PlayOrigin = 'user' | 'queue' | 'next' | 'prev' | 'auto' | 'crossfade'
   let playGen = 0
+  // Bumped only by user requests (and disconnect): autoplay after a list
+  // load yields to the user's own clicks, not to auto-advance, crossfade
+  // or recovery requests.
+  let userPlayGen = 0
   let pending: { gen: number; kind: RequestKind; trackId: string } | null = null
   // Generation of the track now in `playing`, and the one whose playback
   // was confirmed (CONFIRM_PLAY_SECONDS of real progress).
@@ -1062,6 +1067,9 @@
   let failedKeys = new Set<string>()
   let failStreak = 0
   let recovery: RecoveryState | null = null
+  // committedGen of the last track given up on. The error event and the
+  // play() rejection report the same failure; only the first one counts.
+  let gaveUpForGen = 0
   // The user wants sound: set by every play call, cleared by a user pause.
   // Errors and stalls don't clear it, so recovery knows whether to resume.
   let playIntent = false
@@ -1092,6 +1100,7 @@
 
   function beginRequest(kind: RequestKind, trackId: string): number {
     const gen = ++playGen
+    if (kind === 'user') userPlayGen++
     pending = { gen, kind, trackId }
     resolvingId = kind === 'user' ? trackId : null
     return gen
@@ -1540,12 +1549,7 @@
       stallTimer = null
       const cur = key === 'a' ? audioElA : audioElB
       if (key !== activeAudioKey || !cur || cur.paused || cur.readyState >= 3) return
-      if (navigator.onLine === false) {
-        // Offline: no attempt is spent; the window 'online' listener resumes.
-        console.warn('[audio] stalled while offline, waiting for the network')
-        recoverWhenOnline = true
-        return
-      }
+      // Offline is handled inside: no attempt is spent.
       handleMediaFailure('stall')
     }, STALL_TIMEOUT_MS)
   }
@@ -1874,10 +1878,19 @@
     }
     const el = audioEl
     if (!el) return
+    // An explicit Play may retry a track that was given up on while paused.
+    gaveUpForGen = 0
     // A URL about to expire (a long pause in the tray) is re-resolved up
     // front instead of waiting for a 403.
     if (playing.expiresAt && playing.expiresAt - Date.now() < EXPIRY_MARGIN_MS && !pending) {
       playIntent = true
+      // Offline a re-resolve can't work: the buffered data plays, and a
+      // failure of the old URL is deferred until the network returns.
+      if (navigator.onLine === false) {
+        recoverWhenOnline = true
+        safePlay(el)
+        return
+      }
       void recoverActive('expired')
       return
     }
@@ -2316,9 +2329,22 @@
     likedMusicIds = new Set(tracks.filter((t) => !t.unavailable).map((t) => t.id))
   }
 
+  // Bumped whenever the account may have changed (connect, disconnect,
+  // auth refresh): account-bound caches are dropped and a response that
+  // started before the change is ignored.
+  let accountGen = 0
+  function resetAccountCaches(): void {
+    accountGen++
+    likeOverrides = new Map()
+    likedMusicIds = new Set()
+    addablePlaylistsCache = null
+  }
+
   async function loadLikedMusicIds(): Promise<void> {
+    const gen = accountGen
     try {
       const data = await window.api.metadata.playlist('VLLM')
+      if (gen !== accountGen) return
       rememberLikedMusic(data.tracks)
     } catch (err) {
       console.warn('[likes] Liked Music prefetch failed:', err)
@@ -2413,9 +2439,10 @@
       if (addModal && addModal.track.id === track.id) addModal = { ...addModal, recent }
     })
     if (addablePlaylistsCache == null) {
+      const gen = accountGen
       try {
         const playlists = await window.api.playlist.addable()
-        addablePlaylistsCache = playlists
+        if (gen === accountGen) addablePlaylistsCache = playlists
         // Guard against the user having closed/reopened the modal meanwhile.
         if (addModal && addModal.track.id === track.id) {
           addModal = { ...addModal, playlists, loading: false }
@@ -2646,28 +2673,45 @@
       // only the auth-bound caches go.
       if (info.reason === 'auth-error') {
         console.log('[renderer] auth refreshed after an auth error')
-        addablePlaylistsCache = null
+        // The refreshed cookies may belong to another account.
+        resetAccountCaches()
         void loadLikedMusicIds()
         return
       }
       console.log('[renderer] auth refreshed — re-fetching current view')
-      // Any load still in flight carries pre-refresh (often empty) data.
-      resetLoaders()
+      // A load still in flight carries pre-refresh (often empty) data, but
+      // only the loaders re-run below are invalidated: search is public
+      // data, and an in-flight radio, Downloaded or pinned hover-play load
+      // would otherwise be dropped and never re-run.
+      homeLoad.invalidate()
+      libraryLoad.invalidate()
+      artistLoad.invalidate()
+      homeLoading = false
+      libraryLoading = false
+      artistLoading = false
       homeSections = null
       libraryPlaylists = null
       pinnedPlaylists = []
-      // Drop the editable-playlist cache so the add-to-playlist modal re-
-      // fetches against the refreshed session next time it's opened.
-      addablePlaylistsCache = null
+      // Drop the like state and the editable-playlist cache: the refreshed
+      // session may be another account.
+      resetAccountCaches()
       void loadPinned()
       void loadLikedMusicIds()
       if (view === 'home') void loadHome({ force: true })
       else if (view === 'library') void loadLibraryData({ force: true })
       else if (view === 'artist' && openArtistId) void loadArtistData(openArtistId)
       // Radio is skipped (a reload would re-run the seed autoplay), and
-      // Downloaded is local data.
-      if (openPlaylistId && !isRadioId(openPlaylistId) && !isDownloadedId(openPlaylistId)) {
+      // Downloaded is local data. A playlist load still in flight is left
+      // to finish (main holds InnerTube calls until the startup reconnect
+      // is done), so a pinned hover-play started meanwhile still plays.
+      if (
+        openPlaylistId &&
+        !playlistLoading &&
+        !isRadioId(openPlaylistId) &&
+        !isDownloadedId(openPlaylistId)
+      ) {
         const id = openPlaylistId
+        playlistLoad.invalidate()
         playlistView = null
         openPlaylistId = null
         // Elsewhere it reloads on the next visit.
@@ -2687,7 +2731,10 @@
       if (!recoverWhenOnline || pending) return
       recoverWhenOnline = false
       const el = audioEl
-      if (!playing?.streamUrl || !el || el.readyState >= 3) return
+      if (!playing?.streamUrl || !el) return
+      // An element in an error state keeps its readyState: it still needs
+      // a fresh URL.
+      if (el.readyState >= 3 && !el.error) return
       void recoverActive('online')
     }
     window.addEventListener('online', onOnline)
@@ -2980,6 +3027,7 @@
       } else if (ok) {
         connectedBrowser = browser.id
         authExpired = null
+        resetAccountCaches()
         void loadPinned()
         void loadLikedMusicIds()
         void loadHome()
@@ -2995,6 +3043,7 @@
     await window.api.auth.disconnect()
     // A response landing after this must not repopulate the views.
     resetLoaders()
+    resetAccountCaches()
     connectedBrowser = null
     authExpired = null
     homeSections = null
@@ -3007,6 +3056,7 @@
     artistError = null
     // Any request still in flight is stale from here on.
     playGen++
+    userPlayGen++
     pending = null
     resolvingId = null
     failedKeys = new Set()
@@ -3255,7 +3305,7 @@
       }
       // A play request started while the list loads (any click) wins over
       // the seed autoplay.
-      const genBefore = playGen
+      const genBefore = userPlayGen
       try {
         const related = await window.api.metadata.radio(seedId)
         if (!tk.isCurrent()) return false
@@ -3290,7 +3340,7 @@
             // otherwise persist it before quit).
             prefetchUpcoming()
             persistSessionFull()
-          } else if (playGen === genBefore) {
+          } else if (userPlayGen === genBefore) {
             await playTrack(seed, tracks, { id, title })
           }
         }
@@ -3993,6 +4043,9 @@
     if (!playing || !playing.streamUrl) return
     // The user is moving on anyway, or a recovery is already running.
     if (pending?.kind === 'user' || pending?.kind === 'recover') return
+    // This track already failed; its successor is being picked.
+    if (gaveUpForGen === committedGen) return
+    if (deferUntilOnline(reason)) return
     if (crossfadeActive) cancelCrossfade()
     const d = decideRecovery(recovery, committedGen, Date.now())
     recovery = d.next
@@ -4008,10 +4061,25 @@
     )
   }
 
+  // Offline, a fresh resolve can't succeed: no attempt is spent and the
+  // window 'online' listener resumes the track.
+  function deferUntilOnline(why: string): boolean {
+    if (navigator.onLine !== false) return false
+    // A downloaded file that fails is broken on disk; waiting for the
+    // network won't fix it, so it goes through the normal give-up/skip.
+    if (playing?.streamUrl.startsWith('media://')) return false
+    console.warn(`[audio] ${why} while offline, waiting for the network`)
+    disarmStall()
+    recoverWhenOnline = true
+    return true
+  }
+
   function giveUpOnActive(cause: unknown): void {
     if (!playing) return
+    if (gaveUpForGen === committedGen) return
     const row = currentRow()
     if (!row) return
+    gaveUpForGen = committedGen
     failedKeys.add(rowKeyOf(row))
     failStreak++
     const ctx = playingContext()
@@ -4072,6 +4140,7 @@
       if (!isCurrent(gen)) return
       endRequest(gen)
       console.warn('[audio] recover failed', e)
+      if (deferUntilOnline('recover failed')) return
       giveUpOnActive(e)
     }
   }
@@ -4156,11 +4225,32 @@
     const cursorAtPick = pick.source === 'queue' ? playing.cursor : pick.cursor
     const context = playingContext()
     const listAtPick = playing.sourceList
+    // The row the cursor points at: the current track for a queue pick.
+    const cursorId = pick.source === 'queue' ? playing.id : track.id
     const gen = beginRequest('crossfade', track.id)
     try {
       const r = await window.api.resolveAudio(track.id, { fresh: failedKeys.has(rowKeyOf(track)) })
       // A click or a recovery took over; the URL stays in main's cache.
       if (!isCurrent(gen)) return
+      // The trigger is checked again: a pause, a seek back or repeat-one
+      // during the resolve cancels the fade (the latch is released so a
+      // later timeupdate can trigger it again). A track that already ended
+      // still advances.
+      const a = audioEl
+      const remaining = a ? a.duration - a.currentTime : NaN
+      const stillDue =
+        !!a?.ended ||
+        (!!a &&
+          playIntent &&
+          !a.paused &&
+          !seeking &&
+          Number.isFinite(remaining) &&
+          remaining <= crossfadeDuration + 1)
+      if (repeatMode === 'one' || !stillDue) {
+        endRequest(gen)
+        crossfadeTriggered = false
+        return
+      }
       // A queued pick leaves the queue now, if the user hasn't removed it
       // meanwhile (then it still plays: it was already chosen).
       if (pick.source === 'queue') consumeQueued(track)
@@ -4169,11 +4259,13 @@
         gen,
         track,
         r,
-        { sourceList: list, context, cursor: rebaseCursor(list, cursorAtPick) },
+        { sourceList: list, context, cursor: rebaseCursor(list, cursorAtPick, cursorId) },
         'fade',
         'crossfade'
       )
     } catch (e) {
+      // A queued track that fails is gone from the queue, as in playPick.
+      if (pick.source === 'queue' && isCurrent(gen)) consumeQueued(track)
       onRequestFailed(gen, 'crossfade', track, listAtPick, context, e)
     }
   }
@@ -4306,7 +4398,7 @@
     if (!playing || !playlistView || !openPlaylistId) return
     if (playing.sourceListId !== openPlaylistId) return
     const list = playlistView.tracks
-    playing = { ...playing, sourceList: list, cursor: rebaseCursor(list, playing.cursor) }
+    playing = { ...playing, sourceList: list, cursor: rebaseCursor(list, playing.cursor, playing.id) }
     shufflePlan = null
     persistSessionFull()
   }
@@ -4392,10 +4484,10 @@
     }
     view = 'playlist'
     // Anything played while the list loads (a click elsewhere) wins.
-    const genBefore = playGen
+    const genBefore = userPlayGen
     const ok = await loadPlaylistData(p.id)
     if (!ok || openPlaylistId !== p.id || view !== 'playlist') return
-    if (playGen !== genBefore) return
+    if (userPlayGen !== genBefore) return
     if (playlistView && playlistView.tracks.length > 0) {
       const first = firstPlayable(playlistView.tracks)
       if (first) {
@@ -4673,7 +4765,7 @@
                     void playPinnedPlaylist(p)
                   }}
                   onkeydown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
+                    if (activatesSpan(e.key, focusFromPointer)) {
                       e.preventDefault()
                       e.stopPropagation()
                       void playPinnedPlaylist(p)
@@ -4896,7 +4988,7 @@
                               openArtist(r.artistId!)
                             }}
                             onkeydown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
+                              if (activatesSpan(e.key, focusFromPointer)) {
                                 e.preventDefault()
                                 openArtist(r.artistId!)
                               }
@@ -4960,7 +5052,7 @@
                         tabindex="0"
                         onclick={() => openArtist(playlistView!.artistId!)}
                         onkeydown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
+                          if (activatesSpan(e.key, focusFromPointer)) {
                             e.preventDefault()
                             openArtist(playlistView!.artistId!)
                           }
@@ -5251,7 +5343,7 @@
                               openArtist(r.artistId!)
                             }}
                             onkeydown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
+                              if (activatesSpan(e.key, focusFromPointer)) {
                                 e.preventDefault()
                                 openArtist(r.artistId!)
                               }
@@ -5449,7 +5541,7 @@
                                   openArtist(r.artistId!)
                                 }}
                                 onkeydown={(e) => {
-                                  if (e.key === 'Enter' || e.key === ' ') {
+                                  if (activatesSpan(e.key, focusFromPointer)) {
                                     e.preventDefault()
                                     openArtist(r.artistId!)
                                   }
@@ -6002,7 +6094,7 @@
                           void togglePinFromItem(item)
                         }}
                         onkeydown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
+                          if (activatesSpan(e.key, focusFromPointer)) {
                             e.preventDefault()
                             e.stopPropagation()
                             void togglePinFromItem(item)

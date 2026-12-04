@@ -111,6 +111,37 @@ const authErr = () => Object.assign(new Error('ECODA_ERR:auth: x'), { code: 'aut
   assert.equal(s.refreshes, 2, 'markSessionHealthy clears the cooldown')
 }
 
+// Rejected after an ok refresh: failure cooldown, no refresh every 61 s.
+{
+  const s = setup(['ok'])
+  const always = async () => {
+    throw authErr()
+  }
+  await assert.rejects(withAuthRetry(always))
+  assert.equal(s.refreshes, 1)
+  s.now += 61 * SEC
+  await assert.rejects(withAuthRetry(always))
+  assert.equal(s.refreshes, 1, 'rejected: no refresh after 61 s')
+  assert.deepEqual(s.expired, ['rejected'])
+  s.now += 10 * MIN
+  await assert.rejects(withAuthRetry(always))
+  assert.equal(s.refreshes, 2, 'refreshes again after the failure cooldown')
+}
+
+// Refresher says error (cookie DB locked etc.): quiet, no expired event.
+{
+  const s = setup(['error'])
+  let calls = 0
+  await assert.rejects(
+    withAuthRetry(async () => {
+      calls++
+      throw authErr()
+    })
+  )
+  assert.equal(calls, 1)
+  assert.deepEqual(s.expired, [])
+}
+
 // Refresher says logged-out: 'logged-out' event, fn not retried.
 {
   const s = setup(['logged-out'])

@@ -17,8 +17,9 @@ export interface ResolvedAudio {
 // Rejections from audio:resolve and metadata:* carry
 // `ECODA_ERR:<code>: <detail>` somewhere in the message (Electron prefixes
 // its own text), so match it with /ECODA_ERR:([a-z-]+):/.
-// audio:resolve codes: auth | network | unavailable | timeout | resolve | invalid.
-// metadata codes: auth | network | http | unknown.
+// audio:resolve codes: auth | not-connected | rate-limited | network |
+// unavailable | timeout | resolve | invalid.
+// metadata codes: auth | rate-limited | timeout | network | http | unknown.
 
 export interface DetectedBrowser {
   id: string

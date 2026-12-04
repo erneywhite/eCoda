@@ -32,13 +32,16 @@ export interface DaemonResolveResult {
 
 // The daemon itself failed (exit before reply, spawn error, write failure,
 // timeout, backoff, broken). Says nothing about the track: retrying through
-// another path is meaningful.
+// another path is meaningful, except after a timeout (`timedOut`), which
+// usually means a stalled network that a fresh spawn would wait on again.
 export class DaemonTransportError extends Error {
   transport: boolean
-  constructor(message: string) {
+  timedOut: boolean
+  constructor(message: string, opts: { timedOut?: boolean } = {}) {
     super(message)
     this.name = 'DaemonTransportError'
     this.transport = true
+    this.timedOut = !!opts.timedOut
   }
 }
 
@@ -70,6 +73,10 @@ export interface YtdlpDaemonOptions {
 interface PendingRequest {
   resolve: (value: DaemonResolveResult) => void
   reject: (err: Error) => void
+  // Arms the timeout. Called when the request reaches the head of the queue:
+  // the worker answers in order, so time spent behind another request is
+  // not counted against this one.
+  startTimer: () => void
 }
 
 interface DaemonResponse {
@@ -177,7 +184,7 @@ export class YtdlpDaemon {
     })
   }
 
-  private onProcessGone(proc: ChildProcess | null, why: string): void {
+  private onProcessGone(proc: ChildProcess | null, why: string, timedOut = false): void {
     // Each process is handled once ('error' and 'exit' can both fire), and a
     // stale event from an old process must not touch a newer one.
     if (proc !== null && this.proc !== proc) return
@@ -186,7 +193,9 @@ export class YtdlpDaemon {
     this.stdoutReader = null
     // Reject all pending requests so callers don't hang.
     for (const [id, req] of this.pending) {
-      req.reject(new DaemonTransportError(`yt-dlp daemon exited before responding (id=${id}, ${why})`))
+      // After a timeout the network is likely stalled: a per-call spawn for
+      // the queued requests would only wait again, so they count as timeouts.
+      req.reject(new DaemonTransportError(`yt-dlp daemon exited before responding (id=${id}, ${why})`, { timedOut }))
     }
     this.pending.clear()
     if (this.stopped) return
@@ -275,10 +284,12 @@ export class YtdlpDaemon {
     }
     const id = this.nextId++
     return new Promise<DaemonResolveResult>((resolve, reject) => {
-      // A typical resolve is 3-7 s. Past timeoutMs the daemon is treated as
-      // hung: it is killed (the exit counts as a failure and restarts with
-      // backoff) so the rest of the pool doesn't inherit the wedged process.
-      const timer = setTimeout(() => {
+      // A typical resolve is 3-7 s. Past timeoutMs of its own processing the
+      // daemon is treated as hung: it is killed and retired at once (counts
+      // as a failure, restarts with backoff), so the pool stops routing to it
+      // before the 'exit' event arrives.
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const onTimeout = (): void => {
         if (!this.pending.has(id)) return
         this.pending.delete(id)
         console.warn(
@@ -289,18 +300,24 @@ export class YtdlpDaemon {
         } catch {
           /* already dead */
         }
-        reject(new DaemonTransportError('yt-dlp daemon resolve timed out'))
-      }, this.timeoutMs)
+        reject(new DaemonTransportError('yt-dlp daemon resolve timed out', { timedOut: true }))
+        // The later 'exit' of this proc is ignored by the stale-proc guard.
+        this.onProcessGone(proc, 'resolve timed out', true)
+      }
       this.pending.set(id, {
         resolve: (v) => {
-          clearTimeout(timer)
+          if (timer) clearTimeout(timer)
           resolve(v)
         },
         reject: (e) => {
-          clearTimeout(timer)
+          if (timer) clearTimeout(timer)
           reject(e)
+        },
+        startTimer: () => {
+          if (!timer) timer = setTimeout(onTimeout, this.timeoutMs)
         }
       })
+      if (this.pending.size === 1) this.pending.get(id)!.startTimer()
       const payload = { id, cmd: 'resolve', videoId, browser, denoPath }
       const fail = (err: unknown): void => {
         const req = this.pending.get(id)
@@ -309,6 +326,7 @@ export class YtdlpDaemon {
         req.reject(
           new DaemonTransportError(`yt-dlp daemon write failed: ${(err as Error)?.message ?? err}`)
         )
+        this.startHeadTimer()
       }
       try {
         proc.stdin!.write(JSON.stringify(payload) + '\n', (err) => {
@@ -318,6 +336,13 @@ export class YtdlpDaemon {
         fail(err)
       }
     })
+  }
+
+  // The worker processes requests in order: the oldest pending one is the
+  // one it is working on now.
+  private startHeadTimer(): void {
+    const head = this.pending.values().next()
+    if (!head.done) head.value.startTimer()
   }
 
   private onLine(line: string): void {
@@ -337,6 +362,7 @@ export class YtdlpDaemon {
       return
     }
     this.pending.delete(resp.id)
+    this.startHeadTimer()
     if (resp.ok) {
       req.resolve({
         title: resp.title ?? '',

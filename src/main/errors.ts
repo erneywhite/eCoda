@@ -11,6 +11,8 @@
 
 export type ErrorCode =
   | 'auth'
+  | 'not-connected'
+  | 'rate-limited'
   | 'network'
   | 'http'
   | 'unavailable'
@@ -21,6 +23,8 @@ export type ErrorCode =
 
 const CODES: readonly string[] = [
   'auth',
+  'not-connected',
+  'rate-limited',
   'network',
   'http',
   'unavailable',
@@ -35,7 +39,8 @@ export class CodedError extends Error {
   constructor(code: ErrorCode, detail: string) {
     super(`ECODA_ERR:${code}: ${detail}`)
     this.code = code
-    this.name = 'CodedError'
+    // `name` stays 'Error': Electron sends a rejection as error.toString(),
+    // and the renderer strips only an "Error: " prefix before the tag.
   }
 }
 
@@ -50,12 +55,27 @@ function includesAny(haystack: string, needles: string[]): boolean {
 }
 
 // Maps yt-dlp error text (daemon reply or per-call stderr) to a code. Order
-// matters: a definite "video unavailable" beats any network noise in the
-// same text. "Requested format is not available" stays `resolve`: the daemon
-// has already retried it on fresh cookies, and the updater looks at
-// `resolve` failures.
+// matters: YouTube's temporary throttling ("This content isn't available,
+// try again later", HTTP 429) comes first because it is worded as "Video
+// unavailable"; then a definite "video unavailable" beats any network noise
+// in the same text. "Requested format is not available" stays `resolve`: the
+// daemon has already retried it on fresh cookies, and the updater looks at
+// `resolve` failures. A bot check ("Sign in to confirm you're not a bot") is
+// not a sign-in problem, so it is `resolve` too.
 export function classifyYtdlpError(text: string): ErrorCode {
   const t = String(text ?? '').toLowerCase()
+  if (
+    includesAny(t, [
+      'try again later',
+      "content isn't available",
+      'rate-limited',
+      'rate limited',
+      'http error 429',
+      'too many requests'
+    ])
+  )
+    return 'rate-limited'
+  if (includesAny(t, ['not a bot'])) return 'resolve'
   if (
     includesAny(t, [
       'video unavailable',
@@ -81,6 +101,47 @@ export function classifyYtdlpError(text: string): ErrorCode {
   )
     return 'network'
   return 'resolve'
+}
+
+// Result of the cookie-based login check (verifyBrowserLogin).
+// `read-failed`: the cookies could not be read or the check could not reach
+// YouTube, which says nothing about the login. Only `not-logged-in` is
+// evidence of a logout.
+export type LoginCheck = 'ok' | 'not-logged-in' | 'read-failed'
+
+const LOGIN_READ_FAILED_MARKERS = [
+  'could not copy',
+  'cookie database',
+  'cookies database',
+  'database is locked',
+  'failed to decrypt',
+  'cannot decrypt',
+  'could not decrypt',
+  'could not find',
+  'permission denied',
+  'operation not permitted',
+  'unable to download',
+  'unable to connect',
+  'unable to resolve',
+  'urlopen error',
+  'timed out',
+  'getaddrinfo',
+  'connection reset',
+  'connection refused',
+  'http error 429',
+  'too many requests',
+  'http error 5',
+  'not a bot',
+  'try again later'
+]
+
+// Classifies the yt-dlp output of a failed login check. Anything not
+// recognised as a read or network failure counts as a logout (the private
+// LL playlist answers "does not exist" / "private" without a login), so a
+// real logout still reaches the user.
+export function classifyLoginFailure(text: string): Exclude<LoginCheck, 'ok'> {
+  const t = String(text ?? '').toLowerCase()
+  return includesAny(t, LOGIN_READ_FAILED_MARKERS) ? 'read-failed' : 'not-logged-in'
 }
 
 const NETWORK_MARKERS = [

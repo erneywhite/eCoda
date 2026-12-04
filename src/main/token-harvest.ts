@@ -132,12 +132,18 @@ let proxyReady: Promise<BrowserWindow> | null = null
 // Bumped on every retire, so a window still loading when the session
 // changed is never adopted as the current proxy.
 let proxyGen = 0
-// InnerTube calls currently using a proxy window. A retired window is
-// destroyed only once this drops to 0: destroying it under a running call
-// failed that call with "Object has been destroyed" (a background session
-// refresh used to kill concurrent library loads that way).
-let proxyInFlight = 0
-const retiringWindows: BrowserWindow[] = []
+// InnerTube calls currently using each proxy window. A retired window is
+// destroyed only once its own count drops to 0: destroying it under a running
+// call failed that call with "Object has been destroyed" (a background
+// session refresh used to kill concurrent library loads that way). Counted
+// per window, so one stuck call can pin only its own window.
+const proxyInFlight = new Map<BrowserWindow, number>()
+const retiringWindows = new Set<BrowserWindow>()
+let sweepScheduled = false
+// Upper bound for one proxied call. The in-page fetch aborts a bit earlier,
+// so normally the page itself reports the timeout.
+const PROXY_CALL_TIMEOUT_MS = 30_000
+const PROXY_FETCH_TIMEOUT_MS = 25_000
 
 // The hidden windows exist only to run YouTube Music's own page. They may
 // follow redirects within youtube.com / google.com (consent, accounts) but
@@ -184,8 +190,9 @@ async function getProxyWindow(): Promise<BrowserWindow> {
     }
     if (gen !== proxyGen) {
       // Retired while loading: serve the calls already waiting on it, then
-      // let the retire path destroy it.
-      retiringWindows.push(win)
+      // let the sweep destroy it.
+      retiringWindows.add(win)
+      scheduleRetireSweep()
       return win
     }
     proxyWindow = win
@@ -200,19 +207,39 @@ function retireProxyWindow(): void {
   const old = proxyWindow
   proxyWindow = null
   proxyReady = null
-  if (old && !old.isDestroyed()) {
-    if (proxyInFlight > 0) retiringWindows.push(old)
-    else old.destroy()
-  }
-  drainRetiringWindows()
+  if (old && !old.isDestroyed()) retiringWindows.add(old)
+  scheduleRetireSweep()
 }
 
-function drainRetiringWindows(): void {
-  if (proxyInFlight > 0) return
-  while (retiringWindows.length > 0) {
-    const w = retiringWindows.pop()!
-    if (!w.isDestroyed()) w.destroy()
+// Destroys retired windows that no call is using. Runs as a separate task,
+// not synchronously: a call that has just been handed a window takes its
+// count in a microtask, which always runs before this.
+function scheduleRetireSweep(): void {
+  if (sweepScheduled) return
+  sweepScheduled = true
+  setTimeout(() => {
+    sweepScheduled = false
+    for (const w of retiringWindows) {
+      if (w.isDestroyed()) {
+        retiringWindows.delete(w)
+        proxyInFlight.delete(w)
+      } else if ((proxyInFlight.get(w) ?? 0) === 0) {
+        retiringWindows.delete(w)
+        proxyInFlight.delete(w)
+        w.destroy()
+      }
+    }
+  }, 0)
+}
+
+function releaseProxyWindow(win: BrowserWindow): void {
+  const n = (proxyInFlight.get(win) ?? 1) - 1
+  if (n > 0) {
+    proxyInFlight.set(win, n)
+    return
   }
+  proxyInFlight.delete(win)
+  if (retiringWindows.has(win)) scheduleRetireSweep()
 }
 
 export interface InnertubeFetchOptions {
@@ -276,10 +303,10 @@ async function attemptInnertube(
   body: object,
   requireAuth: boolean
 ): Promise<unknown> {
-  proxyInFlight++
   let res: { status: number; text: string }
+  const win = await getProxyWindow()
+  proxyInFlight.set(win, (proxyInFlight.get(win) ?? 0) + 1)
   try {
-    const win = await getProxyWindow()
     const bodyJson = JSON.stringify(body)
     const locale = await getLocale()
     const localeJson = JSON.stringify(locale)
@@ -288,9 +315,10 @@ async function attemptInnertube(
     // document.cookie + crypto.subtle. The caller's body is merged with the
     // page's own ytcfg context so we don't have to maintain client_name /
     // client_version separately.
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      res = await win.webContents.executeJavaScript(
-        `(async (endpoint, bodyJson, localeJson) => {
+      const call = win.webContents.executeJavaScript(
+        `(async (endpoint, bodyJson, localeJson, fetchTimeoutMs) => {
           const cfg = (window).ytcfg.data_;
           const ctx = cfg.INNERTUBE_CONTEXT;
           const visitorData = cfg.VISITOR_DATA || (ctx.client && ctx.client.visitorData);
@@ -336,21 +364,46 @@ async function attemptInnertube(
               'X-YouTube-Client-Name': String(clientName),
               'X-YouTube-Client-Version': String(clientVersion || '')
             },
-            body: JSON.stringify(finalBody)
+            body: JSON.stringify(finalBody),
+            signal: AbortSignal.timeout(fetchTimeoutMs)
           });
           return { status: r.status, text: await r.text() };
-        })(${JSON.stringify(endpoint)}, ${JSON.stringify(bodyJson)}, ${JSON.stringify(localeJson)})`
+        })(${JSON.stringify(endpoint)}, ${JSON.stringify(bodyJson)}, ${JSON.stringify(localeJson)}, ${PROXY_FETCH_TIMEOUT_MS})`
       )
+      // A stalled page (half-open connection after sleep, frozen renderer)
+      // must not hold the call, and with it this window, forever.
+      // If the timer below wins, the abandoned call may still reject later
+      // (e.g. when its window is destroyed); keep that out of the log.
+      call.catch(() => undefined)
+      res = await Promise.race([
+        call,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new CodedError('timeout', `${endpoint}: proxy call timed out`)),
+            PROXY_CALL_TIMEOUT_MS
+          )
+        })
+      ])
     } catch (err) {
+      if (err instanceof CodedError) {
+        // A frozen proxy page would make every later call wait the full
+        // timeout too: replace it.
+        if (err.code === 'timeout' && win === proxyWindow) retireProxyWindow()
+        throw err
+      }
       const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('TimeoutError') || msg.includes('signal timed out')) {
+        throw new CodedError('timeout', `${endpoint}: ${msg}`)
+      }
       if (msg.includes('No SAPISID cookie')) throw new CodedError('auth', 'no-sapisid')
       if (msg.includes('Failed to fetch')) throw new CodedError('network', `${endpoint}: ${msg}`)
       if (isBrokenProxyMessage(msg)) throw new BrokenProxyError(msg)
       throw new CodedError(codeFromUnknown(err), `${endpoint}: ${msg}`)
+    } finally {
+      clearTimeout(timer)
     }
   } finally {
-    proxyInFlight--
-    drainRetiringWindows()
+    releaseProxyWindow(win)
   }
 
   const c = classifyInnertubeResponse(res.status, res.text, requireAuth)
@@ -361,7 +414,10 @@ async function attemptInnertube(
       console.warn(`[innertube] ${endpoint}: auth error (${c.reason})`)
       throw new CodedError('auth', `${endpoint}: ${c.reason}`)
     case 'http':
-      throw new CodedError('http', `${endpoint}: HTTP ${c.status} ${c.message}`)
+      throw new CodedError(
+        c.status === 429 ? 'rate-limited' : 'http',
+        `${endpoint}: HTTP ${c.status} ${c.message}`
+      )
     case 'bad-json':
       throw new CodedError('http', `${endpoint}: non-JSON response (HTTP ${c.status})`)
   }

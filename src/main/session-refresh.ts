@@ -101,7 +101,12 @@ export async function withAuthRetry<T>(fn: () => Promise<T>): Promise<T> {
     try {
       return await fn()
     } catch (e2) {
-      if (isAuthError(e2)) emitExpired('rejected')
+      if (isAuthError(e2)) {
+        // Fresh cookies and still rejected: back off like a failed refresh,
+        // so later auth errors don't rerun the whole refresh every minute.
+        last = { outcome: 'error', at: now() }
+        emitExpired('rejected')
+      }
       throw e2
     }
   }
