@@ -1071,17 +1071,19 @@
   // amplitude, but loudness is heard logarithmically: with a straight 1:1
   // map the first notch (1%) is still -40 dB — clearly audible — and the
   // next step down is silence, while the top half of the slider barely
-  // changes anything. A cubic curve spreads it out the way the ear hears
-  // it: 50% ≈ -18 dB, 20% ≈ -42 dB, 10% ≈ -60 dB, 1% is inaudible.
+  // changes anything. A square curve spreads it out the way the ear hears
+  // it: 50% ≈ -12 dB, 33% ≈ -19 dB, 20% ≈ -28 dB, 10% ≈ -40 dB, 1% is
+  // inaudible (-80 dB). A cubic curve (1.6.2) was too steep: the whole
+  // lower third sounded like silence.
   function sliderToGain(v: number): number {
-    return v <= 0 ? 0 : Math.min(1, v * v * v)
+    return v <= 0 ? 0 : Math.min(1, v * v)
   }
 
   // Last clearly audible level the slider SETTLED on: unmuting at 0 brings
   // it back instead of "unmuting" into silence. Taken when a change settles
   // (the save debounce), not on every step — on the way down to 0 the
-  // wheel/slider passes 15%, 10%, 5%, and restoring one of those (near-
-  // silent on the cubic curve) felt broken. Levels below
+  // wheel/slider passes 15%, 10%, 5%, and restoring one of those (barely
+  // audible on the volume curve) felt broken. Levels below
   // MIN_RESTORE_VOLUME never count.
   const MIN_RESTORE_VOLUME = 0.15
   let lastAudibleVolume = 0.5
