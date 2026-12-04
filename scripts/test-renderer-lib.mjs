@@ -20,7 +20,8 @@ import {
   targetKind
 } from '../src/renderer/src/lib/hotkeys.ts'
 import { isDownloadable, pendingDownloads } from '../src/renderer/src/lib/track-filters.ts'
-import { translate } from '../src/renderer/src/i18n.ts'
+import { pluralForm, pluralRu, translate, translateCount } from '../src/renderer/src/i18n.ts'
+import { menuNavIndex, toastDuration } from '../src/renderer/src/lib/dialog-focus.ts'
 
 // ---- latest ----
 {
@@ -213,6 +214,79 @@ const kindOf = (msg, opts) => humanizeError(msg, 'playback', opts).kind
     reason: translate('en', k2.reason, { detail: h.detail })
   })
   assert.equal(text, 'Search failed: something went wrong (weird thing).')
+}
+
+// ---- plurals ----
+{
+  const cases = [
+    [0, 'треков'], [1, 'трек'], [2, 'трека'], [4, 'трека'], [5, 'треков'], [11, 'треков'],
+    [12, 'треков'], [14, 'треков'], [21, 'трек'], [22, 'трека'], [101, 'трек'], [111, 'треков'],
+    [112, 'треков'], [1000, 'треков']
+  ]
+  for (const [n, word] of cases) {
+    assert.equal(translateCount('ru', 'count.tracks', n), `${n} ${word}`, `ru ${n}`)
+  }
+  assert.equal(translateCount('en', 'count.tracks', 1), '1 track')
+  assert.equal(translateCount('en', 'count.tracks', 0), '0 tracks')
+  assert.equal(translateCount('en', 'count.tracks', 2), '2 tracks')
+  assert.equal(translateCount('en', 'count.tracks', 21), '21 tracks')
+  assert.equal(pluralForm('en', 3), 'many')
+  assert.equal(pluralRu(3, ['час', 'часа', 'часов']), 'часа')
+  assert.equal(pluralRu(25, ['минута', 'минуты', 'минут']), 'минут')
+  // Composite strings take the counted phrase whole.
+  assert.equal(
+    translate('ru', 'downloaded.summary', { count: translateCount('ru', 'count.tracks', 1), size: '3,1 МБ' }),
+    '1 трек · 3,1 МБ'
+  )
+  assert.equal(translate('ru', 'playlist.count'), 'playlist.count', 'playlist.count should be gone')
+}
+
+// ---- dialog / menu / toast helpers ----
+{
+  const all = [true, true, true]
+  assert.equal(menuNavIndex(-1, all, 'ArrowDown'), 0)
+  assert.equal(menuNavIndex(-1, all, 'ArrowUp'), 2)
+  assert.equal(menuNavIndex(2, all, 'ArrowDown'), 0)
+  assert.equal(menuNavIndex(0, all, 'ArrowUp'), 2)
+  const holes = [false, true, false, true, false]
+  assert.equal(menuNavIndex(1, holes, 'ArrowDown'), 3)
+  assert.equal(menuNavIndex(3, holes, 'ArrowDown'), 1)
+  assert.equal(menuNavIndex(1, holes, 'ArrowUp'), 3)
+  assert.equal(menuNavIndex(-1, holes, 'Home'), 1)
+  assert.equal(menuNavIndex(-1, holes, 'End'), 3)
+  assert.equal(menuNavIndex(0, [false, false], 'ArrowDown'), -1)
+  assert.equal(menuNavIndex(0, [], 'Home'), -1)
+  assert.equal(toastDuration('ok'), 2500)
+  assert.equal(toastDuration('x'.repeat(100)), 4000)
+  assert.equal(toastDuration('x'.repeat(1000)), 6000)
+}
+
+// ---- empty-state and a11y copy exists in both locales ----
+{
+  const keys = [
+    'home.empty', 'home.emptyText', 'home.offline', 'home.offlineText', 'home.retry', 'common.refresh',
+    'empty.openHome', 'empty.openDownloaded', 'empty.openLibrary', 'empty.liked', 'empty.likedText',
+    'empty.playlist', 'empty.playlistText', 'empty.findTracks', 'empty.radio', 'empty.radioText',
+    'downloaded.empty', 'downloaded.emptyText', 'library.empty', 'library.emptyText', 'library.openYtm',
+    'search.empty', 'search.emptyText', 'search.clear', 'artist.empty',
+    'player.seek', 'player.volume', 'player.mute', 'player.unmute',
+    'unit.b', 'unit.kb', 'unit.mb', 'unit.gb',
+    'count.tracks.one', 'count.tracks.few', 'count.tracks.many'
+  ]
+  for (const k of keys) {
+    assert.notEqual(translate('ru', k), k, `ru missing ${k}`)
+    assert.notEqual(translate('en', k), k, `en missing ${k}`)
+  }
+  assert.ok(translate('ru', 'search.emptyText', { query: 'abc' }).includes('«abc»'))
+  // Search copy promises tracks only (results are tracks).
+  for (const lang of ['ru', 'en']) {
+    assert.ok(!/альбом|album/i.test(translate(lang, 'search.hint')), `${lang} search.hint`)
+    assert.ok(!/альбом|album/i.test(translate(lang, 'search.placeholder')), `${lang} search.placeholder`)
+  }
+  // Russian copy talks to the user with «ты».
+  const ruSrc = readFileSync(new URL('../src/renderer/src/i18n.ts', import.meta.url), 'utf8').split('const EN')[0]
+  const vy = ruSrc.match(/(?<![а-яё])(вы|вас|вам|ваш[а-яё]*)(?![а-яё])/iu)
+  assert.equal(vy, null, `ru copy uses «вы»: ${vy?.[0]}`)
 }
 
 console.log('renderer-lib: all tests passed')

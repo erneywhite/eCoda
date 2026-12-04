@@ -13,15 +13,19 @@ export interface OrderRow {
 }
 
 // key = setVideoId || id; index = position in the list when the cursor
-// was taken (a hint once the list changes).
+// was taken (a hint once the list changes). `tail` marks a cursor into the
+// autoplay tail (similar tracks after the end of the list); its index is a
+// position in the tail, and for the list it sits after the last row.
 export interface ListCursor {
   key: string
   index: number
+  tail?: boolean
 }
 
 export type Pick<T> =
   | { source: 'queue'; track: T }
   | { source: 'list'; track: T; cursor: ListCursor }
+  | { source: 'tail'; track: T; cursor: ListCursor }
 
 export function rowKeyOf(r: OrderRow): string {
   return r.setVideoId || r.id
@@ -73,6 +77,8 @@ export function locateCursor<T extends OrderRow>(
   cursor: ListCursor | null,
   currentId?: string
 ): { index: number; exact: boolean } {
+  // A tail cursor is past the end of the list.
+  if (cursor?.tail) return { index: list.length, exact: false }
   if (!cursor) {
     if (currentId === undefined) return { index: -1, exact: false }
     const i = list.findIndex((r) => r.id === currentId)
@@ -96,6 +102,7 @@ export function rebaseCursor<T extends OrderRow>(
   currentId?: string
 ): ListCursor | null {
   if (!cursor) return null
+  if (cursor.tail) return cursor
   const loc = locateCursor(list, cursor)
   if (loc.exact) return { key: cursor.key, index: loc.index }
   if (currentId !== undefined) {
@@ -109,12 +116,15 @@ export function pickShuffleIndex<T extends OrderRow>(
   list: readonly T[],
   currentId: string,
   skipKeys: ReadonlySet<string> | undefined,
-  random: () => number
+  random: () => number,
+  // Rows already played from this list: shuffle draws without repeats.
+  played?: ReadonlySet<string>
 ): number {
   const candidates: number[] = []
   for (let i = 0; i < list.length; i++) {
     const r = list[i]
     if (!playable(r) || r.id === currentId || skipped(r, skipKeys)) continue
+    if (played && played.has(rowKeyOf(r))) continue
     candidates.push(i)
   }
   if (!candidates.length) return -1
@@ -133,30 +143,94 @@ export interface PickInput<T extends OrderRow> {
   // Planned shuffle index, so peek/prefetch/advance agree on one choice.
   shuffleHint?: number
   random?: () => number
+  // Keys of list rows already played (shuffle only). Once every playable
+  // row is in it, shuffle ends (repeat 'all' starts over instead).
+  played?: ReadonlySet<string>
+  // Autoplay tail: plays after the list ends, only with repeat 'off'.
+  tail?: readonly T[]
 }
 
 function listPick<T extends OrderRow>(list: readonly T[], i: number): Pick<T> {
   return { source: 'list', track: list[i], cursor: { key: rowKeyOf(list[i]), index: i } }
 }
 
+function tailPick<T extends OrderRow>(tail: readonly T[], i: number): Pick<T> {
+  return { source: 'tail', track: tail[i], cursor: { key: rowKeyOf(tail[i]), index: i, tail: true } }
+}
+
+// Position of a tail cursor in the tail: exact when its row is found,
+// otherwise the index the next row would have.
+export function locateInTail<T extends OrderRow>(
+  tail: readonly T[],
+  cursor: ListCursor
+): { index: number; exact: boolean } {
+  const at = tail[cursor.index]
+  if (at && rowKeyOf(at) === cursor.key) return { index: cursor.index, exact: true }
+  const i = nearest(tail, cursor.index, (r) => rowKeyOf(r) === cursor.key)
+  if (i >= 0) return { index: i, exact: true }
+  return { index: Math.min(Math.max(cursor.index, 0), tail.length), exact: false }
+}
+
+function firstInTail<T extends OrderRow>(
+  tail: readonly T[],
+  from: number,
+  skipKeys?: ReadonlySet<string>
+): Pick<T> | null {
+  for (let i = Math.max(from, 0); i < tail.length; i++) {
+    if (playable(tail[i]) && !skipped(tail[i], skipKeys)) return tailPick(tail, i)
+  }
+  return null
+}
+
+function firstInList<T extends OrderRow>(
+  list: readonly T[],
+  skipKeys?: ReadonlySet<string>
+): Pick<T> | null {
+  for (let i = 0; i < list.length; i++) {
+    if (playable(list[i]) && !skipped(list[i], skipKeys)) return listPick(list, i)
+  }
+  return null
+}
+
 export function pickNext<T extends OrderRow>(inp: PickInput<T>): Pick<T> | null {
   const { list, cursor, currentId, queue, shuffle, repeat, skipKeys } = inp
   if (queue.length) return { source: 'queue', track: queue[0] }
+  const tail = inp.tail ?? []
+
+  // Already in the tail: walk it on. Repeat 'all' goes back to the list
+  // start; an explicit Next under repeat 'one' keeps walking the tail.
+  if (cursor?.tail) {
+    if (repeat === 'all') return firstInList(list, skipKeys)
+    const loc = locateInTail(tail, cursor)
+    return firstInTail(tail, loc.exact ? loc.index + 1 : loc.index, skipKeys)
+  }
+  const intoTail = (): Pick<T> | null => (repeat === 'off' ? firstInTail(tail, 0, skipKeys) : null)
 
   if (shuffle) {
+    const played = inp.played
     const h = inp.shuffleHint
     if (h !== undefined && h >= 0 && h < list.length) {
       const r = list[h]
-      if (playable(r) && r.id !== currentId && !skipped(r, skipKeys)) return listPick(list, h)
+      if (
+        playable(r) &&
+        r.id !== currentId &&
+        !skipped(r, skipKeys) &&
+        !(played && played.has(rowKeyOf(r)))
+      ) {
+        return listPick(list, h)
+      }
     }
-    const i = pickShuffleIndex(list, currentId, skipKeys, inp.random ?? Math.random)
+    const random = inp.random ?? Math.random
+    const i = pickShuffleIndex(list, currentId, skipKeys, random, played)
     if (i >= 0) return listPick(list, i)
     if (repeat === 'all') {
+      // Every row has played: a new round over the whole list.
+      const k = played ? pickShuffleIndex(list, currentId, skipKeys, random) : -1
+      if (k >= 0) return listPick(list, k)
       // Only the current track is left: replay it.
-      const j = list.findIndex((r) => playable(r) && !skipped(r, skipKeys))
-      if (j >= 0) return listPick(list, j)
+      return firstInList(list, skipKeys)
     }
-    return null
+    return intoTail()
   }
 
   // Explicit Next ignores repeat-one; the ended handler replays instead.
@@ -170,15 +244,26 @@ export function pickNext<T extends OrderRow>(inp: PickInput<T>): Pick<T> | null 
       if (playable(list[i]) && !skipped(list[i], skipKeys)) return listPick(list, i)
     }
   }
-  return null
+  return intoTail()
 }
 
 export function pickPrevInList<T extends OrderRow>(
   list: readonly T[],
   cursor: ListCursor | null,
   currentId: string,
-  skipKeys?: ReadonlySet<string>
+  skipKeys?: ReadonlySet<string>,
+  tail: readonly T[] = []
 ): { track: T; cursor: ListCursor } | null {
+  // From the tail: the previous tail row, then back into the list.
+  if (cursor?.tail) {
+    const t = locateInTail(tail, cursor)
+    for (let i = Math.min(t.index - 1, tail.length - 1); i >= 0; i--) {
+      const r = tail[i]
+      if (playable(r) && !skipped(r, skipKeys)) {
+        return { track: r, cursor: { key: rowKeyOf(r), index: i, tail: true } }
+      }
+    }
+  }
   const loc = locateCursor(list, cursor, currentId)
   for (let i = Math.min(loc.index - 1, list.length - 1); i >= 0; i--) {
     const r = list[i]
@@ -210,4 +295,107 @@ export function listUpcoming<T extends OrderRow>(
     out.push({ track: r, index: i })
   }
   return out
+}
+
+// Tail rows still to come: after the tail cursor, or the whole tail while
+// the list is playing.
+export function tailUpcoming<T extends OrderRow>(
+  tail: readonly T[],
+  cursor: ListCursor | null,
+  currentId: string,
+  limit: number
+): { track: T; index: number }[] {
+  const out: { track: T; index: number }[] = []
+  let start = 0
+  if (cursor?.tail) {
+    const loc = locateInTail(tail, cursor)
+    start = loc.exact ? loc.index + 1 : loc.index
+  }
+  for (let i = start; i < tail.length && out.length < limit; i++) {
+    const r = tail[i]
+    if (!playable(r) || r.id === currentId) continue
+    out.push({ track: r, index: i })
+  }
+  return out
+}
+
+// Cursor for a track picked outside the order (shuffle Prev history):
+// its list row, else its tail row, else null.
+export function cursorForAny<T extends OrderRow>(
+  list: readonly T[],
+  tail: readonly T[],
+  track: T,
+  hint?: number
+): ListCursor | null {
+  const c = cursorFor(list, track, hint)
+  if (c) return c
+  const t = cursorFor(tail, track)
+  return t ? { ...t, tail: true } : null
+}
+
+// New tail rows from a fetched mix: playable, valid, not excluded (already
+// played, in the list or in the tail) and not repeated within the batch.
+export function filterTailRows<T extends OrderRow>(
+  rows: readonly T[],
+  exclude: ReadonlySet<string>,
+  isValidId: (id: string) => boolean = () => true
+): T[] {
+  const seen = new Set<string>()
+  const out: T[] = []
+  for (const r of rows) {
+    if (!r || r.unavailable || !isValidId(r.id)) continue
+    if (exclude.has(r.id) || seen.has(r.id)) continue
+    seen.add(r.id)
+    out.push(r)
+  }
+  return out
+}
+
+export interface TailSeedInput<T extends OrderRow> {
+  list: readonly T[]
+  cursor: ListCursor | null
+  currentId: string
+  shuffle: boolean
+  repeat: RepeatMode
+  tail: readonly T[]
+  skipKeys?: ReadonlySet<string>
+  played?: ReadonlySet<string>
+}
+
+// Video id to seed the next batch of similar tracks from, or null while
+// none is needed yet. A batch is wanted once the list is down to its last
+// one or two tracks (seeded by the list's last track), and again when the
+// tail has two or fewer tracks left (seeded by its last track).
+export function tailSeed<T extends OrderRow>(inp: TailSeedInput<T>): string | null {
+  const { list, cursor, currentId, tail, skipKeys } = inp
+  if (inp.repeat !== 'off') return null
+  const ok = (r: T | undefined): r is T => !!r && playable(r) && !skipped(r, skipKeys)
+  if (cursor?.tail) {
+    if (tailUpcoming(tail, cursor, currentId, 3).length > 2) return null
+    for (let i = tail.length - 1; i >= 0; i--) if (ok(tail[i])) return tail[i].id
+    return currentId || null
+  }
+  // The list has not ended and its batch is already there.
+  if (tail.length > 0) return null
+  if (inp.shuffle) {
+    const left: T[] = []
+    for (const r of list) {
+      if (!ok(r) || r.id === currentId) continue
+      if (inp.played && inp.played.has(rowKeyOf(r))) continue
+      left.push(r)
+      if (left.length > 1) return null
+    }
+    if (left.length === 0) return currentId || null
+    return left[0].id
+  }
+  const loc = locateCursor(list, cursor, currentId)
+  const start = loc.exact ? loc.index + 1 : Math.max(loc.index, 0)
+  let last: T | null = null
+  let count = 0
+  for (let i = start; i < list.length; i++) {
+    if (!ok(list[i])) continue
+    last = list[i]
+    if (++count > 1) return null
+  }
+  return last ? last.id : currentId || null
 }

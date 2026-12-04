@@ -3,14 +3,19 @@
 import assert from 'node:assert/strict'
 import {
   cursorFor,
+  cursorForAny,
+  filterTailRows,
   listUpcoming,
   locateCursor,
   pickNext,
   pickPrevInList,
   pickShuffleIndex,
   rebaseCursor,
-  rowKeyOf
+  rowKeyOf,
+  tailSeed,
+  tailUpcoming
 } from '../src/renderer/src/lib/playback-order.ts'
+import { translate } from '../src/renderer/src/i18n.ts'
 
 const A = { id: 'A' }
 const B = { id: 'B' }
@@ -190,6 +195,183 @@ const next = (list, cursor, extra = {}) =>
   assert.deepEqual(rebaseCursor(dupLive, cur('A', 3), 'A'), cur('d3', 3))
   // No row with that id: the cursor is kept.
   assert.deepEqual(rebaseCursor([B, C], cur('A', 1), 'A'), cur('A', 1))
+}
+
+// 15. Autoplay tail after the list.
+{
+  const S1 = { id: 'S1' }
+  const S2 = { id: 'S2' }
+  const S3 = { id: 'S3' }
+  const tail = [S1, S2, S3]
+  const tcur = (key, index) => ({ key, index, tail: true })
+  // The list ends: the first tail row plays.
+  const p = next([A, B], cur('B', 1), { tail })
+  assert.equal(p.source, 'tail')
+  assert.equal(p.track, S1)
+  assert.deepEqual(p.cursor, tcur('S1', 0))
+  // Rows left in the list come first.
+  assert.equal(next([A, B], cur('A', 0), { tail }).track, B)
+  // The user queue comes before the tail.
+  const Q = { id: 'Q' }
+  assert.equal(next([A, B], cur('B', 1), { tail, queue: [Q] }).source, 'queue')
+  // Repeat all / one: no tail.
+  assert.equal(next([A, B], cur('B', 1), { tail, repeat: 'all' }).track, A)
+  assert.equal(next([A, B], cur('B', 1), { tail, repeat: 'one' }), null)
+  // Walking the tail.
+  const p2 = next([A, B], tcur('S1', 0), { tail, currentId: 'S1' })
+  assert.equal(p2.track, S2)
+  assert.deepEqual(p2.cursor, tcur('S2', 1))
+  assert.equal(next([A, B], tcur('S3', 2), { tail, currentId: 'S3' }), null)
+  // Repeat all switched on inside the tail: back to the list start.
+  assert.equal(next([A, B], tcur('S2', 1), { tail, currentId: 'S2', repeat: 'all' }).track, A)
+  // Failed and unavailable tail rows are skipped.
+  const gap = [S1, { id: 'SX', unavailable: true }, S3]
+  assert.equal(next([A], tcur('S1', 0), { tail: gap, currentId: 'S1' }).track, S3)
+  assert.equal(next([A], tcur('S1', 0), { tail, currentId: 'S1', skipKeys: new Set(['S2']) }).track, S3)
+  // Tail cleared while playing a tail row: nothing next.
+  assert.equal(next([A], tcur('S2', 1), { tail: [], currentId: 'S2' }), null)
+  // Appending more rows keeps the cursor valid.
+  const S4 = { id: 'S4' }
+  assert.equal(next([A], tcur('S3', 2), { tail: [...tail, S4], currentId: 'S3' }).track, S4)
+  // Unavailable / failed list rows at the end still lead into the tail.
+  assert.equal(next([A, { id: 'U', unavailable: true }], cur('A', 0), { tail }).track, S1)
+}
+
+// 16. Prev from the tail.
+{
+  const S1 = { id: 'S1' }
+  const S2 = { id: 'S2' }
+  const tail = [S1, S2]
+  const tcur = (key, index) => ({ key, index, tail: true })
+  const p = pickPrevInList([A, B], tcur('S2', 1), 'S2', undefined, tail)
+  assert.equal(p.track, S1)
+  assert.deepEqual(p.cursor, tcur('S1', 0))
+  // From the first tail row back into the list.
+  const back = pickPrevInList([A, B], tcur('S1', 0), 'S1', undefined, tail)
+  assert.equal(back.track, B)
+  assert.deepEqual(back.cursor, cur('B', 1))
+  // Prev in the list ignores the tail.
+  assert.equal(pickPrevInList([A, B], cur('B', 1), 'B', undefined, tail).track, A)
+  // Tail cursors stay put through list rebases and sit after the list.
+  assert.deepEqual(rebaseCursor([B, A], tcur('S1', 0), 'S1'), tcur('S1', 0))
+  assert.deepEqual(locateCursor([A, B], tcur('S1', 0)), { index: 2, exact: false })
+  assert.deepEqual(listUpcoming([A, B], tcur('S1', 0), 'S1', 'off', 5), [])
+  // History entries find their row in either part.
+  assert.deepEqual(cursorForAny([A, B], tail, S2), tcur('S2', 1))
+  assert.deepEqual(cursorForAny([A, B], tail, B), cur('B', 1))
+  assert.equal(cursorForAny([A, B], tail, { id: 'Z' }), null)
+}
+
+// 17. Tail upcoming rows.
+{
+  const S1 = { id: 'S1' }
+  const S2 = { id: 'S2' }
+  const S3 = { id: 'S3' }
+  const tail = [S1, { id: 'SX', unavailable: true }, S2, S3]
+  const ids = (xs) => xs.map((x) => x.track.id)
+  assert.deepEqual(ids(tailUpcoming(tail, cur('A', 0), 'A', 10)), ['S1', 'S2', 'S3'])
+  assert.deepEqual(ids(tailUpcoming(tail, { key: 'S1', index: 0, tail: true }, 'S1', 10)), ['S2', 'S3'])
+  assert.deepEqual(tailUpcoming(tail, { key: 'S2', index: 2, tail: true }, 'S2', 10).map((x) => x.index), [3])
+  assert.deepEqual(ids(tailUpcoming(tail, null, 'A', 1)), ['S1'])
+}
+
+// 18. Shuffle without repeats ends, then the tail plays.
+{
+  const list = [A, B, C]
+  const sh = (extra) =>
+    pickNext({
+      list,
+      cursor: cur('A', 0),
+      currentId: 'A',
+      queue: [],
+      shuffle: true,
+      repeat: 'off',
+      random: () => 0,
+      ...extra
+    })
+  // Played rows are not drawn again.
+  assert.equal(sh({ played: new Set(['A', 'B']) }).track, C)
+  // A planned pick that has played since is replaced.
+  assert.equal(sh({ played: new Set(['A', 'C']), shuffleHint: 2 }).track, B)
+  const S1 = { id: 'S1' }
+  const all = new Set(['A', 'B', 'C'])
+  assert.equal(sh({ played: all }), null)
+  const into = sh({ played: all, tail: [S1] })
+  assert.equal(into.source, 'tail')
+  assert.equal(into.track, S1)
+  // Repeat all: a new round instead of the tail.
+  const round = sh({ played: all, tail: [S1], repeat: 'all' })
+  assert.equal(round.source, 'list')
+  assert.equal(round.track, B)
+  assert.equal(pickShuffleIndex(list, 'A', undefined, () => 0, new Set(['B'])), 2)
+}
+
+// 19. When to fetch similar tracks, and from which seed.
+{
+  const S1 = { id: 'S1' }
+  const S2 = { id: 'S2' }
+  const S3 = { id: 'S3' }
+  const seed = (extra) =>
+    tailSeed({ list: [A, B, C, D], cursor: cur('A', 0), currentId: 'A', shuffle: false, repeat: 'off', tail: [], ...extra })
+  // Plenty left in the list.
+  assert.equal(seed({}), null)
+  // Second-to-last and last: seeded by the list's last track.
+  assert.equal(seed({ cursor: cur('C', 2), currentId: 'C' }), 'D')
+  assert.equal(seed({ cursor: cur('D', 3), currentId: 'D' }), 'D')
+  // Repeat on: none.
+  assert.equal(seed({ cursor: cur('D', 3), currentId: 'D', repeat: 'all' }), null)
+  assert.equal(seed({ cursor: cur('D', 3), currentId: 'D', repeat: 'one' }), null)
+  // A batch is already there.
+  assert.equal(seed({ cursor: cur('D', 3), currentId: 'D', tail: [S1] }), null)
+  // A failed last row: the one before it is the seed.
+  assert.equal(seed({ cursor: cur('C', 2), currentId: 'C', skipKeys: new Set(['D']) }), 'C')
+  // In the tail: more once two or fewer are left, seeded by its last row.
+  const tail = [S1, S2, S3, D]
+  assert.equal(seed({ cursor: { key: 'S1', index: 0, tail: true }, currentId: 'S1', tail }), null)
+  assert.equal(seed({ cursor: { key: 'S2', index: 1, tail: true }, currentId: 'S2', tail }), 'D')
+  // Shuffle: once one unplayed row is left (it is the seed), or none.
+  const shuf = { shuffle: true, cursor: cur('A', 0), currentId: 'A' }
+  assert.equal(seed({ ...shuf, played: new Set(['A']) }), null)
+  assert.equal(seed({ ...shuf, played: new Set(['A', 'B', 'C']) }), 'D')
+  assert.equal(seed({ ...shuf, played: new Set(['A', 'B', 'C', 'D']) }), 'A')
+}
+
+// 20. Dedupe of fetched similar tracks.
+{
+  const rows = [
+    { id: 'aaaaaaaaaaa' },
+    { id: 'bbbbbbbbbbb' },
+    { id: 'aaaaaaaaaaa' },
+    { id: 'ccccccccccc', unavailable: true },
+    { id: 'short' },
+    { id: 'ddddddddddd' }
+  ]
+  const valid = (id) => /^[A-Za-z0-9_-]{11}$/.test(id)
+  const out = filterTailRows(rows, new Set(['bbbbbbbbbbb']), valid)
+  assert.deepEqual(
+    out.map((r) => r.id),
+    ['aaaaaaaaaaa', 'ddddddddddd']
+  )
+  assert.deepEqual(filterTailRows([], new Set()), [])
+}
+
+// 21. UI strings for the similar tracks exist in both languages.
+{
+  const keys = [
+    'np.queueSimilarSoon',
+    'np.labelSimilar',
+    'np.labelFromSimilar',
+    'np.similar',
+    'np.similarAfterList',
+    'np.similarHint',
+    'settings.autoContinue.title',
+    'settings.autoContinue.hint'
+  ]
+  for (const lang of ['ru', 'en']) {
+    for (const k of keys) assert.notEqual(translate(lang, k), k, `${lang} ${k}`)
+  }
+  assert.notEqual(translate('en', 'np.similar'), translate('ru', 'np.similar'))
+  assert.equal(translate('ru', 'np.labelFromSimilar', { title: 'X' }), 'Сейчас играет · из «X» · похожие')
 }
 
 console.log('playback-order: all tests passed')

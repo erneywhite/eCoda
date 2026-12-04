@@ -203,6 +203,8 @@ const api = {
     getDefaultTab: () => ipcRenderer.invoke('settings:getDefaultTab'),
     setDefaultTab: (tab: 'home' | 'library' | 'downloaded') =>
       ipcRenderer.invoke('settings:setDefaultTab', tab),
+    getAutoContinue: () => ipcRenderer.invoke('settings:getAutoContinue'),
+    setAutoContinue: (on: boolean) => ipcRenderer.invoke('settings:setAutoContinue', on),
     getPinned: () => ipcRenderer.invoke('settings:getPinned'),
     togglePin: (item: { id: string; title: string; thumbnail: string }) =>
       ipcRenderer.invoke('settings:togglePin', item),

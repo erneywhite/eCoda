@@ -11,15 +11,20 @@
   import { BRAND_PALETTE, analyzeCover, type CoverPalette } from './cover-palette'
   import { quintOut } from 'svelte/easing'
   import wordmark from './assets/wordmark.png'
-  import { translate, LANG_LABELS, type Lang } from './i18n'
+  import { translate, translateCount, pluralRu, LANG_LABELS, type Lang } from './i18n'
+  import { dialogFocus, menuNavIndex, toastDuration } from './lib/dialog-focus'
   import {
     cursorFor,
+    cursorForAny,
+    filterTailRows,
     listUpcoming,
     pickNext,
     pickPrevInList,
     pickShuffleIndex,
     rebaseCursor,
     rowKeyOf,
+    tailSeed,
+    tailUpcoming,
     type ListCursor,
     type Pick as OrderPick
   } from './lib/playback-order'
@@ -213,6 +218,56 @@
   let homeSections = $state<HomeSection[] | null>(null)
   let homeLoading = $state(false)
   let homeError = $state<HumanError | null>(null)
+
+  // ---- empty states -----------------------------------------------------------
+  // One pattern for every "nothing here" view (the emptyState snippet): an
+  // icon in a circle, a heading, one line of text and up to two buttons.
+  interface EmptyAction {
+    label: string
+    onClick: () => void
+    primary?: boolean
+  }
+  // Stroke icons, 24x24 viewBox, one path each.
+  const EMPTY_ICONS = {
+    heart: 'M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z',
+    download: 'M12 4v11m0 0-4-4m4 4 4-4M5 20h14',
+    offline: 'M2 8.5a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M3 3l18 18',
+    search: 'M4 11a7 7 0 1 0 14 0a7 7 0 1 0-14 0M20 20l-4-4',
+    playlist: 'M4 6h10M4 11h10M4 16h6M17 17.5V5l4-1M17 17.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z',
+    radio:
+      'M4.9 19.1a10 10 0 0 1 0-14.2M19.1 4.9a10 10 0 0 1 0 14.2M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M11 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0',
+    library: 'M5 4v16M10 4v16M15 4l5 16',
+    home: 'M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3z',
+    artist: 'M8 8a4 4 0 1 0 8 0a4 4 0 1 0-8 0M4 21a8 8 0 0 1 16 0'
+  }
+
+  function focusSearch(): void {
+    topSearchEl?.focus()
+    topSearchEl?.select()
+  }
+
+  function clearSearch(): void {
+    query = ''
+    searchedQuery = ''
+    searchResults = []
+    searched = false
+    searchError = null
+    focusSearch()
+  }
+
+  function openDownloaded(): void {
+    navigate({ kind: 'playlist', id: DOWNLOADED_ID })
+  }
+
+  // Home failed because the network was down: load it again as soon as the
+  // connection comes back, if Home is what's on screen.
+  onMount(() => {
+    const onOnline = (): void => {
+      if (view === 'home' && homeError?.kind === 'offline') void loadHome({ force: true })
+    }
+    window.addEventListener('online', onOnline)
+    return () => window.removeEventListener('online', onOnline)
+  })
 
   // ---- search view ----------------------------------------------------------
   let query = $state('')
@@ -438,6 +493,10 @@
   let lang = $state<Lang>('ru')
   function t(key: string, vars?: Record<string, string | number>): string {
     return translate(lang, key, vars)
+  }
+  // Counted phrase with the right plural form: tc('count.tracks', 21).
+  function tc(base: string, n: number, vars?: Record<string, string | number>): string {
+    return translateCount(lang, base, n, vars)
   }
   async function changeLang(next: Lang): Promise<void> {
     lang = next
@@ -677,10 +736,15 @@
   }
 
   function fmtBytes(n: number): string {
-    if (n < 1024) return `${n} B`
-    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`
-    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`
+    const num = (v: number, digits: number): string =>
+      v.toLocaleString(lang === 'ru' ? 'ru-RU' : 'en-US', {
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits
+      })
+    if (n < 1024) return `${n} ${t('unit.b')}`
+    if (n < 1024 * 1024) return `${num(n / 1024, 1)} ${t('unit.kb')}`
+    if (n < 1024 * 1024 * 1024) return `${num(n / (1024 * 1024), 1)} ${t('unit.mb')}`
+    return `${num(n / (1024 * 1024 * 1024), 2)} ${t('unit.gb')}`
   }
 
   async function clearCache(): Promise<void> {
@@ -923,6 +987,12 @@
     expiresAt: number | null
   } | null>(null)
   let playStatus = $state<PlayStatus>('idle')
+  // «Продолжать похожими треками» (Settings → General) and the similar
+  // tracks fetched for the current list (see "autoplay tail" below).
+  let autoContinue = $state(true)
+  let autoTail = $state<SearchResult[]>([])
+  // The last fetch for this list failed or brought nothing new.
+  let tailExhausted = $state(false)
 
   // ---- shell: "Now playing" column ----------------------------------------
   // Right-hand column with the loaded track (cover, title, artist, like,
@@ -936,7 +1006,11 @@
   // The playing row as it appears in its source list — carries artistId
   // (for the artist link) and is the seed for "track radio".
   const playingRow = $derived(
-    playing ? (playing.sourceList?.find((r) => r.id === playing!.id) ?? null) : null
+    playing
+      ? (playing.sourceList?.find((r) => r.id === playing!.id) ??
+          autoTail.find((r) => r.id === playing!.id) ??
+          null)
+      : null
   )
   function startRadioFromPlaying(): void {
     if (!playing) return
@@ -1018,16 +1092,37 @@
   // the user's queue first, then the source list. Shuffle picks at random
   // at the moment of the switch, so its "next" can't be listed honestly —
   // the UI says so instead of inventing an order.
+  // The autoplay tail ("similar") is its own group after the list; it only
+  // plays with repeat off.
   const UP_NEXT_LIMIT = 20
   type UpNextRow = { track: SearchResult; index: number }
-  const upNext = $derived.by(() => {
+  type UpNext = {
+    queued: SearchResult[]
+    next: UpNextRow[]
+    similar: UpNextRow[]
+    mode: 'list' | 'shuffle' | 'repeatOne'
+    // The list has ended and the tail is playing.
+    inTail: boolean
+    // Similar tracks are coming but not fetched yet.
+    similarSoon: boolean
+  }
+  const upNext = $derived.by((): UpNext => {
     const p = playing
-    if (!p) return { queued: [] as SearchResult[], next: [] as UpNextRow[], mode: 'list' as const }
+    const none: UpNextRow[] = []
+    if (!p) {
+      return { queued: [], next: none, similar: none, mode: 'list', inTail: false, similarSoon: false }
+    }
     const queued = userQueue
-    if (repeatMode === 'one') return { queued, next: [] as UpNextRow[], mode: 'repeatOne' as const }
-    if (shuffleMode) return { queued, next: [] as UpNextRow[], mode: 'shuffle' as const }
+    const inTail = !!p.cursor?.tail
+    const similar =
+      repeatMode === 'off' ? tailUpcoming(autoTail, p.cursor, p.id, UP_NEXT_LIMIT) : none
+    const similarSoon =
+      autoContinue && repeatMode === 'off' && !tailExhausted && similar.length === 0
+    const base = { queued, similar, inTail, similarSoon }
+    if (repeatMode === 'one') return { ...base, next: none, similar: none, mode: 'repeatOne' }
+    if (shuffleMode && !inTail) return { ...base, next: none, mode: 'shuffle' }
     const next = listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, UP_NEXT_LIMIT)
-    return { queued, next, mode: 'list' as const }
+    return { ...base, next, mode: 'list' }
   })
   function playQueuedAt(i: number): void {
     if (!playing) return
@@ -1036,11 +1131,11 @@
     userQueue = userQueue.filter((_, k) => k !== i)
     void playTrack(track, playing.sourceList, playingContext(), { origin: 'queue' })
   }
-  function playFromUpNext(track: SearchResult, index: number): void {
+  function playFromUpNext(track: SearchResult, index: number, tail = false): void {
     if (!playing) return
     void playTrack(track, playing.sourceList, playingContext(), {
       origin: 'user',
-      cursor: { key: rowKeyOf(track), index }
+      cursor: tail ? { key: rowKeyOf(track), index, tail: true } : { key: rowKeyOf(track), index }
     })
   }
   // Queue popover over the player — for when the window is too narrow for
@@ -1767,7 +1862,8 @@
       currentTime: Number.isFinite(time) ? time : 0
     }
     const idx = playing.cursor?.index
-    if (typeof idx === 'number' && idx >= 0) payload.cursorIndex = idx
+    if (playing.cursor?.tail) payload.afterList = true
+    else if (typeof idx === 'number' && idx >= 0) payload.cursorIndex = idx
     lastSessionSaveAt = Date.now()
     void window.api.session.set(payload).catch((err) => console.warn('session save failed', err))
   }
@@ -1812,11 +1908,15 @@
     const sourceList = list.length > 0 ? list : [trackAsResult]
     // The saved index wins when it still points at this track (duplicate
     // rows); older configs without it fall back to the first match by id.
+    // A track from the autoplay tail is not in the list: its cursor sits
+    // after the list, so the next tracks are similar ones again.
     const ci = saved.cursorIndex
     const cursor: ListCursor | null =
-      typeof ci === 'number' && sourceList[ci]?.id === saved.track.id
-        ? { key: rowKeyOf(sourceList[ci]), index: ci }
-        : cursorFor(sourceList, trackAsResult)
+      saved.afterList && !list.some((r) => r.id === saved.track.id)
+        ? { key: saved.track.id, index: 0, tail: true }
+        : typeof ci === 'number' && sourceList[ci]?.id === saved.track.id
+          ? { key: rowKeyOf(sourceList[ci]), index: ci }
+          : cursorFor(sourceList, trackAsResult)
     playing = {
       id: trackAsResult.id,
       title: trackAsResult.title,
@@ -1857,17 +1957,6 @@
     if (parts.length === 2) return parts[0] * 60 + parts[1]
     if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
     return 0
-  }
-
-  // Russian plural picker — chooses one of three word forms based on the
-  // count's last digit / last two digits. Standard "1 час / 2 часа / 5
-  // часов" rules.
-  function pluralRu(n: number, forms: [string, string, string]): string {
-    const mod10 = n % 10
-    const mod100 = n % 100
-    if (mod10 === 1 && mod100 !== 11) return forms[0]
-    if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return forms[1]
-    return forms[2]
   }
 
   // Renders a total duration as "4 часа 26 минут" / "4 hours 26 minutes".
@@ -2070,11 +2159,13 @@
   async function toggleShuffle(): Promise<void> {
     shuffleMode = !shuffleMode
     shufflePlan = null
+    maybeFetchTail()
     await window.api.settings.setShuffleMode(shuffleMode)
   }
 
   async function cycleRepeat(): Promise<void> {
     repeatMode = repeatMode === 'off' ? 'all' : repeatMode === 'all' ? 'one' : 'off'
+    maybeFetchTail()
     await window.api.settings.setRepeatMode(repeatMode)
   }
 
@@ -2095,9 +2186,9 @@
   }
 
   // ---- toast notifications -----------------------------------------------
-  // Single live toast at a time; new toast replaces the old. Auto-dismisses
-  // after 2.5s. Used for queue actions; later phases can re-use it for
-  // like/dislike feedback etc.
+  // Single live toast at a time; new toast replaces the old. Stays up for a
+  // time that grows with the text (2.5-6 s, see toastDuration). Announced
+  // through a live region that is always in the DOM.
   let toast = $state<{ msg: string; ts: number } | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | null = null
   // First run after an install went through: say which version is running now.
@@ -2114,7 +2205,7 @@
     toastTimer = setTimeout(() => {
       toast = null
       toastTimer = null
-    }, 2500)
+    }, toastDuration(msg))
   }
 
   // ---- confirm dialog ----------------------------------------------------
@@ -2137,6 +2228,9 @@
     message: string,
     opts: { confirmLabel?: string; cancelLabel?: string; danger?: boolean } = {}
   ): Promise<boolean> {
+    // A second question while one is open cancels the first, so its
+    // caller doesn't wait forever.
+    if (confirmDialog) confirmDialog.resolve(false)
     return new Promise<boolean>((resolve) => {
       confirmDialog = {
         message,
@@ -2180,6 +2274,42 @@
   // Bound to the rendered menu node so the clamp effect can measure + position
   // it. Goes null when the menu closes (the {#if} removes the node).
   let ctxMenuEl = $state<HTMLElement | null>(null)
+  // The row the menu was opened from: focus goes back there when the menu
+  // closes from the keyboard or after picking an item.
+  let ctxReturnFocus: HTMLElement | null = null
+
+  // Focus the first enabled item on every open (node reuse included, same
+  // reason as the clamp effect below), so arrows and Enter work right away.
+  $effect(() => {
+    const menu = ctxMenu
+    const node = ctxMenuEl
+    if (!menu || !node) return
+    const raf = requestAnimationFrame(() => {
+      node.querySelector<HTMLElement>('.ctx-item:not(:disabled)')?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(raf)
+  })
+
+  function onCtxMenuKeyDown(e: KeyboardEvent): void {
+    const node = ctxMenuEl
+    if (!node) return
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      closeCtxMenu(true)
+      return
+    }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return
+    e.preventDefault()
+    e.stopPropagation()
+    const items = Array.from(node.querySelectorAll<HTMLButtonElement>('.ctx-item'))
+    const current = items.findIndex((el) => el === document.activeElement)
+    const next = menuNavIndex(
+      current,
+      items.map((el) => !el.disabled),
+      e.key
+    )
+    if (next >= 0) items[next].focus()
+  }
 
   // Keeps the context menu inside the window on EVERY open. The menu opens at
   // the raw click coords (ctxMenu.x/y via the style: directives), so a click
@@ -2236,6 +2366,19 @@
     busyId: string | null
   }
   let addModal = $state<AddToPlaylistState | null>(null)
+  let addCardEl = $state<HTMLElement | null>(null)
+  // The playlists arrive after the card opened (first open of a session):
+  // while focus still sits on the card itself, move it to the search field
+  // or the first tile once they are there.
+  $effect(() => {
+    const el = addCardEl
+    if (!el || !addModal || addModal.loading) return
+    const raf = requestAnimationFrame(() => {
+      if (document.activeElement !== el) return
+      el.querySelector<HTMLElement>('.add-search, .add-tile:not(:disabled)')?.focus()
+    })
+    return () => cancelAnimationFrame(raf)
+  })
   // Editable-playlist cache so re-opening the modal is instant. Dropped on
   // auth refresh / disconnect alongside the other library caches.
   let addablePlaylistsCache: HomeItem[] | null = null
@@ -2633,6 +2776,15 @@
   ): void {
     event.preventDefault()
     event.stopPropagation()
+    // Keep the original return target when the menu is reopened over itself.
+    if (!ctxMenu) {
+      ctxReturnFocus =
+        event.currentTarget instanceof HTMLElement
+          ? event.currentTarget
+          : document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null
+    }
     ctxMenu = {
       x: event.clientX,
       y: event.clientY,
@@ -2640,8 +2792,13 @@
     }
   }
 
-  function closeCtxMenu(): void {
+  // `restoreFocus`: closed from the keyboard or by picking an item, so focus
+  // returns to the row. An outside click leaves focus where the click put it.
+  function closeCtxMenu(restoreFocus = false): void {
     ctxMenu = null
+    const back = ctxReturnFocus
+    ctxReturnFocus = null
+    if (restoreFocus && back && back.isConnected) back.focus({ preventScroll: true })
   }
 
   // onMount stays synchronous so we can return a proper cleanup closure
@@ -2920,6 +3077,7 @@
         !accessDialog &&
         !accountChooser &&
         !profileChooser &&
+        !ctxMenu &&
         playing &&
         !e.altKey &&
         !miniMode
@@ -2990,9 +3148,16 @@
           queueOpen = false
           return
         }
-        if (ctxMenu) closeCtxMenu()
-      } else if (e.key === 'Enter' && confirmDialog) {
-        // Enter confirms — matches OS-level dialog convention.
+        if (ctxMenu) closeCtxMenu(true)
+      } else if (
+        e.key === 'Enter' &&
+        confirmDialog &&
+        !(e.target instanceof Element && e.target.closest('button, a, input, select, textarea'))
+      ) {
+        // Enter on the card itself confirms. On a focused button (the dialog
+        // opens with focus on Cancel) the button's own activation runs, so
+        // Enter never confirms from Cancel.
+        e.preventDefault()
         closeConfirm(true)
       }
     }
@@ -3011,6 +3176,7 @@
       // correct mode.
       shuffleMode = await window.api.settings.getShuffleMode()
       repeatMode = await window.api.settings.getRepeatMode()
+      autoContinue = await window.api.settings.getAutoContinue()
       crossfadeDuration = await window.api.settings.getCrossfadeDuration()
       volume = await window.api.settings.getVolume()
       if (volume >= MIN_RESTORE_VOLUME) lastAudibleVolume = volume
@@ -3739,6 +3905,8 @@
             playing.sourceListTitle = title
             playing.cursor = { key: rowKeyOf(seed), index: 0 }
             shufflePlan = null
+            resetAutoplay()
+            markPlayed(seed, playing.cursor, 'user', tracks)
             // playTrack would have done these two: warm the next radio
             // tracks and save the new source (a paused track wouldn't
             // otherwise persist it before quit).
@@ -3787,7 +3955,7 @@
         playlistView = {
           title: t('downloaded.title'),
           subtitle: t('downloaded.summary', {
-            n: data.tracks.length,
+            count: tc('count.tracks', data.tracks.length),
             size: fmtBytes(data.totalBytes)
           }),
           thumbnail: data.thumbnail,
@@ -3897,6 +4065,10 @@
     if (at && at.id === p.id && rowKeyOf(at) === c!.key) return at
     const byId = p.sourceList.find((r) => r.id === p.id)
     if (byId) return byId
+    const inTail = c?.tail ? autoTail[c.index] : undefined
+    if (inTail && inTail.id === p.id) return inTail
+    const tailById = autoTail.find((r) => r.id === p.id)
+    if (tailById) return tailById
     return { id: p.id, title: p.title, artist: p.artist, duration: '', thumbnail: p.thumbnail }
   }
 
@@ -4056,6 +4228,15 @@
       pendingResumeId === track.id && pendingResumeTime && pendingResumeTime > 1 ? pendingResumeTime : 0
     pendingResumeTime = null
     pendingResumeId = null
+    // Another list (another playlist, search, radio) drops the similar
+    // tracks fetched for the old one.
+    const prevP = playing
+    const sameList =
+      !!prevP &&
+      (src.sourceList === prevP.sourceList ||
+        (!!src.context?.id && src.context.id === prevP.sourceListId))
+    if (!sameList) resetAutoplay()
+    markPlayed(track, src.cursor, origin, src.sourceList)
     playing = {
       id: track.id,
       // Prefer the title we already have from InnerTube (full UTF-8 via
@@ -4207,7 +4388,7 @@
     if (!shufflePlan || shufflePlan.forGen !== committedGen) {
       shufflePlan = {
         forGen: committedGen,
-        index: pickShuffleIndex(playing.sourceList, playing.id, failedKeys, Math.random)
+        index: pickShuffleIndex(playing.sourceList, playing.id, failedKeys, Math.random, listPlayed)
       }
     }
     return shufflePlan.index >= 0 ? shufflePlan.index : undefined
@@ -4223,7 +4404,9 @@
       shuffle: shuffleMode,
       repeat: repeatMode,
       skipKeys: failedKeys,
-      shuffleHint: ensureShufflePlan()
+      shuffleHint: ensureShufflePlan(),
+      played: listPlayed,
+      tail: autoTail
     })
   }
 
@@ -4250,7 +4433,12 @@
   // to a track that ended by itself).
   async function playNext(): Promise<void> {
     if (!playing) return
-    const pick = computeNextPick()
+    let pick = computeNextPick()
+    // End of the list: similar tracks, once fetched.
+    if (!pick && (await waitForTail())) {
+      if (userRequestPending()) return
+      pick = computeNextPick()
+    }
     if (!pick) return
     await playPick(pick, 'next')
   }
@@ -4260,7 +4448,16 @@
     if (!playing) return
     // The user's own click wins.
     if (pending?.kind === 'user') return
-    const pick = computeNextPick()
+    let pick = computeNextPick()
+    if (!pick && tailCanArrive()) {
+      // The list ended before its similar tracks arrived: wait for them.
+      const gen = committedGen
+      playStatus = 'resolving'
+      const fetched = await waitForTail()
+      // A click or a recovery during the wait owns the player now.
+      if (!playing || committedGen !== gen || userRequestPending()) return
+      if (fetched) pick = computeNextPick()
+    }
     if (!pick) {
       isPlaying = false
       if (playStatus === 'resolving') playStatus = playing.streamUrl ? 'playing' : 'idle'
@@ -4288,11 +4485,11 @@
       playHistory = playHistory.slice(0, -1)
       await playTrack(entry, list, playingContext(), {
         origin: 'prev',
-        cursor: cursorFor(list, entry, playing.cursor?.index)
+        cursor: cursorForAny(list, autoTail, entry, playing.cursor?.index)
       })
       return
     }
-    const prev = pickPrevInList(list, playing.cursor, playing.id, failedKeys)
+    const prev = pickPrevInList(list, playing.cursor, playing.id, failedKeys, autoTail)
     if (!prev) return
     await playTrack(prev.track, list, playingContext(), { origin: 'prev', cursor: prev.cursor })
   }
@@ -4308,7 +4505,14 @@
       if (VIDEO_ID_RE.test(id)) ids.push(id)
     }
     for (const q of userQueue) add(q.id)
-    if (shuffleMode) {
+    if (p.cursor?.tail) {
+      // Walking the tail (repeat 'all' leaves it for the list start).
+      if (repeatMode === 'all') {
+        for (const u of listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, PREFETCH_AHEAD + 4)) {
+          if (!failedKeys.has(rowKeyOf(u.track))) add(u.track.id)
+        }
+      }
+    } else if (shuffleMode) {
       const i = ensureShufflePlan()
       if (i !== undefined) add(p.sourceList[i].id)
     } else {
@@ -4316,7 +4520,153 @@
         if (!failedKeys.has(rowKeyOf(u.track))) add(u.track.id)
       }
     }
+    // Similar tracks after the list's last rows.
+    if (repeatMode !== 'all') {
+      for (const u of tailUpcoming(autoTail, p.cursor, p.id, PREFETCH_AHEAD + 4)) {
+        if (!failedKeys.has(rowKeyOf(u.track))) add(u.track.id)
+      }
+    }
     if (ids.length > 0) void window.api.prefetchAudio(ids)
+    maybeFetchTail()
+  }
+
+  // ---- autoplay tail ("continue with similar tracks") ---------------------
+  // When the list runs out (no queue, repeat off), playback goes on with a
+  // YouTube Music mix seeded by the list's last track. The mix is fetched
+  // while the last or second-to-last list track plays, so the switch and the
+  // crossfade go the same way as any list transition. pickNext walks it
+  // after the list; the user queue still comes first.
+
+  // Bumped whenever the tail is dropped, so a fetch for the old list is
+  // ignored when it lands.
+  let tailGen = 0
+  let tailFetch: Promise<void> | null = null
+  // Seeds already asked for the current tail (no repeat fetch per seed).
+  let tailSeedsTried = new Set<string>()
+  // Keys of list rows played since the list (or the user's last pick in it)
+  // started. Shuffle draws without repeats from it.
+  let listPlayed = new Set<string>()
+  // Video ids played this session (oldest first), so a mix doesn't bring
+  // back what was just heard.
+  const SESSION_PLAYED_CAP = 500
+  let sessionPlayed = new Set<string>()
+
+  function resetAutoplay(): void {
+    tailGen++
+    tailFetch = null
+    tailSeedsTried = new Set()
+    autoTail = []
+    tailExhausted = false
+    listPlayed = new Set()
+  }
+
+  function markPlayed(
+    track: SearchResult,
+    cursor: ListCursor | null,
+    origin: PlayOrigin,
+    list: readonly SearchResult[]
+  ): void {
+    sessionPlayed.delete(track.id)
+    sessionPlayed.add(track.id)
+    if (sessionPlayed.size > SESSION_PLAYED_CAP) {
+      const oldest = sessionPlayed.values().next().value
+      if (oldest !== undefined) sessionPlayed.delete(oldest)
+    }
+    // A queued track keeps the list cursor of the row before it.
+    if (origin === 'queue' || !cursor || cursor.tail) return
+    // A track the user picked starts a new shuffle round.
+    if (origin === 'user') listPlayed = new Set()
+    listPlayed.add(cursor.key)
+    // Repeat 'all' in shuffle: a new round once every row has played.
+    if (shuffleMode && repeatMode === 'all') {
+      const left = list.some((r) => !r.unavailable && !listPlayed.has(rowKeyOf(r)))
+      if (!left) listPlayed = new Set([cursor.key])
+    }
+  }
+
+  // Read through a call so TS doesn't keep a narrowing across an await.
+  function userRequestPending(): boolean {
+    return pending?.kind === 'user'
+  }
+
+  // A fetch is running, or one would start right now.
+  function tailCanArrive(): boolean {
+    if (tailFetch) return true
+    maybeFetchTail()
+    return tailFetch !== null
+  }
+
+  // Waits for the running tail fetch (starting one if due). True when it
+  // finished for the same track, so a fresh pick is worth trying.
+  async function waitForTail(): Promise<boolean> {
+    if (!tailCanArrive()) return false
+    const f = tailFetch
+    const gen = committedGen
+    const tg = tailGen
+    if (f) await f
+    return !!playing && committedGen === gen && tailGen === tg
+  }
+
+  function maybeFetchTail(): void {
+    const p = playing
+    if (!p || !autoContinue || repeatMode !== 'off' || tailFetch || tailExhausted) return
+    // Offline: try again on a later track instead of giving up.
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return
+    const seed = tailSeed({
+      list: p.sourceList,
+      cursor: p.cursor,
+      currentId: p.id,
+      shuffle: shuffleMode,
+      repeat: repeatMode,
+      tail: autoTail,
+      skipKeys: failedKeys,
+      played: listPlayed
+    })
+    if (!seed || !VIDEO_ID_RE.test(seed) || tailSeedsTried.has(seed)) return
+    tailSeedsTried.add(seed)
+    const gen = tailGen
+    tailFetch = (async () => {
+      try {
+        const rows = await window.api.metadata.radio(seed)
+        if (gen !== tailGen) return
+        const exclude = new Set<string>(sessionPlayed)
+        exclude.add(seed)
+        for (const r of playing?.sourceList ?? []) exclude.add(r.id)
+        for (const r of autoTail) exclude.add(r.id)
+        const fresh = filterTailRows(rows, exclude, (id) => VIDEO_ID_RE.test(id))
+        if (fresh.length === 0) {
+          tailExhausted = true
+          console.warn('[autoplay] no new similar tracks for', seed)
+          return
+        }
+        autoTail = [...autoTail, ...fresh]
+        console.info('[autoplay] similar tracks added:', fresh.length, 'seed', seed)
+      } catch (err) {
+        if (gen !== tailGen) return
+        tailExhausted = true
+        console.warn('[autoplay] similar tracks fetch failed for', seed, err)
+      } finally {
+        if (gen === tailGen) tailFetch = null
+      }
+      // Warm the first similar tracks now that they are known.
+      if (gen === tailGen) prefetchUpcoming()
+    })()
+  }
+
+  async function changeAutoContinue(on: boolean): Promise<void> {
+    autoContinue = on
+    if (on) {
+      tailExhausted = false
+      maybeFetchTail()
+    } else {
+      // Already playing a similar track: it finishes, nothing follows.
+      tailGen++
+      tailFetch = null
+      tailSeedsTried = new Set()
+      autoTail = []
+      tailExhausted = false
+    }
+    await window.api.settings.setAutoContinue(on)
   }
 
   // Fired when the active <audio> finishes a track naturally. Respects
@@ -5136,6 +5486,26 @@
     </section>
   {/snippet}
 
+  <!-- Empty state: centred in what's left of the view below any header. -->
+  {#snippet emptyState(icon: string, title: string, text: string | null, actions: EmptyAction[])}
+    <div class="empty-state">
+      <span class="empty-icon" aria-hidden="true">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d={icon} /></svg>
+      </span>
+      <h2 class="empty-title">{title}</h2>
+      {#if text}
+        <p class="empty-text">{text}</p>
+      {/if}
+      {#if actions.length > 0}
+        <div class="empty-actions">
+          {#each actions as a (a.label)}
+            <button class="empty-btn" class:primary={a.primary} onclick={a.onClick}>{a.label}</button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/snippet}
+
   <!-- Up next: the user's queue, then the source list (or a note when
        shuffle / repeat-one make the order unknowable). Shared by the
        Now-playing column and the queue popover. -->
@@ -5168,12 +5538,22 @@
       </p>
     {:else if upNext.mode === 'repeatOne'}
       <p class="q-note">{t('np.queueRepeatOne')}</p>
-    {:else if upNext.next.length === 0}
-      <p class="q-note">{t('np.queueEnd')}</p>
-    {:else}
+    {:else if upNext.next.length > 0}
       {#each upNext.next as u, i (i + ':' + u.track.id)}
         {@render queueRow(u.track, () => playFromUpNext(u.track, u.index))}
       {/each}
+    {:else if upNext.similar.length === 0}
+      <p class="q-note">{upNext.similarSoon ? t('np.queueSimilarSoon') : t('np.queueEnd')}</p>
+    {/if}
+    {#if upNext.similar.length > 0}
+      <div class="q-label q-label-similar">
+        <span>{t('np.similar')}</span>
+        {#if !upNext.inTail}<span class="q-chip">{t('np.similarAfterList')}</span>{/if}
+      </div>
+      {#each upNext.similar as u, i (i + ':' + u.track.id)}
+        {@render queueRow(u.track, () => playFromUpNext(u.track, u.index, true))}
+      {/each}
+      <p class="q-note q-note-similar">{t('np.similarHint')}</p>
     {/if}
   {/snippet}
 
@@ -5225,6 +5605,7 @@
           <button
             class="nav"
             class:active={view === 'home'}
+            aria-current={view === 'home' ? 'page' : undefined}
             onclick={() => navigate({ kind: 'home' })}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3z" /></svg>
@@ -5233,6 +5614,7 @@
           <button
             class="nav"
             class:active={view === 'library'}
+            aria-current={view === 'library' ? 'page' : undefined}
             onclick={openLibrary}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M5 4v16M10 4v16M15 4l5 16" /></svg>
@@ -5241,6 +5623,7 @@
           <button
             class="nav"
             class:active={view === 'playlist' && isDownloadedId(openPlaylistId)}
+            aria-current={view === 'playlist' && isDownloadedId(openPlaylistId) ? 'page' : undefined}
             onclick={() => navigate({ kind: 'playlist', id: DOWNLOADED_ID })}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14" /></svg>
@@ -5256,6 +5639,7 @@
               <button
                 class="pin-row"
                 class:active={view === 'playlist' && openPlaylistId === p.id}
+                aria-current={view === 'playlist' && openPlaylistId === p.id ? 'page' : undefined}
                 title={p.title}
                 onclick={() =>
                   openPlaylist(p.id, { fallbackTitle: p.title, fallbackThumbnail: p.thumbnail })}
@@ -5306,6 +5690,7 @@
         <button
           class="nav"
           class:active={view === 'settings'}
+          aria-current={view === 'settings' ? 'page' : undefined}
           onclick={() => openSettings()}
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1" /><circle cx="15" cy="6" r="2" /><circle cx="9" cy="12" r="2" /><circle cx="17" cy="18" r="2" /></svg>
@@ -5354,7 +5739,9 @@
 
       <section class="view-wrap">
         {#if view === 'home'}
-          {#if homeLoading}
+          <!-- Before the first load finishes there is nothing to show yet:
+               the skeleton, not the empty state. -->
+          {#if homeLoading || (homeSections === null && !homeError)}
             <div class="skel-page" role="status" aria-busy="true">
               <span class="sr-only">{t('home.loading')}</span>
               <section class="section" aria-hidden="true">
@@ -5371,12 +5758,10 @@
               {@render skelShelf()}
               {@render skelShelf()}
             </div>
-          {:else if homeError}
-            <p class="status error" role="alert">{errText(homeError)}</p>
-            <button onclick={() => loadHome()}>{t('home.retry')}</button>
-          {:else if homeSections && homeSections.length > 0}
+          {:else}
             <!-- Pinned playlists + Downloaded as wide tiles: the places the
-                 user actually returns to, one click from the start page. -->
+                 user actually returns to, one click from the start page.
+                 Always shown, also offline and when YouTube sent nothing. -->
             <section class="section">
               <h3>{t('nav.pinned')}</h3>
               <div class="pin-tiles">
@@ -5416,6 +5801,20 @@
                 </button>
               </div>
             </section>
+            {#if homeError?.kind === 'offline'}
+              {@render emptyState(EMPTY_ICONS.offline, t('home.offline'), t('home.offlineText'), [
+                { label: t('empty.openDownloaded'), onClick: openDownloaded, primary: true },
+                { label: t('home.retry'), onClick: () => void loadHome({ force: true }) }
+              ])}
+            {:else if homeError}
+              <p class="status error" role="alert">{errText(homeError)}</p>
+              <div class="status-actions">
+                <button class="empty-btn primary" onclick={() => void loadHome({ force: true })}>
+                  {t('home.retry')}
+                </button>
+                <button class="empty-btn" onclick={openDownloaded}>{t('empty.openDownloaded')}</button>
+              </div>
+            {:else if homeSections && homeSections.length > 0}
             {#each homeSections as section (section.title)}
               <section class="section shelf">
                 <div class="shelf-head">
@@ -5455,8 +5854,11 @@
                 </div>
               </section>
             {/each}
-          {:else}
-            <p class="status">{t('home.empty')}</p>
+            {:else}
+              {@render emptyState(EMPTY_ICONS.home, t('home.empty'), t('home.emptyText'), [
+                { label: t('common.refresh'), onClick: () => void loadHome({ force: true }), primary: true }
+              ])}
+            {/if}
           {/if}
         {:else if view === 'search'}
           {#if !searched && !searching && !searchError}
@@ -5469,7 +5871,9 @@
             <p class="status error" role="alert">{errText(searchError)}</p>
           {/if}
           {#if searched && !searching && searchResults.length === 0 && !searchError}
-            <p class="status">{t('search.empty')}</p>
+            {@render emptyState(EMPTY_ICONS.search, t('search.empty'), t('search.emptyText', { query: searchedQuery }), [
+              { label: t('search.clear'), onClick: clearSearch, primary: true }
+            ])}
           {/if}
           {#if searchResults.length > 0}
             <h3 class="results-title">{t('search.resultsFor', { query: searchedQuery })}</h3>
@@ -5592,7 +5996,7 @@
                 </div>
                 {#if !playlistLoading}
                   <div class="playlist-count">
-                    {t('playlist.count', { n: playlistView.tracks.length })}
+                    {tc('count.tracks', playlistView.tracks.length)}
                     {#if playlistTotalSeconds > 0}
                       · {formatTotalDuration(playlistTotalSeconds, lang)}
                     {/if}
@@ -5785,8 +6189,25 @@
               <button onclick={() => void loadPlaylistData(retryId)}>{t('err.retry')}</button>
             {/if}
           {/if}
-          {#if !playlistLoading && isDownloadedId(openPlaylistId) && playlistView && playlistView.tracks.length === 0}
-            <p class="status empty">{t('downloaded.empty')}</p>
+          {#if !playlistLoading && !playlistError && playlistView && playlistView.tracks.length === 0}
+            {#if isDownloadedId(openPlaylistId)}
+              {@render emptyState(EMPTY_ICONS.download, t('downloaded.empty'), t('downloaded.emptyText'), [
+                { label: t('empty.openLibrary'), onClick: openLibrary, primary: true }
+              ])}
+            {:else if isLikedMusicId(openPlaylistId)}
+              {@render emptyState(EMPTY_ICONS.heart, t('empty.liked'), t('empty.likedText'), [
+                { label: t('empty.openHome'), onClick: () => navigate({ kind: 'home' }), primary: true }
+              ])}
+            {:else if isRadioId(openPlaylistId)}
+              {@const radioId = openPlaylistId}
+              {@render emptyState(EMPTY_ICONS.radio, t('empty.radio'), t('empty.radioText'), [
+                { label: t('home.retry'), onClick: () => { if (radioId) void loadPlaylistData(radioId) }, primary: true }
+              ])}
+            {:else}
+              {@render emptyState(EMPTY_ICONS.playlist, t('empty.playlist'), t('empty.playlistText'), [
+                { label: t('empty.findTracks'), onClick: focusSearch, primary: true }
+              ])}
+            {/if}
           {/if}
           {#if playlistView && playlistView.tracks.length > 0}
             <div class="track-head" aria-hidden="true">
@@ -5987,6 +6408,10 @@
                   class="artist-photo"
                   style:background-image={`url("${artistView.thumbnail}")`}
                 ></div>
+              {:else}
+                <div class="artist-photo artist-photo-empty" aria-hidden="true">
+                  <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d={EMPTY_ICONS.artist} /></svg>
+                </div>
               {/if}
               <div class="artist-info">
                 <div class="artist-name">{artistView.title || t('artist.untitled')}</div>
@@ -6121,6 +6546,13 @@
                 </ul>
               </div>
             {/if}
+            {#if artistView.songs.length === 0 && !artistLoading}
+              {#if artistView.sections.length === 0}
+                {@render emptyState(EMPTY_ICONS.artist, t('artist.empty'), null, [])}
+              {:else}
+                <p class="status">{t('artist.empty')}</p>
+              {/if}
+            {/if}
             {#each artistView.sections as section (section.title)}
               <div class="section">
                 <h3>{section.title}</h3>
@@ -6213,6 +6645,14 @@
                     </button>
                   </div>
                 {/snippet}
+                {#snippet autoContinueCtl()}
+                  {@render switchBtn(
+                    autoContinue,
+                    t('settings.autoContinue.title'),
+                    false,
+                    () => void changeAutoContinue(!autoContinue)
+                  )}
+                {/snippet}
                 {#snippet autoUpdateCtl()}
                   {@render switchBtn(
                     updateState?.autoUpdate ?? true,
@@ -6225,6 +6665,11 @@
                   {@render setRow(t('settings.lang.title'), t('settings.lang.hint'), langCtl)}
                   {@render setRow(t('settings.startTab.title'), t('settings.startTab.hint'), startTabCtl)}
                   {@render setRow(t('settings.closeAction.title'), t('settings.closeAction.hint'), closeCtl)}
+                  {@render setRow(
+                    t('settings.autoContinue.title'),
+                    t('settings.autoContinue.hint'),
+                    autoContinueCtl
+                  )}
                 </section>
                 <h4 class="set-group-label">{t('settings.group.updates')}</h4>
                 <section class="set-group">
@@ -6402,7 +6847,7 @@
                     t('settings.cache.title'),
                     cacheStats
                       ? t('settings.cache.stats', {
-                          tracks: cacheStats.tracks,
+                          count: tc('count.tracks', cacheStats.tracks),
                           size: fmtBytes(cacheStats.bytes)
                         })
                       : t('settings.cache.loading'),
@@ -6821,7 +7266,10 @@
               </div>
             </div>
           {:else if libraryPlaylists}
-            <p class="status">В библиотеке пока пусто.</p>
+            {@render emptyState(EMPTY_ICONS.library, t('library.empty'), t('library.emptyText'), [
+              { label: t('common.refresh'), onClick: () => void loadLibraryData({ force: true }), primary: true },
+              { label: t('library.openYtm'), onClick: () => window.open('https://music.youtube.com/', '_blank') }
+            ])}
           {/if}
         {/if}
       </section>
@@ -6834,9 +7282,15 @@
           </div>
           <div class="np-scroll">
           <div class="np-label" title={playing.sourceListTitle ?? ''}>
-            {playing.sourceListTitle
-              ? t('np.labelFrom', { title: playing.sourceListTitle })
-              : t('np.label')}
+            {#if playing.cursor?.tail}
+              {playing.sourceListTitle
+                ? t('np.labelFromSimilar', { title: playing.sourceListTitle })
+                : t('np.labelSimilar')}
+            {:else}
+              {playing.sourceListTitle
+                ? t('np.labelFrom', { title: playing.sourceListTitle })
+                : t('np.label')}
+            {/if}
           </div>
           <img
             class="np-col-cover"
@@ -6932,7 +7386,8 @@
             onchange={onSeekCommit}
             disabled={!duration}
             style:--p="{duration ? (currentTime / duration) * 100 : 0}%"
-            aria-label="Прогресс трека"
+            aria-label={t('player.seek')}
+            aria-valuetext={`${fmtTime(currentTime)} / ${fmtTime(duration)}`}
           />
         </div>
 
@@ -6990,6 +7445,7 @@
               class="ctrl small mode"
               class:active={shuffleMode}
               onclick={toggleShuffle}
+              aria-pressed={shuffleMode}
               aria-label={t('player.shuffle')}
               title={t('player.shuffle')}
             >
@@ -7044,6 +7500,7 @@
               class="ctrl small mode"
               class:active={repeatMode !== 'off'}
               onclick={cycleRepeat}
+              aria-pressed={repeatMode !== 'off'}
               aria-label={t('player.repeat.' + repeatMode)}
               title={t('player.repeat.' + repeatMode)}
             >
@@ -7157,7 +7614,12 @@
               </svg>
             </button>
           <div class="volume" use:volumeWheel>
-            <button class="ctrl small" onclick={toggleMute} aria-label={muted ? 'Включить звук' : 'Выключить звук'}>
+            <button
+              class="ctrl small"
+              onclick={toggleMute}
+              aria-label={muted || volume === 0 ? t('player.unmute') : t('player.mute')}
+              title={muted || volume === 0 ? t('player.unmute') : t('player.mute')}
+            >
               {#if muted || volume === 0}
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"
                   ><path
@@ -7185,6 +7647,8 @@
               value={muted ? 0 : volume}
               oninput={onVolumeInput}
               style:--p="{(muted ? 0 : volume) * 100}%"
+              aria-label={t('player.volume')}
+              aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
             />
           </div>
           </div>
@@ -7299,7 +7763,8 @@
               onfocus={openMiniVol}
               onblur={closeMiniVolSoon}
               style:--p="{(muted ? 0 : volume) * 100}%"
-              aria-label={t('player.mute')}
+              aria-label={t('player.volume')}
+              aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
             />
           </div>
         </div>
@@ -7340,6 +7805,8 @@
             max={Math.max(0, duration)}
             step="0.1"
             value={currentTime}
+            aria-label={t('player.seek')}
+            aria-valuetext={`${fmtTime(currentTime)} / ${fmtTime(duration)}`}
             onpointerdown={() => (seeking = true)}
             oninput={(e) => {
               const v = parseFloat((e.currentTarget as HTMLInputElement).value)
@@ -7365,17 +7832,17 @@
                 <div class="mini-artist" title={playing.artist}>{playing.artist}</div>
               </div>
               <div class="mini-controls">
-                <button class="mini-btn" onclick={() => void playPrev()} title={t('player.prev')}>
+                <button class="mini-btn" onclick={() => void playPrev()} title={t('player.prev')} aria-label={t('player.prev')}>
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
                 </button>
-                <button class="mini-btn mini-btn-primary" onclick={togglePlay} title={isPlaying ? t('player.pause') : t('player.play')}>
+                <button class="mini-btn mini-btn-primary" onclick={togglePlay} title={isPlaying ? t('player.pause') : t('player.play')} aria-label={isPlaying ? t('player.pause') : t('player.play')}>
                   {#if isPlaying}
                     <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
                   {:else}
                     <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M9 5v14l11-7z"/></svg>
                   {/if}
                 </button>
-                <button class="mini-btn" onclick={() => void playNext()} title={t('player.next')}>
+                <button class="mini-btn" onclick={() => void playNext()} title={t('player.next')} aria-label={t('player.next')}>
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M6 18l8.5-6L6 6zM16 6h2v12h-2z"/></svg>
                 </button>
                 {@render miniVolume('left')}
@@ -7384,6 +7851,7 @@
                   class:liked={playingLiked}
                   onclick={() => void togglePlayingLikeFromBar()}
                   title={playingLiked ? t('like.remove') : t('like.add')}
+                  aria-label={playingLiked ? t('like.remove') : t('like.add')}
                 >
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d={playingLiked ? CTX_ICONS.like : CTX_ICONS.unlike}/></svg>
                 </button>
@@ -7391,6 +7859,7 @@
                   class="mini-btn"
                   onclick={() => void window.api.window.setMiniLayout('square')}
                   title={t('mini.switchToSquare')}
+                  aria-label={t('mini.switchToSquare')}
                 >
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M4 4h7v7H4zm9 0h7v7h-7zM4 13h7v7H4zm9 0h7v7h-7z"/></svg>
                 </button>
@@ -7398,6 +7867,7 @@
                   class="mini-btn"
                   onclick={() => void window.api.window.exitMini()}
                   title={t('mini.exit')}
+                  aria-label={t('mini.exit')}
                 >
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M5 5h6V3H3v8h2zm14 0h-6V3h8v8h-2zM5 19h6v2H3v-8h2zm14 0h-6v2h8v-8h-2z"/></svg>
                 </button>
@@ -7411,6 +7881,7 @@
                 class="mini-btn mini-btn-bare"
                 onclick={() => void window.api.window.setMiniLayout('compact')}
                 title={t('mini.switchToCompact')}
+                aria-label={t('mini.switchToCompact')}
               >
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M3 5h18v6H3zm0 8h18v6H3z"/></svg>
               </button>
@@ -7418,6 +7889,7 @@
                 class="mini-btn mini-btn-bare"
                 onclick={() => void window.api.window.exitMini()}
                 title={t('mini.exit')}
+                aria-label={t('mini.exit')}
               >
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M5 5h6V3H3v8h2zm14 0h-6V3h8v8h-2zM5 19h6v2H3v-8h2zm14 0h-6v2h8v-8h-2z"/></svg>
               </button>
@@ -7427,7 +7899,7 @@
                 class="mini-cover-lg"
                 onclick={togglePlay}
                 style:background-image={`url("${thumbnailFor(playing.id, playing.thumbnail)}")`}
-                title={isPlaying ? t('player.pause') : t('player.play')}
+                title={isPlaying ? t('player.pause') : t('player.play')} aria-label={isPlaying ? t('player.pause') : t('player.play')}
               >
                 <span class="mini-cover-overlay" aria-hidden="true">
                   {#if isPlaying}
@@ -7444,17 +7916,17 @@
               <div class="mini-artist" title={playing.artist}>{playing.artist}</div>
             </div>
             <div class="mini-controls mini-controls-square">
-              <button class="mini-btn" onclick={() => void playPrev()} title={t('player.prev')}>
+              <button class="mini-btn" onclick={() => void playPrev()} title={t('player.prev')} aria-label={t('player.prev')}>
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
               </button>
-              <button class="mini-btn mini-btn-primary" onclick={togglePlay} title={isPlaying ? t('player.pause') : t('player.play')}>
+              <button class="mini-btn mini-btn-primary" onclick={togglePlay} title={isPlaying ? t('player.pause') : t('player.play')} aria-label={isPlaying ? t('player.pause') : t('player.play')}>
                 {#if isPlaying}
                   <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
                 {:else}
                   <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M9 5v14l11-7z"/></svg>
                 {/if}
               </button>
-              <button class="mini-btn" onclick={() => void playNext()} title={t('player.next')}>
+              <button class="mini-btn" onclick={() => void playNext()} title={t('player.next')} aria-label={t('player.next')}>
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 18l8.5-6L6 6zM16 6h2v12h-2z"/></svg>
               </button>
               <button
@@ -7462,6 +7934,7 @@
                 class:liked={playingLiked}
                 onclick={() => void togglePlayingLikeFromBar()}
                 title={playingLiked ? t('like.remove') : t('like.add')}
+                aria-label={playingLiked ? t('like.remove') : t('like.add')}
               >
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d={playingLiked ? CTX_ICONS.like : CTX_ICONS.unlike}/></svg>
               </button>
@@ -7480,23 +7953,26 @@
     <div
       class="ctx-menu"
       role="menu"
+      tabindex="-1"
       bind:this={ctxMenuEl}
       style:left="{ctxMenu.x}px"
       style:top="{ctxMenu.y}px"
+      onkeydown={onCtxMenuKeyDown}
       transition:scale={{ duration: motion(130), start: 0.94, opacity: 0, easing: quintOut }}
     >
       {#each ctxMenu.items as item}
         <button
           class="ctx-item"
           class:danger={item.danger}
+          role="menuitem"
           disabled={item.disabled}
           onclick={() => {
             item.onSelect()
-            closeCtxMenu()
+            closeCtxMenu(true)
           }}
         >
           {#if item.iconPath}
-            <span class="ctx-icon">
+            <span class="ctx-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
                 <path d={item.iconPath} />
               </svg>
@@ -7527,9 +8003,17 @@
         if (e.target === e.currentTarget) closeAddToPlaylist()
       }}
     >
-      <div class="add-card" role="dialog" aria-modal="true" tabindex="-1">
+      <div
+        class="add-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-modal-title"
+        tabindex="-1"
+        bind:this={addCardEl}
+        use:dialogFocus={{ initial: '.add-search, .add-tile:not(:disabled)', fallback: 'node' }}
+      >
         <div class="add-head">
-          <div class="add-title">{t('addModal.title')}</div>
+          <div class="add-title" id="add-modal-title">{t('addModal.title')}</div>
           <button class="add-close" onclick={closeAddToPlaylist} aria-label={t('addModal.close')}>
             <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
               <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
@@ -7558,6 +8042,7 @@
               type="text"
               bind:value={addModal.query}
               placeholder={t('addModal.search')}
+              aria-label={t('addModal.search')}
             />
           {/if}
 
@@ -7609,11 +8094,14 @@
     </div>
   {/if}
 
-  <!-- Toast: bottom-centre, above the player bar. Single live message,
-       auto-dismisses after 2.5s. Used for "Added to queue" etc. -->
-  {#if toast}
-    <div class="toast" role="status">{toast.msg}</div>
-  {/if}
+  <!-- Toast: bottom-centre, above the player bar (bottom of the card in mini
+       mode). The live region stays mounted so screen readers announce each
+       new message; only the visible pill comes and goes. -->
+  <div class="toast-live" role="status" aria-live="polite">
+    {#if toast}
+      <div class="toast">{toast.msg}</div>
+    {/if}
+  </div>
 
   <!-- Rendered before the confirm and access dialogs on purpose: those
        share the backdrop z-index, so one opened while a chooser is up must
@@ -7639,6 +8127,7 @@
         aria-labelledby="prof-chooser-title"
         tabindex="-1"
         bind:this={profChooserEl}
+        use:dialogFocus={{ initial: null }}
       >
         <h3 class="access-title" id="prof-chooser-title">
           {t('profile.chooser.title', { browser: profBrowser })}
@@ -7683,6 +8172,7 @@
         aria-labelledby="acct-chooser-title"
         tabindex="-1"
         bind:this={acctChooserEl}
+        use:dialogFocus={{ initial: null }}
       >
         <h3 class="access-title" id="acct-chooser-title">{t('account.chooser.title')}</h3>
         <div class="confirm-message">
@@ -7720,8 +8210,15 @@
         if (e.target === e.currentTarget) closeConfirm(false)
       }}
     >
-      <div class="confirm-card" role="dialog" aria-modal="true" tabindex="-1">
-        <div class="confirm-message">{confirmDialog.message}</div>
+      <div
+        class="confirm-card"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="confirm-message"
+        tabindex="-1"
+        use:dialogFocus={{ initial: '.confirm-btn.cancel' }}
+      >
+        <div class="confirm-message" id="confirm-message">{confirmDialog.message}</div>
         <div class="confirm-actions">
           <button class="confirm-btn cancel" onclick={() => closeConfirm(false)}>
             {confirmDialog.cancelLabel}
@@ -7751,9 +8248,17 @@
         if (e.target === e.currentTarget) accessDialog = null
       }}
     >
-      <div class="confirm-card access-card" role="dialog" aria-modal="true" tabindex="-1">
-        <h3 class="access-title">{t('access.title')}</h3>
-        <div class="confirm-message">{t('access.body', { browser: accessDialog.browser })}</div>
+      <div
+        class="confirm-card access-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="access-title"
+        aria-describedby="access-body"
+        tabindex="-1"
+        use:dialogFocus={{ initial: '.confirm-btn.ok' }}
+      >
+        <h3 class="access-title" id="access-title">{t('access.title')}</h3>
+        <div class="confirm-message" id="access-body">{t('access.body', { browser: accessDialog.browser })}</div>
         <div class="confirm-actions">
           <button class="confirm-btn cancel" onclick={() => (accessDialog = null)}>
             {t('access.later')}
@@ -9299,7 +9804,7 @@
   .settings-sig {
     margin: 1.5rem 0 0.5rem;
     text-align: center;
-    color: #6c5d8a;
+    color: var(--ink-3);
     font-size: 0.78rem;
   }
 
@@ -9748,6 +10253,86 @@
 
   .status.error {
     color: #ff6b9d;
+  }
+  .status-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  /* ---- empty states (emptyState snippet) --------------------------------- */
+  /* Grows into whatever height the view has left below its header and
+     centres itself there (.view-wrap is a flex column). */
+  .empty-state {
+    flex: 1 0 auto;
+    align-self: center;
+    width: 100%;
+    max-width: 440px;
+    min-height: 260px;
+    padding: var(--space-8) var(--space-4);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-3);
+    text-align: center;
+  }
+  .empty-icon {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .empty-title {
+    margin: var(--space-1) 0 0;
+    font-family: var(--font-display);
+    font-size: var(--text-xl);
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--ink-1);
+  }
+  .empty-text {
+    margin: 0;
+    font-size: var(--text-base);
+    line-height: 1.5;
+    color: var(--ink-2);
+  }
+  .empty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+    margin-top: var(--space-2);
+  }
+  /* Overrides the generic accent `button` pill: primary = light pill,
+     secondary = outline pill. */
+  .empty-btn {
+    height: 40px;
+    padding: 0 20px;
+    border: 1px solid var(--outline);
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--ink-1);
+    font-size: var(--text-md);
+    font-weight: 500;
+    transition: background var(--dur-fast) var(--ease-out);
+  }
+  .empty-btn:hover {
+    background: var(--surface-hover);
+  }
+  .empty-btn.primary {
+    border-color: transparent;
+    background: var(--ink-1);
+    color: #150b18;
+    font-weight: 600;
+  }
+  .empty-btn.primary:hover {
+    background: #ffffff;
   }
 
   /* ---- home grid ---------------------------------------------------------- */
@@ -10463,7 +11048,7 @@
   .track-li.unavailable .track-row,
   .track-li.unavailable .dl-btn,
   .track-li.unavailable .like-btn {
-    opacity: 0.4;
+    opacity: 0.55;
     cursor: not-allowed;
   }
   .track-li.unavailable .title,
@@ -10588,6 +11173,13 @@
     background-repeat: no-repeat;
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55),
       0 0 0 1px rgba(var(--accent-rgb), 0.22);
+  }
+  .artist-photo-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background-color: rgba(255, 255, 255, 0.06);
+    color: var(--ink-3);
   }
   .artist-info {
     display: flex;
@@ -10987,6 +11579,26 @@
     font-size: var(--text-sm);
     color: var(--ink-3);
   }
+  .q-label-similar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 14px;
+  }
+  .q-chip {
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: rgba(var(--accent-rgb), 0.16);
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .q-note-similar {
+    padding-top: 8px;
+    line-height: 1.45;
+  }
   .q-row {
     display: flex;
     align-items: center;
@@ -11109,12 +11721,16 @@
     text-align: left;
     cursor: pointer;
   }
-  .ctx-item:hover:not(:disabled) {
+  .ctx-item:hover:not(:disabled),
+  .ctx-item:focus-visible {
     background: rgba(var(--accent-rgb), 0.18);
     color: #ffffff;
   }
+  .ctx-item:focus-visible {
+    outline-offset: -2px;
+  }
   .ctx-item:disabled {
-    opacity: 0.4;
+    opacity: 0.55;
     cursor: default;
   }
   .ctx-item.danger {
@@ -11566,8 +12182,12 @@
     font-size: 0.85rem;
     outline: none;
   }
+  .add-search:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
   .add-search::placeholder {
-    color: #8a7daa;
+    color: var(--ink-3);
   }
   .add-search:focus {
     border-color: rgba(var(--accent-rgb), 0.55);
@@ -11621,7 +12241,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    color: #8a7daa;
+    color: var(--ink-3);
   }
   .add-tile-overlay {
     position: absolute;
@@ -11659,6 +12279,16 @@
     color: #ffffff;
   }
 
+  /* Always-mounted live region; takes no space in the layout. The pill
+     inside is position: fixed, so it still lands relative to the window. */
+  .toast-live {
+    position: fixed;
+    /* A fixed box is its own stacking context: carry the toast's layer. */
+    z-index: 999;
+    width: 0;
+    height: 0;
+    overflow: visible;
+  }
   .toast {
     position: fixed;
     left: 50%;
@@ -11682,6 +12312,15 @@
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
     pointer-events: none;
     animation: toast-in 0.18s ease-out;
+  }
+  /* The mini window is ~108-320px tall: sit at the bottom edge of the card
+     instead of 110px up (off-screen in the compact pill). */
+  main.mini .toast {
+    bottom: 8px;
+    max-width: calc(100vw - 16px);
+    padding: 0.35rem 0.8rem;
+    font-size: 0.75rem;
+    border-radius: 14px;
   }
   @keyframes toast-in {
     from { opacity: 0; transform: translateX(-50%) translateY(8px); }

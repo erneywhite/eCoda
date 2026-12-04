@@ -43,6 +43,8 @@ import {
   checkBrowserAccess,
   getDefaultTab,
   setDefaultTab,
+  getAutoContinue,
+  setAutoContinue,
   getPinnedPlaylists,
   togglePinnedPlaylist,
   updatePinSnapshot,
@@ -1260,6 +1262,8 @@ app.whenReady().then(async () => {
   ipcMain.handle('window:exitMini', () => exitMiniMode())
   ipcMain.handle('settings:getDefaultTab', () => getDefaultTab())
   ipcMain.handle('settings:setDefaultTab', (_event, tab: unknown) => setDefaultTab(tab))
+  ipcMain.handle('settings:getAutoContinue', () => getAutoContinue())
+  ipcMain.handle('settings:setAutoContinue', (_event, on: unknown) => setAutoContinue(on))
   ipcMain.handle('settings:getPinned', () => getPinnedPlaylists())
   ipcMain.handle('settings:togglePin', (_event, item: PinnedPlaylist) =>
     togglePinnedPlaylist(item)

@@ -286,6 +286,8 @@ export interface LastSession {
   // Index of the playing row in sourceList (stored verbatim; absent in
   // sessions saved by older versions).
   cursorIndex?: number
+  // The track came from the autoplay tail, not from sourceList.
+  afterList?: boolean
 }
 
 export interface CacheVerifyResult {
@@ -429,6 +431,8 @@ export interface EcodaApi {
     // A stored 'search' or unknown value reads as 'home'.
     getDefaultTab: () => Promise<DefaultTab>
     setDefaultTab: (tab: DefaultTab) => Promise<void>
+    getAutoContinue: () => Promise<boolean>
+    setAutoContinue: (on: boolean) => Promise<void>
     getPinned: () => Promise<PinnedPlaylist[]>
     togglePin: (item: PinnedPlaylist) => Promise<boolean>
     updatePinSnapshot: (item: PinnedPlaylist) => Promise<void>

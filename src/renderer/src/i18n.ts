@@ -28,11 +28,22 @@ const RU: Strings = {
   'np.queueShuffleNoTitle': 'Дальше — случайный трек',
   'np.queueRepeatOne': 'Этот трек стоит на повторе',
   'np.queueEnd': 'После этого трека ничего нет',
+  'np.queueSimilarSoon': 'Дальше — похожие треки',
+  'np.labelSimilar': 'Сейчас играет · похожие',
+  'np.labelFromSimilar': 'Сейчас играет · из «{title}» · похожие',
+  'np.similar': 'Похожие',
+  'np.similarAfterList': 'после конца плейлиста',
+  'np.similarHint':
+    'Похожие треки подбирает YouTube Music по последнему треку списка. Отключить можно в «Настройки → Общие».',
+  'settings.autoContinue.title': 'Продолжать похожими треками',
+  'settings.autoContinue.hint':
+    'Когда плейлист закончится, дальше заиграют похожие треки из YouTube Music. С повтором не включается.',
   'player.queue': 'Очередь',
   'downloaded.title': 'Скачанные',
-  'downloaded.subtitle': 'Доступны оффлайн',
-  'downloaded.empty': 'Ничего ещё не скачано. Используй ↓ на треке или 📥 на плейлисте.',
-  'downloaded.summary': '{n} треков · {size}',
+  'downloaded.subtitle': 'Играют без интернета',
+  'downloaded.empty': 'Пока ничего не скачано',
+  'downloaded.emptyText': 'Нажми на стрелку в строке трека или у плейлиста, и треки будут играть без интернета.',
+  'downloaded.summary': '{count} · {size}',
   'nav.back': 'Назад',
   'nav.forward': 'Вперёд',
   'window.minimize': 'Свернуть',
@@ -53,7 +64,7 @@ const RU: Strings = {
   'connect.openYouTube': 'Войти в YouTube в браузере',
   'connect.noBrowsers': 'Поддерживаемые браузеры на этом компьютере не найдены.',
   'connect.safariFda':
-    'Для Safari нужен доступ к диску: Системные настройки → Конфиденциальность и безопасность → Полный доступ к диску → включи eCoda. Иначе чтение cookies не сработает.',
+    'Для Safari нужен доступ к диску: Системные настройки → Конфиденциальность и безопасность → Полный доступ к диску → включи eCoda. Иначе eCoda не прочитает куки.',
   'access.title': 'Нужен доступ к данным браузера',
   'access.body':
     'macOS не даёт eCoda прочитать данные {browser}, поэтому вход в YouTube не подхватывается. Нажми «Открыть настройки», включи eCoda в списке «Полный доступ к диску», затем вернись и нажми «Перезапустить eCoda». Доступ нужен, чтобы взять твою сессию YouTube из браузера.',
@@ -62,26 +73,44 @@ const RU: Strings = {
   'access.later': 'Позже',
 
   // Search
-  'search.placeholder': 'Поиск трека, артиста, альбома',
+  'search.placeholder': 'Трек или исполнитель',
   'search.button.idle': 'Найти',
   'search.button.busy': 'Ищу…',
-  'search.empty': 'Ничего не нашлось по запросу.',
+  'search.empty': 'Ничего не нашлось',
+  'search.emptyText': 'По запросу «{query}» треков нет. Проверь написание или поищи по исполнителю.',
+  'search.clear': 'Очистить поиск',
   'tracks.title': 'Название',
   'search.resultsFor': 'Треки по запросу «{query}»',
   'tracks.artist': 'Исполнитель',
   'tracks.time': 'Время',
-  'search.hint': 'Введи название трека, альбома или исполнителя в строке поиска сверху.',
+  'search.hint': 'Введи название трека или имя исполнителя в строке поиска сверху.',
 
   // Home / Library generic
   'home.loading': 'Загружаю главную…',
   'common.loading': 'Загружаю…',
-  'home.retry': 'Попробовать ещё раз',
-  'home.empty': 'Главная пуста.',
+  'home.retry': 'Повторить',
+  'home.empty': 'Главная пока пуста',
+  'home.emptyText': 'YouTube Music ничего не прислал для главной. Попробуй обновить.',
+  'home.offline': 'Нет интернета',
+  'home.offlineText': 'Главная и подборки YouTube появятся, когда связь вернётся. Скачанные треки играют и без неё.',
+  'common.refresh': 'Обновить',
+  'empty.openHome': 'Открыть главную',
+  'empty.openDownloaded': 'Открыть Скачанные',
+  'empty.openLibrary': 'Открыть библиотеку',
+  'empty.liked': 'Тут пока пусто',
+  'empty.likedText': 'Лайкни трек сердечком, и он появится здесь. Лайки синхронизируются с YouTube Music.',
+  'empty.playlist': 'В плейлисте пока нет треков',
+  'empty.playlistText': 'Добавь треки через меню трека → «Добавить в плейлист».',
+  'empty.findTracks': 'Найти треки',
+  'empty.radio': 'Не нашлось, что включить',
+  'empty.radioText': 'YouTube Music не подобрал треки для этого радио. Попробуй ещё раз или включи радио по другому треку.',
   'home.downloadedSub': 'Играют без интернета',
   'shelf.prev': 'Назад по полке',
   'shelf.next': 'Дальше по полке',
   'library.loading': 'Загружаю библиотеку…',
-  'library.empty': 'В библиотеке пока пусто.',
+  'library.empty': 'В библиотеке пока ничего нет',
+  'library.emptyText': 'Плейлисты и альбомы из YouTube Music появятся здесь.',
+  'library.openYtm': 'Открыть YouTube Music',
   'library.myPlaylists': 'Мои плейлисты',
   // Liked Music is an auto-playlist — name comes from YT in YT's locale,
   // but we override for the sidebar pin so it follows the UI language.
@@ -91,10 +120,12 @@ const RU: Strings = {
   // Playlist view
   'playlist.untitled': 'Без названия',
   'playlist.loading': 'Загружаю плейлист…',
-  'playlist.count': '{n} треков',
-  'playlist.subtitle.playlist': 'Playlist',
-  'playlist.download.bulk': '📥 Скачать ({n})',
-  'playlist.download.allSaved': '✓ Все треки сохранены',
+  'count.tracks.one': '{n} трек',
+  'count.tracks.few': '{n} трека',
+  'count.tracks.many': '{n} треков',
+  'playlist.subtitle.playlist': 'Плейлист',
+  'playlist.download.bulk': 'Скачать треки: {n}',
+  'playlist.download.allSaved': 'Все треки скачаны',
   'playlist.download.progress': 'Скачиваю {done} / {total}',
   'playlist.pin': 'Закрепить',
   'playlist.pinned': 'Закреплено',
@@ -102,7 +133,9 @@ const RU: Strings = {
   'playlist.pinTitle.remove': 'Открепить из сайдбара',
 
   // Player
-  'player.resolving': 'Достаю поток…',
+  'player.resolving': 'Загружаю трек…',
+  'player.seek': 'Позиция в треке',
+  'player.volume': 'Громкость',
   'player.prev': 'Предыдущий',
   'player.next': 'Следующий',
   'player.play': 'Играть',
@@ -118,7 +151,7 @@ const RU: Strings = {
   'track.dl.idle': 'Скачать',
   'track.dl.busy': 'Скачиваю…',
   'track.dl.cancel': 'Отменить скачивание',
-  'track.dl.done': 'Удалить с устройства',
+  'track.dl.done': 'Убрать с диска',
   'track.unavailable': 'Трек недоступен',
   'downloads.cancelBulk': 'Отменить скачивание плейлиста',
 
@@ -139,7 +172,7 @@ const RU: Strings = {
   'addModal.title': 'Добавить в плейлист',
   'addModal.close': 'Закрыть',
   'addModal.search': 'Поиск плейлиста…',
-  'addModal.empty': 'У вас пока нет плейлистов для добавления',
+  'addModal.empty': 'У тебя пока нет плейлистов, куда можно добавить трек',
   'addModal.noMatch': 'Ничего не найдено',
   'addModal.showAll': 'Показать все ({count})',
   'addModal.showLess': 'Свернуть',
@@ -164,6 +197,7 @@ const RU: Strings = {
   'artist.topSongs': 'Популярные песни',
   'artist.shufflePlay': 'Перемешать и играть',
   'artist.subscribers': 'подписчиков',
+  'artist.empty': 'У исполнителя пока нет треков',
 
   // Toast messages
   'toast.playNextAdded': '«{title}» — следующим',
@@ -178,6 +212,10 @@ const RU: Strings = {
   // Confirm dialog (in-app replacement for native confirm)
   'confirm.ok': 'Подтвердить',
   'confirm.cancel': 'Отмена',
+  'unit.b': 'Б',
+  'unit.kb': 'КБ',
+  'unit.mb': 'МБ',
+  'unit.gb': 'ГБ',
   'confirm.removeFromPlaylist': 'Удалить «{title}» из этого плейлиста?',
 
   // Settings page
@@ -275,7 +313,7 @@ const RU: Strings = {
   'audio.goToSettings': 'Перейти к настройкам',
   'audio.later': 'Позже',
   'settings.cache.title': 'Скачанные треки',
-  'settings.cache.stats': '{tracks} треков · {size}',
+  'settings.cache.stats': '{count} · {size}',
   'settings.cache.loading': 'Загружаю…',
   'settings.cache.hint':
     'Скачанные треки играют с диска, даже без интернета. Чтобы убрать один трек с диска, нажми на значок загрузки в его строке.',
@@ -302,11 +340,11 @@ const RU: Strings = {
   'settings.quality.hint':
     'Применяется к новым загрузкам. Уже скачанные треки не перекодируются.',
   'settings.quality.best': 'Лучшее',
-  'settings.quality.bestSub': '~160 kbps · 5 MB/4 мин',
+  'settings.quality.bestSub': '~160 кбит/с · 5 МБ за 4 мин',
   'settings.quality.medium': 'Среднее',
-  'settings.quality.mediumSub': '~128 kbps · 3.8 MB/4 мин',
+  'settings.quality.mediumSub': '~128 кбит/с · 3,8 МБ за 4 мин',
   'settings.quality.low': 'Экономия',
-  'settings.quality.lowSub': '~70 kbps · 2 MB/4 мин',
+  'settings.quality.lowSub': '~70 кбит/с · 2 МБ за 4 мин',
   'settings.crossfade.title': 'Кроссфейд',
   'settings.crossfade.off': 'Выключено',
   'settings.crossfade.seconds': '{n} с',
@@ -349,7 +387,7 @@ const RU: Strings = {
     'В прошлый раз эта версия не установилась. Сама она больше не поставится, только по кнопке.',
   'settings.update.installing': 'Перезапускаю eCoda…',
   'settings.update.check': 'Проверить',
-  'settings.update.retry': 'Попробовать ещё раз',
+  'settings.update.retry': 'Повторить',
   'settings.update.updateTo': 'Обновить до {version}',
   'settings.update.installNow': 'Установить сейчас',
   'update.installConfirm':
@@ -393,7 +431,7 @@ const RU: Strings = {
   'err.lead.library': 'Не получилось загрузить библиотеку',
   'err.lead.search': 'Поиск не получился',
   'err.lead.playlist': 'Не получилось открыть плейлист',
-  'err.lead.artist': 'Не получилось открыть страницу артиста',
+  'err.lead.artist': 'Не получилось открыть страницу исполнителя',
   'err.lead.updater': 'Не получилось проверить обновления',
   'err.lead.download': 'Не получилось скачать',
   'err.lead.ytdlp': 'Не получилось проверить yt-dlp',
@@ -412,7 +450,7 @@ const RU: Strings = {
   'err.reason.accountPartial':
     'YouTube отклонил запрос по одному из аккаунтов, и список получился неполным. Пока работает прежний аккаунт. Через минуту нажми «Обновить список» в настройках, в разделе «Аккаунт».',
   'err.reason.unknown': 'что-то пошло не так ({detail}).',
-  'err.retry': 'Ещё раз',
+  'err.retry': 'Повторить',
   'err.dismiss': 'Скрыть',
   'err.skipped': 'Пропустил «{title}»: {reason}',
   'err.miniDot': 'Трек не включился. Нажми, чтобы попробовать ещё раз.',
@@ -437,11 +475,22 @@ const EN: Strings = {
   'np.queueShuffleNoTitle': 'Next: a random track',
   'np.queueRepeatOne': 'This track is on repeat',
   'np.queueEnd': 'Nothing after this track',
+  'np.queueSimilarSoon': 'Next: similar tracks',
+  'np.labelSimilar': 'Now playing · similar',
+  'np.labelFromSimilar': 'Now playing · from “{title}” · similar',
+  'np.similar': 'Similar',
+  'np.similarAfterList': 'after the playlist ends',
+  'np.similarHint':
+    'YouTube Music picks similar tracks based on the last track of the list. You can turn this off in Settings → General.',
+  'settings.autoContinue.title': 'Continue with similar tracks',
+  'settings.autoContinue.hint':
+    'When a playlist ends, similar tracks from YouTube Music keep playing. Not used while repeat is on.',
   'player.queue': 'Queue',
   'downloaded.title': 'Downloaded',
   'downloaded.subtitle': 'Available offline',
-  'downloaded.empty': 'Nothing downloaded yet. Use ↓ on a track or 📥 on a playlist.',
-  'downloaded.summary': '{n} tracks · {size}',
+  'downloaded.empty': 'Nothing downloaded yet',
+  'downloaded.emptyText': 'Click the arrow on a track row or on a playlist, and the tracks will play without internet.',
+  'downloaded.summary': '{count} · {size}',
   'nav.back': 'Back',
   'nav.forward': 'Forward',
   'window.minimize': 'Minimize',
@@ -469,42 +518,64 @@ const EN: Strings = {
   'access.relaunch': 'Restart eCoda',
   'access.later': 'Later',
 
-  'search.placeholder': 'Search for a track, artist, album',
+  'search.placeholder': 'Track or artist',
   'search.button.idle': 'Search',
   'search.button.busy': 'Searching…',
-  'search.empty': 'Nothing matched your query.',
+  'search.empty': 'Nothing found',
+  'search.emptyText': 'No tracks for “{query}”. Check the spelling or search by artist.',
+  'search.clear': 'Clear search',
   'tracks.title': 'Title',
   'search.resultsFor': 'Tracks for “{query}”',
   'tracks.artist': 'Artist',
   'tracks.time': 'Time',
-  'search.hint': 'Type a track, album or artist into the search field at the top.',
+  'search.hint': 'Type a track title or an artist name into the search field at the top.',
 
   'home.loading': 'Loading home…',
   'common.loading': 'Loading…',
-  'home.retry': 'Try again',
-  'home.empty': 'Home is empty.',
+  'home.retry': 'Retry',
+  'home.empty': 'Home is empty for now',
+  'home.emptyText': 'YouTube Music sent nothing for Home. Try refreshing.',
+  'home.offline': 'No internet',
+  'home.offlineText': 'Home and YouTube picks will appear once the connection is back. Downloaded tracks play without it.',
+  'common.refresh': 'Refresh',
+  'empty.openHome': 'Open Home',
+  'empty.openDownloaded': 'Open Downloaded',
+  'empty.openLibrary': 'Open Library',
+  'empty.liked': 'Nothing here yet',
+  'empty.likedText': 'Like a track with the heart and it shows up here. Likes sync with YouTube Music.',
+  'empty.playlist': 'No tracks in this playlist yet',
+  'empty.playlistText': 'Add tracks from a track’s menu → “Add to playlist”.',
+  'empty.findTracks': 'Find tracks',
+  'empty.radio': 'Nothing to play',
+  'empty.radioText': 'YouTube Music found no tracks for this radio. Retry or start a radio from another track.',
   'home.downloadedSub': 'Play without internet',
   'shelf.prev': 'Scroll back',
   'shelf.next': 'Scroll forward',
   'library.loading': 'Loading library…',
-  'library.empty': 'Library is empty.',
+  'library.empty': 'Your library is empty',
+  'library.emptyText': 'Playlists and albums from YouTube Music will show up here.',
+  'library.openYtm': 'Open YouTube Music',
   'library.myPlaylists': 'My playlists',
   'liked.music': 'Liked Music',
   'liked.music.subtitle': 'Auto playlist',
 
   'playlist.untitled': 'Untitled',
   'playlist.loading': 'Loading playlist…',
-  'playlist.count': '{n} tracks',
+  'count.tracks.one': '{n} track',
+  'count.tracks.few': '{n} tracks',
+  'count.tracks.many': '{n} tracks',
   'playlist.subtitle.playlist': 'Playlist',
-  'playlist.download.bulk': '📥 Download ({n})',
-  'playlist.download.allSaved': '✓ All tracks saved',
+  'playlist.download.bulk': 'Download tracks: {n}',
+  'playlist.download.allSaved': 'All tracks downloaded',
   'playlist.download.progress': 'Downloading {done} / {total}',
   'playlist.pin': 'Pin',
   'playlist.pinned': 'Pinned',
   'playlist.pinTitle.add': 'Pin to sidebar',
   'playlist.pinTitle.remove': 'Unpin from sidebar',
 
-  'player.resolving': 'Fetching stream…',
+  'player.resolving': 'Loading track…',
+  'player.seek': 'Track position',
+  'player.volume': 'Volume',
   'player.prev': 'Previous',
   'player.next': 'Next',
   'player.play': 'Play',
@@ -519,7 +590,7 @@ const EN: Strings = {
   'track.dl.idle': 'Download',
   'track.dl.busy': 'Downloading…',
   'track.dl.cancel': 'Cancel download',
-  'track.dl.done': 'Remove from device',
+  'track.dl.done': 'Remove from disk',
   'track.unavailable': 'Track unavailable',
   'downloads.cancelBulk': 'Cancel playlist download',
 
@@ -560,6 +631,7 @@ const EN: Strings = {
   'artist.topSongs': 'Top songs',
   'artist.shufflePlay': 'Shuffle play',
   'artist.subscribers': 'subscribers',
+  'artist.empty': 'This artist has no tracks yet',
 
   'toast.playNextAdded': '"{title}" — playing next',
   'toast.queueAdded': '"{title}" — added to queue',
@@ -572,6 +644,10 @@ const EN: Strings = {
 
   'confirm.ok': 'Confirm',
   'confirm.cancel': 'Cancel',
+  'unit.b': 'B',
+  'unit.kb': 'KB',
+  'unit.mb': 'MB',
+  'unit.gb': 'GB',
   'confirm.removeFromPlaylist': 'Remove "{title}" from this playlist?',
 
   'settings.title': 'Settings',
@@ -589,7 +665,7 @@ const EN: Strings = {
   'settings.account.via': 'Signed in through {browser}',
   'settings.account.refresh': 'Refresh list',
   'settings.account.refreshing': 'Looking for accounts…',
-  'settings.account.retry': 'Try again',
+  'settings.account.retry': 'Retry',
   'settings.account.others': 'Accounts in the browser',
   'settings.account.empty':
     'No signed-in YouTube account found in {browser}. Sign in at music.youtube.com there, then press "Refresh list".',
@@ -668,7 +744,7 @@ const EN: Strings = {
   'audio.goToSettings': 'Go to settings',
   'audio.later': 'Later',
   'settings.cache.title': 'Downloaded tracks',
-  'settings.cache.stats': '{tracks} tracks · {size}',
+  'settings.cache.stats': '{count} · {size}',
   'settings.cache.loading': 'Loading…',
   'settings.cache.hint':
     'Downloaded tracks play from disk, even offline. To remove one track from disk, click the download icon on its row.',
@@ -695,11 +771,11 @@ const EN: Strings = {
   'settings.quality.hint':
     'Applies to new downloads. Already-downloaded tracks aren’t re-encoded.',
   'settings.quality.best': 'Best',
-  'settings.quality.bestSub': '~160 kbps · 5 MB/4 min',
+  'settings.quality.bestSub': '~160 kbps · 5 MB per 4 min',
   'settings.quality.medium': 'Medium',
-  'settings.quality.mediumSub': '~128 kbps · 3.8 MB/4 min',
+  'settings.quality.mediumSub': '~128 kbps · 3.8 MB per 4 min',
   'settings.quality.low': 'Saver',
-  'settings.quality.lowSub': '~70 kbps · 2 MB/4 min',
+  'settings.quality.lowSub': '~70 kbps · 2 MB per 4 min',
   'settings.crossfade.title': 'Crossfade',
   'settings.crossfade.off': 'Off',
   'settings.crossfade.seconds': '{n} s',
@@ -742,7 +818,7 @@ const EN: Strings = {
     'This version failed to install last time. It won’t install by itself again, only from the button.',
   'settings.update.installing': 'Restarting eCoda…',
   'settings.update.check': 'Check',
-  'settings.update.retry': 'Try again',
+  'settings.update.retry': 'Retry',
   'settings.update.updateTo': 'Update to {version}',
   'settings.update.installNow': 'Install now',
   'update.installConfirm':
@@ -814,6 +890,39 @@ const EN: Strings = {
 }
 
 const TABLES: Record<Lang, Strings> = { ru: RU, en: EN }
+
+export type PluralForm = 'one' | 'few' | 'many'
+
+// Plural category for a count: Russian has three forms (1 трек / 2 трека /
+// 5 треков, with 11-14 always "many"); English has two, so 'few' never
+// comes back for it.
+export function pluralForm(lang: Lang, n: number): PluralForm {
+  const abs = Math.abs(Math.trunc(n))
+  if (lang === 'en') return abs === 1 ? 'one' : 'many'
+  const mod10 = abs % 10
+  const mod100 = abs % 100
+  if (mod10 === 1 && mod100 !== 11) return 'one'
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return 'few'
+  return 'many'
+}
+
+// Picks one of three Russian word forms for a count (used where the word is
+// built in code, e.g. durations).
+export function pluralRu(n: number, forms: [string, string, string]): string {
+  const f = pluralForm('ru', n)
+  return f === 'one' ? forms[0] : f === 'few' ? forms[1] : forms[2]
+}
+
+// Translates a counted phrase: `<base>.one` / `.few` / `.many`, with {n}
+// filled in. Example: translateCount('ru', 'count.tracks', 21) gives '21 трек'.
+export function translateCount(
+  lang: Lang,
+  base: string,
+  n: number,
+  vars?: Record<string, string | number>
+): string {
+  return translate(lang, `${base}.${pluralForm(lang, n)}`, { n, ...vars })
+}
 
 // Translate with optional {placeholder} interpolation. Falls back to the
 // Russian table if a key is missing in the chosen language, and finally

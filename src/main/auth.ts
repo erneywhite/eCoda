@@ -416,6 +416,9 @@ export interface LastSession {
   // Index of the playing row in sourceList, stored as given. Disambiguates
   // a track that appears in the list more than once. Absent in old configs.
   cursorIndex?: number
+  // The track came from the autoplay tail (similar tracks after the end of
+  // sourceList), so it is not in sourceList.
+  afterList?: boolean
 }
 
 // What clicking the window close button does:
@@ -493,6 +496,9 @@ interface Config {
   defaultTab?: string
   // «Обновляться автоматически». Missing = true.
   autoUpdate?: boolean
+  // «Продолжать похожими треками»: when the list ends, play similar
+  // tracks. Missing = true.
+  autoContinue?: boolean
   // Version whose install failed once; never installed automatically again.
   updateFailedVersion?: string
   // Recommended versions already announced by a notification, newest first.
@@ -659,6 +665,15 @@ export async function getDefaultTab(): Promise<DefaultTab> {
 
 export async function setDefaultTab(tab: unknown): Promise<void> {
   await writeConfig({ ...(await readConfig()), defaultTab: normalizeDefaultTab(tab) })
+}
+
+// Similar tracks after the end of the list. On unless turned off.
+export async function getAutoContinue(): Promise<boolean> {
+  return (await readConfig()).autoContinue !== false
+}
+
+export async function setAutoContinue(on: unknown): Promise<void> {
+  await writeConfig({ ...(await readConfig()), autoContinue: on === true })
 }
 
 // App auto-update: download in the background and install on quit.
