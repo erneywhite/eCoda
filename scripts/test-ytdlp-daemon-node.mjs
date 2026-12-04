@@ -155,6 +155,32 @@ try {
     d.stop()
   }
 
+  // A worker that prints its banner on every start but hangs on every
+  // request still goes broken after maxFailures timeouts: the banner does
+  // not end the failure streak.
+  {
+    const { d, counter } = make('hang', { timeoutMs: 100, backoff: () => 20, maxFailures: 3 })
+    for (let i = 0; i < 3; i++) {
+      // Wait out the backoff restart, then send a request that times out.
+      for (let k = 0; k < 50 && !d.available(); k++) await sleep(20)
+      if (!d.available()) break
+      const err = await d.resolve('abc', 'f', 'd').then(
+        () => null,
+        (e) => e
+      )
+      assert.equal(err?.timedOut, true)
+    }
+    await sleep(300)
+    assert.equal(d.available(), false, 'broken after maxFailures timeouts')
+    const e = await d.resolve('abc', 'f', 'd').then(
+      () => null,
+      (e) => e
+    )
+    assert.equal(e?.message, 'daemon unavailable')
+    assert.equal(counter.calls, 3)
+    d.stop()
+  }
+
   // Other transport errors are not marked as timeouts.
   {
     const { d } = make('crash', { backoff: () => 5000 })

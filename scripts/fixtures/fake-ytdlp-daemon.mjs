@@ -3,16 +3,22 @@
 // protocol. The "zipapp path" argument selects the behaviour:
 //   ok    — answers every resolve with url 'u-<videoId>'
 //   fail  — answers ok:false, error 'Video unavailable'
-//   crash — exits with code 1 right away
+//   crash — prints the banner, then exits with code 1
 //   hang  — reads requests and never answers
 //   slow  — answers like ok, one request at a time, 150 ms each
-//   account — prints the startup banner (patch_ok true), then answers like
-//             ok with title 't-<videoId>-a<authuser>'
+//   account — answers like ok with title 't-<videoId>-a<authuser>'
+// Every mode first prints the startup banner (patch_ok true), like the real
+// daemon does on each start.
 import { createInterface } from 'node:readline'
 
 const mode = process.argv[2] ?? 'ok'
-if (mode === 'crash') process.exit(1)
-if (mode === 'account') process.stdout.write(JSON.stringify({ id: 0, hello: true, patch_ok: true }) + '\n')
+const banner = JSON.stringify({ id: 0, hello: true, patch_ok: true }) + '\n'
+if (mode === 'crash') {
+  // Exit once the banner is out: pipe writes are asynchronous on Windows.
+  process.stdout.write(banner, () => process.exit(1))
+} else {
+  process.stdout.write(banner)
+}
 
 // The real daemon handles requests strictly in order.
 let chain = Promise.resolve()

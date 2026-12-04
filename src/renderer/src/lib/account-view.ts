@@ -11,9 +11,18 @@ export interface AccountInfo {
   photo: string | null
   email: string | null
   premium: boolean | null
+  // false: signed in, but no channel and no email to key it by.
+  selectable?: boolean
 }
 
-export type AccountStatus = 'loading' | 'ok' | 'needs-choice' | 'missing' | 'error' | 'not-connected'
+export type AccountStatus =
+  | 'loading'
+  | 'ok'
+  | 'needs-choice'
+  | 'missing'
+  | 'empty'
+  | 'error'
+  | 'not-connected'
 
 export interface AccountState {
   status: AccountStatus
@@ -110,6 +119,17 @@ export function accountView(s: AccountState | null, browser: string): AccountVie
     vm.notes.push({ key: 'account.audioFallback' })
   }
   return vm
+}
+
+// Whether a row can be picked: a signed-in account with no channel and no
+// email has no key to store the choice by.
+export function isSelectable(a: AccountInfo): boolean {
+  return a.selectable !== false && a.channelId !== ''
+}
+
+// Key for keyed lists: unselectable rows share the empty channelId.
+export function accountKey(a: AccountInfo): string {
+  return a.channelId || `idx:${a.index}`
 }
 
 export function premiumChipKey(premium: boolean | null): string | null {

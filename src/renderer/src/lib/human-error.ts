@@ -22,6 +22,8 @@ export type ErrorKind =
   | 'rateLimited'
   | 'offline'
   | 'timeout'
+  | 'accountGone'
+  | 'accountPartial'
   | 'unknown'
 
 export interface HumanError {
@@ -52,6 +54,8 @@ export const ERROR_KINDS: readonly ErrorKind[] = [
   'rateLimited',
   'offline',
   'timeout',
+  'accountGone',
+  'accountPartial',
   'unknown'
 ]
 
@@ -73,7 +77,9 @@ const CODE_KINDS: Record<string, ErrorKind> = {
   network: 'offline',
   timeout: 'timeout',
   unavailable: 'unavailable',
-  resolve: 'noAudio'
+  resolve: 'noAudio',
+  'account-gone': 'accountGone',
+  'account-partial': 'accountPartial'
 }
 
 // Checked before the code: main codes these texts with a broader code

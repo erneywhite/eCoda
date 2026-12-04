@@ -1444,7 +1444,7 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
     // renderer to reload, so it reloads on the right account. Discovery
     // uses its own InnerTube path (no auth gate, no refresh-and-retry), so
     // it can't wait on this reconnect.
-    await resolveAccountBounded(
+    const accountChanged = await resolveAccountBounded(
       reason === 'startup' ? 'startup' : 'session-refresh',
       () => epoch === authEpoch
     )
@@ -1454,7 +1454,12 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
     }
     console.log(`${tag} done in ${Date.now() - t0}ms`)
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('auth:refreshed', { reason })
+      // 'auth-error' only drops the auth-bound caches in the renderer. When
+      // the refresh moved requests to another account index, the views on
+      // screen belong to the old account: send 'account' so they reload.
+      mainWindow.webContents.send('auth:refreshed', {
+        reason: accountChanged && reason !== 'startup' ? 'account' : reason
+      })
     }
     // Spin up the yt-dlp daemon pool, at launch only. No warmup — it just
     // queues ahead of user clicks. The first click pays YoutubeDL

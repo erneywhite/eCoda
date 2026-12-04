@@ -4,7 +4,9 @@
 import assert from 'node:assert/strict'
 import {
   decideStatus,
+  emailKey,
   idTail,
+  isAccountKey,
   isChannelId,
   isPremiumFromMenu,
   menuItems,
@@ -184,37 +186,89 @@ assert.equal(pickIndex(two, CH_B), 1)
 assert.equal(pickIndex(two, 'UC' + 'z'.repeat(22)), null)
 assert.equal(pickIndex(two, null), null)
 
-assert.deepEqual(decideStatus({ connected: false, accounts: two, selectedChannelId: CH_A, failed: false }), {
+const C = { connected: true, failed: false, complete: true }
+assert.deepEqual(decideStatus({ ...C, connected: false, accounts: two, selectedChannelId: CH_A }), {
   status: 'not-connected',
   activeIndex: 0,
   autoSelect: null
 })
-assert.deepEqual(decideStatus({ connected: true, accounts: [], selectedChannelId: null, failed: true }), {
+assert.deepEqual(decideStatus({ ...C, accounts: [], selectedChannelId: null, failed: true }), {
   status: 'error',
   activeIndex: null,
   autoSelect: null
 })
-assert.equal(decideStatus({ connected: true, accounts: [], selectedChannelId: null, failed: false }).status, 'error')
-assert.deepEqual(decideStatus({ connected: true, accounts: two, selectedChannelId: CH_B, failed: false }), {
+// A browser with no signed-in account is its own state, not an error.
+assert.deepEqual(decideStatus({ ...C, accounts: [], selectedChannelId: CH_A }), {
+  status: 'empty',
+  activeIndex: 0,
+  autoSelect: null
+})
+assert.deepEqual(decideStatus({ ...C, accounts: two, selectedChannelId: CH_B }), {
   status: 'ok',
   activeIndex: 1,
   autoSelect: null
 })
-assert.deepEqual(
-  decideStatus({ connected: true, accounts: two, selectedChannelId: 'UC' + 'z'.repeat(22), failed: false }),
-  { status: 'missing', activeIndex: 0, autoSelect: null }
-)
+assert.deepEqual(decideStatus({ ...C, accounts: two, selectedChannelId: 'UC' + 'z'.repeat(22) }), {
+  status: 'missing',
+  activeIndex: 0,
+  autoSelect: null
+})
+// The walk stopped on a rejected index: a selected account not seen so far
+// is not 'missing', the current index stays.
+assert.deepEqual(decideStatus({ ...C, complete: false, accounts: [two[0]], selectedChannelId: CH_B }), {
+  status: 'error',
+  activeIndex: null,
+  autoSelect: null,
+  incomplete: true
+})
+// ...but one found before the rejected index is fine.
+assert.equal(decideStatus({ ...C, complete: false, accounts: [two[0]], selectedChannelId: CH_A }).status, 'ok')
 {
-  const d = decideStatus({ connected: true, accounts: [two[0]], selectedChannelId: null, failed: false })
+  const d = decideStatus({ ...C, accounts: [two[0]], selectedChannelId: null })
   assert.equal(d.status, 'ok')
   assert.equal(d.activeIndex, 0)
   assert.equal(d.autoSelect, two[0])
 }
-assert.deepEqual(decideStatus({ connected: true, accounts: two, selectedChannelId: null, failed: false }), {
+// One account found before a rejected index: there may be more, so no auto-select.
+assert.equal(decideStatus({ ...C, complete: false, accounts: [two[0]], selectedChannelId: null }).status, 'needs-choice')
+assert.deepEqual(decideStatus({ ...C, accounts: two, selectedChannelId: null }), {
   status: 'needs-choice',
   activeIndex: 0,
   autoSelect: null
 })
+// Index 0 signed in without any key, index 1 with a channel, nothing chosen:
+// the chooser, never an auto-select of index 1.
+{
+  const noKey = { ...acc(0, ''), selectable: false }
+  const d = decideStatus({ ...C, accounts: [noKey, two[1]], selectedChannelId: null })
+  assert.deepEqual(d, { status: 'needs-choice', activeIndex: 0, autoSelect: null })
+  // Such an entry never matches a selection.
+  assert.equal(pickIndex([noKey], ''), null)
+  // The only signed-in account has no key: plain 'ok' on it, nothing saved.
+  assert.deepEqual(decideStatus({ ...C, accounts: [noKey], selectedChannelId: null }), {
+    status: 'ok',
+    activeIndex: 0,
+    autoSelect: null
+  })
+}
+// A no-channel account keyed by email is selectable like any other.
+{
+  const em = emailKey('Someone@Example.invalid')
+  assert.match(em, /^em:[0-9a-f]{16}$/)
+  assert.equal(emailKey(' someone@example.invalid '), em, 'case and spaces do not change the key')
+  assert.notEqual(emailKey('other@example.invalid'), em)
+  const byEmail = acc(0, em)
+  const d = decideStatus({ ...C, accounts: [byEmail, two[1]], selectedChannelId: em })
+  assert.deepEqual(d, { status: 'ok', activeIndex: 0, autoSelect: null })
+  assert.equal(decideStatus({ ...C, accounts: [byEmail], selectedChannelId: null }).autoSelect, byEmail)
+  assert.equal(isAccountKey(em), true)
+  assert.equal(idTail(em), '(email key)', 'the hash never reaches the log')
+}
+assert.equal(isAccountKey(CH_A), true)
+assert.equal(isAccountKey('em:' + 'g'.repeat(16)), false)
+assert.equal(isAccountKey('em:' + 'a'.repeat(15)), false)
+assert.equal(isAccountKey(''), false)
+assert.equal(isAccountKey(7), false)
 
 assert.equal(idTail(CH_A), '…aaaa')
 assert.equal(idTail(''), '(none)')

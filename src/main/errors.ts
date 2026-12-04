@@ -19,6 +19,8 @@ export type ErrorCode =
   | 'timeout'
   | 'resolve'
   | 'invalid'
+  | 'account-gone'
+  | 'account-partial'
   | 'unknown'
 
 const CODES: readonly string[] = [
@@ -31,6 +33,11 @@ const CODES: readonly string[] = [
   'timeout',
   'resolve',
   'invalid',
+  // The picked account is no longer signed in to the browser.
+  'account-gone',
+  // Account discovery could not finish the list (YouTube rejected a later
+  // index), so the selected account may or may not be there.
+  'account-partial',
   'unknown'
 ]
 

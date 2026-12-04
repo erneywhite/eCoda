@@ -13,8 +13,12 @@ const h = {
   writeDelay: 0,
   fetchDelay: 1,
   resets: 0,
-  // index -> channel id signed in there; indices past the end are signed out
+  // index -> channel id signed in there, or { email } for a signed-in
+  // account without a channel (email null = none either); indices past the
+  // end are signed out
   browserAccounts: [],
+  // index -> number of auth (401/403) rejections left for account_menu
+  menuAuthFailures: new Map(),
   // the proxy page is broken (no ytcfg) while the active index is one of these
   brokenPages: new Set(),
   menuFailures: new Map(),
@@ -33,8 +37,8 @@ const { getActiveAuthUser } = await import('../src/main/auth-user.ts')
 const CH = ['UC' + 'a'.repeat(22), 'UC' + 'b'.repeat(22), 'UC' + 'c'.repeat(22)]
 const runs = (t) => ({ runs: [{ text: t }] })
 
-function menu(channelId) {
-  if (!channelId) {
+function menu(entry) {
+  if (!entry) {
     return {
       actions: [
         {
@@ -45,6 +49,8 @@ function menu(channelId) {
       ]
     }
   }
+  const channelId = typeof entry === 'string' ? entry : null
+  const tag = channelId ? channelId.slice(-1) : 'x'
   const item = {
     compactLinkRenderer: {
       title: runs('Your channel'),
@@ -67,12 +73,34 @@ function menu(channelId) {
             multiPageMenuRenderer: {
               header: {
                 activeAccountHeaderRenderer: {
-                  accountName: runs('Name ' + channelId.slice(-1)),
-                  channelHandle: runs('@h' + channelId.slice(-1)),
+                  accountName: runs('Name ' + tag),
+                  channelHandle: runs(channelId ? '@h' + tag : ''),
                   accountPhoto: { thumbnails: [{ url: 'https://yt3.example.invalid/p=s108' }] }
                 }
               },
-              sections: [{ multiPageMenuSectionRenderer: { items: [item] } }]
+              sections: [{ multiPageMenuSectionRenderer: { items: channelId ? [item] : [] } }]
+            }
+          }
+        }
+      }
+    ]
+  }
+}
+
+function emailList(email) {
+  return {
+    actions: [
+      {
+        getMultiPageMenuAction: {
+          menu: {
+            multiPageMenuRenderer: {
+              sections: [
+                {
+                  accountSectionListRenderer: {
+                    header: { googleAccountHeaderRenderer: { name: runs('G'), email: runs(email) } }
+                  }
+                }
+              ]
             }
           }
         }
@@ -83,7 +111,15 @@ function menu(channelId) {
 
 h.fetch = (endpoint, authUser, activeIndex) => {
   if (h.brokenPages.has(activeIndex)) throw new CodedError('auth', 'proxy-not-logged-in')
-  if (endpoint === '/account/accounts_list') return {}
+  if (endpoint === '/account/accounts_list') {
+    const e = h.browserAccounts[authUser]
+    return e && typeof e === 'object' && e.email ? emailList(e.email) : {}
+  }
+  const authLeft = h.menuAuthFailures.get(authUser) ?? 0
+  if (authLeft > 0) {
+    h.menuAuthFailures.set(authUser, authLeft - 1)
+    throw new CodedError('auth', 'http-403')
+  }
   const left = h.menuFailures.get(authUser) ?? 0
   if (left > 0) {
     h.menuFailures.set(authUser, left - 1)
@@ -101,6 +137,7 @@ function reset({ accounts, selected = null, active = 0, broken = [] }) {
   h.writeDelay = 0
   h.brokenPages = new Set(broken)
   h.menuFailures = new Map()
+  h.menuAuthFailures = new Map()
 }
 
 // Single account, nothing selected: auto-select and save.
@@ -261,6 +298,198 @@ function reset({ accounts, selected = null, active = 0, broken = [] }) {
   assert.equal(picked.ok, false)
   assert.equal(h.selected, null)
   assert.ok(!h.writes.includes(CH[1]), 'select must not write after a disconnect')
+}
+
+
+// ---- Risky discovery decisions ----
+const { emailKey } = await import('../src/main/account-parse.ts')
+const logged = []
+const realLog = console.log
+const realWarn = console.warn
+function captureLogs() {
+  logged.length = 0
+  console.log = (...a) => logged.push(a.join(' '))
+  console.warn = (...a) => logged.push(a.join(' '))
+}
+function restoreLogs() {
+  console.log = realLog
+  console.warn = realWarn
+}
+
+// Index 0 signed in with no channel (and no email), index 1 with a channel,
+// nothing selected: the chooser, not an auto-select of index 1.
+{
+  reset({ accounts: [{ email: null }, CH[1]] })
+  await acc.resolveActiveAccount('connect')
+  const s = acc.getAccountState()
+  assert.equal(s.status, 'needs-choice')
+  assert.equal(s.activeIndex, 0)
+  assert.equal(h.selected, null, 'nothing saved')
+  assert.equal(s.accounts.length, 2, 'the channel-less account is listed')
+  assert.equal(s.accounts[0].selectable, false)
+  assert.equal(s.accounts[0].channelId, '')
+  assert.equal(s.accounts[1].selectable, undefined)
+  // It cannot be picked.
+  const r = await acc.selectAccount('')
+  assert.equal(r.ok, false)
+}
+
+// The same, but the channel-less account has an email: keyed by its hash,
+// selectable, and the email never reaches the log.
+{
+  const email = 'owner@example.invalid'
+  reset({ accounts: [{ email }, CH[1]] })
+  captureLogs()
+  try {
+    await acc.resolveActiveAccount('connect')
+    const s = acc.getAccountState()
+    assert.equal(s.status, 'needs-choice')
+    const key = emailKey(email)
+    assert.equal(s.accounts[0].channelId, key)
+    assert.equal(s.accounts[0].email, email)
+    const r = await acc.selectAccount(key)
+    assert.equal(r.ok, true)
+    assert.equal(h.selected.channelId, key)
+    assert.equal(getActiveAuthUser(), 0)
+    // Reconnect finds it again by the same key.
+    await acc.resolveActiveAccount('session-refresh')
+    assert.equal(acc.getAccountState().status, 'ok')
+    assert.equal(acc.getAccountState().selectedChannelId, key)
+  } finally {
+    restoreLogs()
+  }
+  const all = logged.join('\n')
+  assert.ok(!all.includes(email), 'email logged')
+  assert.ok(!all.includes(emailKey(email)), 'email hash logged')
+  assert.ok(!all.includes(emailKey(email).slice(-4)), 'email hash tail logged')
+}
+
+// The only signed-in account has no channel and no email: plain 'ok' on
+// index 0, no error, nothing saved.
+{
+  reset({ accounts: [{ email: null }] })
+  await acc.resolveActiveAccount('connect')
+  const s = acc.getAccountState()
+  assert.equal(s.status, 'ok')
+  assert.equal(s.error, null)
+  assert.equal(s.activeIndex, 0)
+  assert.equal(h.selected, null)
+}
+
+// A browser with no signed-in account at all: 'empty', not an error.
+{
+  reset({ accounts: [], selected: { channelId: CH[0], name: 'A', handle: null, lastIndex: 0 } })
+  await acc.resolveActiveAccount('refresh')
+  const s = acc.getAccountState()
+  assert.equal(s.status, 'empty')
+  assert.equal(s.error, null)
+  assert.equal(s.accounts.length, 0)
+  assert.equal(s.activeIndex, 0)
+}
+
+// The selected account sits at index 1 and account_menu for index 1 is
+// rejected once (auth): retried, nothing changes.
+{
+  reset({ accounts: [CH[0], CH[1]], selected: { channelId: CH[1], name: 'B', handle: null, lastIndex: 1 } })
+  await acc.resolveActiveAccount('refresh')
+  assert.equal(getActiveAuthUser(), 1)
+  h.menuAuthFailures.set(1, 1)
+  const changed = await acc.resolveActiveAccount('session-refresh')
+  assert.equal(changed, false)
+  assert.equal(acc.getAccountState().status, 'ok')
+  assert.equal(getActiveAuthUser(), 1)
+}
+
+// Rejected twice: the walk is incomplete. The selected account was not seen
+// before the rejected index, so this is an error that keeps index 1, never
+// 'missing' on index 0.
+{
+  reset({ accounts: [CH[0], CH[1]], selected: { channelId: CH[1], name: 'B', handle: null, lastIndex: 1 } })
+  await acc.resolveActiveAccount('refresh')
+  h.menuAuthFailures.set(1, 2)
+  const changed = await acc.resolveActiveAccount('session-refresh')
+  assert.equal(changed, false)
+  const s = acc.getAccountState()
+  assert.equal(s.status, 'error')
+  assert.match(s.error, /ECODA_ERR:account-partial:/)
+  assert.equal(s.activeIndex, 1)
+  assert.equal(h.selected.channelId, CH[1], 'choice kept')
+}
+
+// Rejected twice past the selected account: the selection is still found.
+{
+  reset({ accounts: [CH[0], CH[1], CH[2]], selected: { channelId: CH[0], name: 'A', handle: null, lastIndex: 0 } })
+  h.menuAuthFailures.set(1, 2)
+  await acc.resolveActiveAccount('refresh')
+  const s = acc.getAccountState()
+  assert.equal(s.status, 'ok')
+  assert.equal(s.activeIndex, 0)
+}
+
+// Selecting from a list where the target moved: the index comes from the
+// list current inside the commit queue, not from the one seen at the click.
+{
+  reset({ accounts: [CH[0], CH[1], CH[2]], selected: { channelId: CH[0], name: 'A', handle: null, lastIndex: 0 } })
+  await acc.resolveActiveAccount('refresh')
+  // The browser order changes: B moves from index 1 to 2.
+  h.browserAccounts = [CH[0], CH[2], CH[1]]
+  h.writeDelay = 20
+  // A discovery commits slowly (writes A's hint); the pick queues behind it.
+  h.selected = { ...h.selected, lastIndex: 7 }
+  const resolving = acc.resolveActiveAccount('session-refresh')
+  let picking = null
+  h.onWrite = (w) => {
+    if (w.channelId === CH[0] && !picking) picking = acc.selectAccount(CH[1])
+  }
+  await resolving
+  h.onWrite = null
+  assert.ok(picking)
+  const picked = await picking
+  assert.equal(picked.ok, true)
+  assert.equal(h.selected.channelId, CH[1])
+  assert.equal(h.selected.lastIndex, 2)
+  assert.equal(getActiveAuthUser(), 2)
+}
+
+// A pick that is gone from the browser is refused with a coded reason.
+{
+  reset({ accounts: [CH[0]], selected: { channelId: CH[0], name: 'A', handle: null, lastIndex: 0 } })
+  await acc.resolveActiveAccount('refresh')
+  const r = await acc.selectAccount(CH[2])
+  assert.equal(r.ok, false)
+  assert.match(r.error, /ECODA_ERR:account-gone:/)
+}
+
+// The retry from index 0 does not override a pick committed while the
+// first discovery ran: it runs on the picked index instead.
+{
+  reset({ accounts: [CH[0], CH[1], CH[2]], selected: { channelId: CH[2], name: 'C', handle: null, lastIndex: 2 } })
+  await acc.resolveActiveAccount('refresh')
+  assert.equal(getActiveAuthUser(), 2)
+  // The page for index 2 is broken; the user picks B (index 1) meanwhile.
+  h.brokenPages = new Set([2])
+  h.fetchDelay = 10
+  const resolving = acc.resolveActiveAccount('session-refresh')
+  await sleep(3)
+  const picked = await acc.selectAccount(CH[1])
+  assert.equal(picked.ok, true)
+  await resolving
+  h.fetchDelay = 1
+  assert.equal(h.selected.channelId, CH[1])
+  assert.equal(getActiveAuthUser(), 1)
+  assert.equal(acc.getAccountState().status, 'ok')
+}
+
+// The retry from index 0 fails too: back to the index the choice points at,
+// status error, not a silent stay on index 0.
+{
+  reset({ accounts: [CH[0], CH[1]], selected: { channelId: CH[1], name: 'B', handle: null, lastIndex: 1 } })
+  await acc.resolveActiveAccount('refresh')
+  h.brokenPages = new Set([0, 1])
+  const changed = await acc.resolveActiveAccount('session-refresh')
+  assert.equal(changed, false)
+  assert.equal(getActiveAuthUser(), 1)
+  assert.equal(acc.getAccountState().status, 'error')
 }
 
 console.log('accounts-flow: all tests passed')

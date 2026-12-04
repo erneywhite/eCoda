@@ -46,9 +46,11 @@
   import { normalizeStartTab, startEntry, type StartTab } from './lib/start-tab'
   import { updateDot, updateView, type UpdateAction } from './lib/update-view'
   import {
+    accountKey,
     accountView,
     chooserTrigger,
     initialOf,
+    isSelectable,
     premiumChipKey,
     settledStatus,
     type AccountInfo,
@@ -3163,8 +3165,18 @@
     accountChooser = null
   }
 
+  // Toast for a failed switch. An unclassified failure carries English
+  // internals in its detail, so it gets a plain retry hint instead.
+  function accountSwitchFailText(e: unknown): string {
+    const h = presentError(e, 'account')
+    if (h.kind === 'unknown') {
+      return t('err.compose', { lead: t('account.selectFailed'), reason: t('account.selectRetry') })
+    }
+    return errText(h, 'account.selectFailed')
+  }
+
   async function selectAccount(a: AccountInfo): Promise<void> {
-    if (accountBusyId || accountRefreshing || acctView.busy) return
+    if (accountBusyId || accountRefreshing || acctView.busy || !isSelectable(a)) return
     if (accountState?.status === 'ok' && accountState.selectedChannelId === a.channelId) {
       closeAccountChooser()
       return
@@ -3175,10 +3187,10 @@
       if (res.ok) {
         closeAccountChooser()
       } else {
-        showToast(errText(presentError(res.error ?? '', 'account'), 'account.selectFailed'))
+        showToast(accountSwitchFailText(res.error ?? ''))
       }
     } catch (err) {
-      showToast(errText(presentError(err, 'account'), 'account.selectFailed'))
+      showToast(accountSwitchFailText(err))
     } finally {
       accountBusyId = null
     }
@@ -4802,21 +4814,25 @@
   {/snippet}
   <!-- One account as a pressable row; shared by Settings and the chooser. -->
   {#snippet accountRow(a: AccountInfo, selectedId: string | null)}
-    {@const busy = accountBusyId === a.channelId}
+    {@const selectable = isSelectable(a)}
+    {@const busy = selectable && accountBusyId === a.channelId}
+    {@const pressed = selectable && selectedId === a.channelId}
     <button
       class="acct-row"
-      class:selected={selectedId === a.channelId}
-      aria-pressed={selectedId === a.channelId}
+      class:selected={pressed}
+      aria-pressed={pressed}
       aria-busy={busy}
-      disabled={accountBusyId != null || accountRefreshing || acctView.busy}
+      disabled={!selectable || accountBusyId != null || accountRefreshing || acctView.busy}
       title={busy ? t('account.switching') : undefined}
       onclick={() => void selectAccount(a)}
     >
       {@render accountAvatar(a, false)}
       <span class="acct-row-text">
         <span class="acct-row-name">{a.name}</span>
-        <!-- Email only stands in when there is no handle to tell rows apart. -->
-        {#if a.handle || a.email}
+        {#if !selectable}
+          <span class="acct-row-sub">{t('account.noChannel')}</span>
+        {:else if a.handle || a.email}
+          <!-- Email only stands in when there is no handle to tell rows apart. -->
           <span class="acct-row-sub">{a.handle ?? a.email}</span>
         {/if}
       </span>
@@ -6297,7 +6313,7 @@
                 {#if av.list.length > 0}
                   <h4 class="set-group-label">{t('settings.account.others')}</h4>
                   <section class="set-group acct-list">
-                    {#each av.list as a (a.channelId)}
+                    {#each av.list as a (accountKey(a))}
                       {@render accountRow(a, av.selectedId)}
                     {/each}
                   </section>
@@ -7428,7 +7444,7 @@
             : t('account.chooser.body', { browser })}
         </div>
         <div class="acct-chooser-list">
-          {#each accountState.accounts as a (a.channelId)}
+          {#each accountState.accounts as a (accountKey(a))}
             {@render accountRow(a, acctView.selectedId)}
           {/each}
         </div>
@@ -10855,8 +10871,27 @@
     background: rgba(var(--accent-rgb), 0.18);
     color: var(--accent);
   }
-  .acct-btns {
+  /* The account card puts its buttons under the text: beside it, the
+     no-shrink .set-row-ctl pair left the name and email ~110-180px in mid
+     widths. Two classes beat .set-row-ctl and its 520px container rule. */
+  .set-row.acct-main {
     flex-wrap: wrap;
+    row-gap: 12px;
+  }
+  .acct-main .acct-btns {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  /* Avatar (56px) + row gap (20px): lines up with the text column. Cards
+     without an avatar (empty/error) keep the buttons at the left edge. */
+  .acct-main:has(> .acct-avatar) .acct-btns {
+    padding-left: 76px;
+  }
+  @container view (max-width: 520px) {
+    .acct-main:has(> .acct-avatar) .acct-btns {
+      padding-left: 0;
+    }
   }
   .acct-notes {
     display: flex;

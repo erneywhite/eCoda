@@ -12,7 +12,9 @@
 //
 // Discovery: account/account_menu for index 0, 1, … until the first index
 // that is not signed in (cap MAX_ACCOUNTS); account/accounts_list for the
-// email of each signed-in index (optional, failures ignored).
+// email of each signed-in index (optional, failures ignored). A signed-in
+// index without a channel is keyed by a hash of its email; with neither it
+// is listed but not selectable.
 
 import {
   clearSelectedAccount,
@@ -23,9 +25,10 @@ import {
 import { getActiveAuthUser } from './auth-user'
 import {
   decideStatus,
+  emailKey,
   shouldRetryOnDefaultIndex,
   idTail,
-  isChannelId,
+  isAccountKey,
   parseAccountMenu,
   parseAccountsListEmail,
   type AccountInfo,
@@ -65,7 +68,16 @@ let state: AccountState = {
 const listeners = new Set<(s: AccountState) => void>()
 // Bumped on disconnect: a discovery that started before it is dropped.
 let generation = 0
-let discoveryInflight: Promise<AccountInfo[]> | null = null
+interface Discovery {
+  accounts: AccountInfo[]
+  // false: YouTube rejected a later index twice, so the walk stopped before
+  // reaching a signed-out index and accounts past it are unknown.
+  complete: boolean
+}
+// True when status 'error' came from an incomplete walk whose account list
+// is current (indices fresh); picks from that list are allowed.
+let partialListFresh = false
+let discoveryInflight: Promise<Discovery> | null = null
 
 // Commit queue: every step that reads or writes the saved selection and
 // applies an index (resolve, select, disconnect) runs here one at a time.
@@ -131,59 +143,76 @@ export async function primeAccountIndex(): Promise<void> {
   }
 }
 
-async function fetchEmail(index: number): Promise<string | null> {
-  try {
-    return parseAccountsListEmail(await innertubeFetch('/account/accounts_list', {}, { authUser: index }))
-  } catch (err) {
-    console.warn(`[accounts] accounts_list for index ${index} failed (ignored): ${codeFromUnknown(err)}`)
-    return null
+// failed=true means the request itself failed (not "no email in the answer").
+async function fetchEmail(index: number): Promise<{ email: string | null; failed: boolean }> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const json = await innertubeFetch('/account/accounts_list', {}, { authUser: index })
+      return { email: parseAccountsListEmail(json), failed: false }
+    } catch (err) {
+      console.warn(`[accounts] accounts_list for index ${index} failed (try ${attempt + 1}): ${codeFromUnknown(err)}`)
+    }
   }
+  return { email: null, failed: true }
 }
 
 async function fetchMenu(index: number): Promise<unknown> {
   try {
     return await innertubeFetch('/account/account_menu', {}, { authUser: index })
   } catch (err) {
-    // Past index 0 a transient failure (network, timeout) gets one more try
-    // before it throws away the whole list; an auth rejection there means
-    // "no such account" and is handled by the caller.
-    if (index === 0 || (isCoded(err) && err.code === 'auth')) throw err
+    // Past index 0 any failure (network, timeout, a passing auth rejection)
+    // gets one more try before it cuts the list short.
+    if (index === 0) throw err
     console.warn(`[accounts] account_menu for index ${index} failed, retrying: ${codeFromUnknown(err)}`)
     return innertubeFetch('/account/account_menu', {}, { authUser: index })
   }
 }
 
-async function discover(): Promise<AccountInfo[]> {
+async function discover(): Promise<Discovery> {
   const found: AccountInfo[] = []
   const seen = new Set<string>()
+  // A channel-less index whose email lookup failed has no key this time; the
+  // walk is then incomplete so a saved email-keyed choice is never reported
+  // missing because of a passing network error.
+  let complete = true
   for (let i = 0; i < MAX_ACCOUNTS; i++) {
     let json: unknown
     try {
       json = await fetchMenu(i)
     } catch (err) {
-      // Past index 0 an auth rejection means "no such account" as well.
-      if (i > 0 && isCoded(err) && err.code === 'auth') break
+      // Unused indices answer with a signed-out menu, not 401/403, so a
+      // rejection here does not mean "end of the list". Stop, but say the
+      // walk is incomplete: the caller must not call the selected account
+      // missing on this result.
+      if (i > 0 && isCoded(err) && err.code === 'auth') {
+        console.warn(`[accounts] index ${i}: rejected twice (auth); the account list is incomplete`)
+        return { accounts: found, complete: false }
+      }
       throw err
     }
     const parsed = parseAccountMenu(json, i)
-    if (!parsed) break
-    if (!parsed.channelId) {
-      console.log(`[accounts] index ${i}: signed in, no channel (not selectable)`)
-      continue
-    }
-    if (seen.has(parsed.channelId)) continue
-    seen.add(parsed.channelId)
-    const email = await fetchEmail(i)
-    // Names may be logged once per discovery; emails never.
-    console.log(
-      `[accounts] index ${i}: ${parsed.name} ${idTail(parsed.channelId)} premium=${parsed.premium}`
-    )
-    found.push({ ...parsed, email })
+    if (!parsed) return { accounts: found, complete }
+    const { email, failed: emailFailed } = await fetchEmail(i)
+    if (!parsed.channelId && emailFailed) complete = false
+    const key = parsed.channelId || (email ? emailKey(email) : '')
+    // An index that falls back to an account already listed.
+    if (key && seen.has(key)) continue
+    if (key) seen.add(key)
+    // Names may be logged once per discovery; emails and their hashes never.
+    const what = parsed.channelId
+      ? idTail(parsed.channelId)
+      : key
+        ? 'no channel'
+        : 'no channel, no email (not selectable)'
+    console.log(`[accounts] index ${i}: ${parsed.name} ${what} premium=${parsed.premium}`)
+    const info: AccountInfo = { ...parsed, channelId: key, email }
+    if (!key) info.selectable = false
+    found.push(info)
   }
-  return found
+  return { accounts: found, complete }
 }
 
-function discoverShared(): Promise<AccountInfo[]> {
+function discoverShared(): Promise<Discovery> {
   if (discoveryInflight) return discoveryInflight
   const p = discover().finally(() => {
     if (discoveryInflight === p) discoveryInflight = null
@@ -240,10 +269,10 @@ export async function resolveActiveAccount(
   // The result reports a change against this, so a retry on index 0 that
   // ends there (or fails there) is announced too.
   const startIndex = getActiveAuthUser()
-  let accounts: AccountInfo[] = []
+  let found: Discovery = { accounts: [], complete: true }
   let failure: unknown = null
   try {
-    accounts = await discoverShared()
+    found = await discoverShared()
   } catch (err) {
     failure = err
   }
@@ -251,16 +280,32 @@ export async function resolveActiveAccount(
     console.log(`[accounts] ${reason}: superseded by connect/disconnect; result dropped`)
     return false
   }
-  if (failure !== null && shouldRetryOnDefaultIndex(isCoded(failure) ? failure.code : null, getActiveAuthUser())) {
+  // Index the retry moved away from; restored if the retry fails too.
+  let retriedFrom: number | null = null
+  const failedOn = getActiveAuthUser()
+  if (failure !== null && shouldRetryOnDefaultIndex(isCoded(failure) ? failure.code : null, failedOn)) {
     // The proxy page is loaded for the active index. If that account is gone
     // from the browser, the page may come back without a usable ytcfg and
     // every probe fails, whatever index it names. Retry once from the
-    // default account's page.
-    console.warn(`[accounts] ${reason}: discovery failed on index ${getActiveAuthUser()}, retrying from index 0`)
-    applyIndex(0)
+    // default account's page. The move to index 0 goes through the commit
+    // queue and only happens when no commit (a user's pick) has moved the
+    // index meanwhile; otherwise the retry runs on that newer index.
+    const moved = await exclusive(async () => {
+      if (superseded() || getActiveAuthUser() !== failedOn) return false
+      applyIndex(0)
+      return true
+    })
+    if (superseded()) {
+      console.log(`[accounts] ${reason}: superseded by connect/disconnect; result dropped`)
+      return false
+    }
+    console.warn(
+      `[accounts] ${reason}: discovery failed on index ${failedOn}, retrying from index ${getActiveAuthUser()}`
+    )
+    if (moved) retriedFrom = failedOn
     failure = null
     try {
-      accounts = await discoverShared()
+      found = await discoverShared()
     } catch (err) {
       failure = err
     }
@@ -269,6 +314,7 @@ export async function resolveActiveAccount(
       return false
     }
   }
+  const accounts = found.accounts
 
   // Decide, save and apply in the commit queue: the saved selection is read
   // inside it, so an account picked by the user while discovery ran (or
@@ -280,19 +326,26 @@ export async function resolveActiveAccount(
       connected: true,
       accounts,
       selectedChannelId: sel?.channelId ?? null,
-      failed: failure !== null
+      failed: failure !== null,
+      complete: found.complete
     })
 
     if (d.status === 'error') {
       const err =
         failure !== null
           ? toCoded(failure, codeFromUnknown(failure))
-          : new CodedError('auth', 'no signed-in YouTube account in the browser')
+          : new CodedError('account-partial', 'account list incomplete: YouTube rejected a later index')
+      // The retry moved to index 0 and failed as well: go back to the index
+      // the saved choice pointed at, unless a commit moved it meanwhile.
+      if (retriedFrom !== null && getActiveAuthUser() === 0) applyIndex(retriedFrom)
       console.warn(
         `[accounts] ${reason}: discovery failed, keeping index ${getActiveAuthUser()}: ${err.message}`
       )
-      // The previous list stays visible after a transient failure.
+      // A partial walk still produced a fresh list: publish it so the user can
+      // pick an account that was found. A failed walk keeps the previous list.
+      partialListFresh = failure === null
       setState({
+        ...(partialListFresh ? { accounts } : {}),
         status: 'error',
         selectedChannelId: sel?.channelId ?? null,
         selectedName: sel?.name || null,
@@ -301,6 +354,7 @@ export async function resolveActiveAccount(
       return getActiveAuthUser() !== startIndex
     }
 
+    partialListFresh = false
     let selected = sel
     if (d.autoSelect) {
       const a = d.autoSelect
@@ -351,8 +405,8 @@ export async function refreshAccounts(): Promise<{ state: AccountState; changed:
 export async function selectAccount(
   channelId: unknown
 ): Promise<{ ok: boolean; changed: boolean; error?: string }> {
-  if (!isChannelId(channelId)) {
-    return { ok: false, changed: false, error: new CodedError('invalid', 'invalid channel id').message }
+  if (!isAccountKey(channelId)) {
+    return { ok: false, changed: false, error: new CodedError('invalid', 'invalid account id').message }
   }
   const gen = generation
   const disconnected = () => ({
@@ -363,27 +417,36 @@ export async function selectAccount(
   if (!(await getBrowser())) {
     return { ok: false, changed: false, error: new CodedError('not-connected', 'no browser connected').message }
   }
-  let target = state.accounts.find((a) => a.channelId === channelId)
   let changedByRefresh = false
-  if (!target) {
-    // The list may be stale (the user just signed in elsewhere): look again.
+  // Not in the list, or the list is what a failed discovery left behind
+  // (its indices may be stale): look again first.
+  if (state.status === 'error' || !state.accounts.some((a) => a.channelId === channelId)) {
     changedByRefresh = await resolveActiveAccount('refresh')
-    target = state.accounts.find((a) => a.channelId === channelId)
   }
   if (gen !== generation) return disconnected()
-  if (!target) {
-    return {
-      ok: false,
-      changed: changedByRefresh,
-      error: new CodedError('invalid', 'account not found in the browser').message
-    }
-  }
-  const t = target
   return exclusive(async () => {
     // Checked inside the queue: a disconnect that came first has cleared
     // the selection, and writing it back would hand the next Connect (maybe
     // with another browser) a foreign choice.
     if (gen !== generation) return disconnected()
+    // Looked up here, not before queueing: a discovery that committed in
+    // between may have published a list where the account sits at another
+    // index.
+    if (state.status === 'error' && !partialListFresh) {
+      return {
+        ok: false,
+        changed: changedByRefresh,
+        error: state.error ?? new CodedError('unknown', 'account discovery failed').message
+      }
+    }
+    const t = state.accounts.find((a) => a.channelId === channelId && a.selectable !== false)
+    if (!t) {
+      return {
+        ok: false,
+        changed: changedByRefresh,
+        error: new CodedError('account-gone', 'account not found in the browser').message
+      }
+    }
     const before = getActiveAuthUser()
     try {
       await setSelectedAccount({

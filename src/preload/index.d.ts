@@ -29,14 +29,25 @@ export interface DetectedBrowser {
 // One Google account signed in to the connected browser.
 export interface AccountInfo {
   index: number            // X-Goog-AuthUser index at discovery time
-  channelId: string        // UC…; stable key
+  // Stable key: the UC… channel id, or 'em:' + 16 hex chars (sha256 of the
+  // email) for a Google account without a channel; '' when not selectable.
+  channelId: string
   name: string
   handle: string | null    // '@…'
   photo: string | null     // https URL, upsized to ~176px when the suffix allows
   email: string | null
   premium: boolean | null  // null = unknown
+  selectable?: boolean     // false: signed in, but no channel and no email to key it by
 }
-export type AccountStatus = 'loading' | 'ok' | 'needs-choice' | 'missing' | 'error' | 'not-connected'
+// 'empty' = the browser has no signed-in YouTube account.
+export type AccountStatus =
+  | 'loading'
+  | 'ok'
+  | 'needs-choice'
+  | 'missing'
+  | 'empty'
+  | 'error'
+  | 'not-connected'
 export interface AccountState {
   status: AccountStatus
   accounts: AccountInfo[]

@@ -352,7 +352,13 @@ async function attemptInnertube(
   let res: { status: number; text: string }
   const win = await getProxyWindow()
   // The page's own index (see proxyAuthUser), not the global one.
-  const authUser = authUserOverride ?? proxyAuthUser.get(win) ?? getActiveAuthUser()
+  const pageAuthUser = proxyAuthUser.get(win) ?? getActiveAuthUser()
+  const authUser = authUserOverride ?? pageAuthUser
+  // A probe for another index (account discovery) reuses this page's ytcfg
+  // context, which belongs to the page's account. Its delegation fields
+  // (a brand channel active there) would ask for that account's channel on
+  // behalf of a different Google account, so they are left out.
+  const foreignIndex = authUser !== pageAuthUser
   proxyInFlight.set(win, (proxyInFlight.get(win) ?? 0) + 1)
   try {
     const bodyJson = JSON.stringify(body)
@@ -366,7 +372,7 @@ async function attemptInnertube(
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const call = win.webContents.executeJavaScript(
-        `(async (endpoint, bodyJson, localeJson, fetchTimeoutMs, authUser) => {
+        `(async (endpoint, bodyJson, localeJson, fetchTimeoutMs, authUser, foreignIndex) => {
           const cfg = (window).ytcfg.data_;
           const ctx = cfg.INNERTUBE_CONTEXT;
           const visitorData = cfg.VISITOR_DATA || (ctx.client && ctx.client.visitorData);
@@ -398,6 +404,13 @@ async function attemptInnertube(
           const contextForBody = Object.assign({}, ctx, {
             client: Object.assign({}, ctx.client, locale)
           });
+          if (foreignIndex && ctx.user) {
+            const user = Object.assign({}, ctx.user);
+            delete user.onBehalfOfUser;
+            delete user.delegationContext;
+            delete user.serializedDelegationContext;
+            contextForBody.user = user;
+          }
           const callerBody = JSON.parse(bodyJson);
           const finalBody = Object.assign({}, callerBody, { context: contextForBody });
           const r = await fetch('/youtubei/v1' + endpoint + '?prettyPrint=false', {
@@ -416,7 +429,7 @@ async function attemptInnertube(
             signal: AbortSignal.timeout(fetchTimeoutMs)
           });
           return { status: r.status, text: await r.text() };
-        })(${JSON.stringify(endpoint)}, ${JSON.stringify(bodyJson)}, ${JSON.stringify(localeJson)}, ${PROXY_FETCH_TIMEOUT_MS}, ${authUser})`
+        })(${JSON.stringify(endpoint)}, ${JSON.stringify(bodyJson)}, ${JSON.stringify(localeJson)}, ${PROXY_FETCH_TIMEOUT_MS}, ${authUser}, ${foreignIndex})`
       )
       // A stalled page (half-open connection after sleep, frozen renderer)
       // must not hold the call, and with it this window, forever.

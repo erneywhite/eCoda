@@ -3,9 +3,11 @@
 // Run: node scripts/test-account-view.mjs
 import assert from 'node:assert/strict'
 import {
+  accountKey,
   accountView,
   chooserTrigger,
   initialOf,
+  isSelectable,
   premiumChipKey,
   settledStatus
 } from '../src/renderer/src/lib/account-view.ts'
@@ -122,6 +124,35 @@ function view(s, browser = 'Firefox') {
   assert.equal(vm.card, 'empty')
 }
 {
+  // The browser has no signed-in account: the empty card with the
+  // sign-in hint, no error, no chooser.
+  const s = st({ status: 'empty', accounts: [], error: null })
+  const vm = view(s)
+  assert.equal(vm.card, 'empty')
+  assert.equal(vm.failed, false)
+  assert.deepEqual(vm.notes, [])
+  assert.equal(chooserTrigger(null, s, false), null)
+  const text = translate('ru', 'settings.account.empty', { browser: 'Firefox' })
+  assert.ok(text.includes('Firefox') && text.includes('Обновить список'), text)
+  assert.ok(!/перезапусти/i.test(text), 'no restart advice')
+}
+{
+  // A signed-in account with no key is listed but cannot be picked; rows
+  // keep distinct keys.
+  const N = { ...B, index: 0, channelId: '', selectable: false }
+  const N2 = { ...N, index: 2 }
+  assert.equal(isSelectable(N), false)
+  assert.equal(isSelectable(A), true)
+  assert.equal(isSelectable({ ...A, selectable: true }), true)
+  assert.notEqual(accountKey(N), accountKey(N2))
+  assert.equal(accountKey(A), A.channelId)
+  const s = st({ status: 'needs-choice', accounts: [N, A], selectedChannelId: null, selectedName: null })
+  const vm = view(s)
+  assert.equal(vm.list.length, 2)
+  assert.equal(vm.selectedId, null)
+  assert.equal(chooserTrigger(null, s, false), 'needs-choice')
+}
+{
   // needs-choice: show what is in use now, nothing pressed, prompt note
   const vm = view(st({ status: 'needs-choice', selectedChannelId: null, selectedName: null }))
   assert.equal(vm.current, A)
@@ -209,6 +240,10 @@ assert.equal(initialOf('\u{1F3B5}x'), '\u{1F3B5}')
     'account.noPremium',
     'account.switching',
     'account.selectFailed',
+    'account.selectRetry',
+    'account.noChannel',
+    'err.reason.accountGone',
+    'err.reason.accountPartial',
     'account.chooser.title',
     'account.chooser.body',
     'account.chooser.missingBody',

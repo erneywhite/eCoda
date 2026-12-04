@@ -5,8 +5,10 @@
 // signs in or out in the browser, so eCoda keys the choice by channel id and
 // re-resolves the index on every reconnect.
 //
-// Pure module: no imports, so Node can load it directly in tests
-// (scripts/test-account-parse.mjs). accounts.ts does the fetching.
+// Pure module: no Electron or relative imports, so Node can load it directly
+// in tests (scripts/test-account-parse.mjs). accounts.ts does the fetching.
+
+import { createHash } from 'node:crypto'
 
 export interface ParsedAccount {
   index: number
@@ -20,14 +22,39 @@ export interface ParsedAccount {
 
 export interface AccountInfo extends ParsedAccount {
   email: string | null
+  // false: signed in, but neither a channel id nor an email to key the
+  // choice by. Listed so the user sees it, never selectable.
+  selectable?: boolean
 }
 
-export type AccountStatus = 'loading' | 'ok' | 'needs-choice' | 'missing' | 'error' | 'not-connected'
+export type AccountStatus =
+  | 'loading'
+  | 'ok'
+  | 'needs-choice'
+  | 'missing'
+  | 'empty'
+  | 'error'
+  | 'not-connected'
 
 const CHANNEL_ID_RE = /^UC[\w-]{20,30}$/
+const EMAIL_KEY_RE = /^em:[0-9a-f]{16}$/
 
 export function isChannelId(v: unknown): v is string {
   return typeof v === 'string' && CHANNEL_ID_RE.test(v)
+}
+
+// Key of an account: its channel id, or for a Google account without a
+// YouTube channel a hash of its email (emailKey). The contract keeps the
+// field name `channelId` for both.
+export function isAccountKey(v: unknown): v is string {
+  return typeof v === 'string' && (CHANNEL_ID_RE.test(v) || EMAIL_KEY_RE.test(v))
+}
+
+// Stable key for an account without a channel: 'em:' + the first 16 hex
+// chars of sha256(lowercased email). The email itself is never stored.
+export function emailKey(email: string): string {
+  const hex = createHash('sha256').update(email.trim().toLowerCase(), 'utf8').digest('hex')
+  return `em:${hex.slice(0, 16)}`
 }
 
 function rec(v: unknown): Record<string, unknown> | null {
@@ -187,13 +214,14 @@ export function parseAccountsListEmail(json: unknown): string | null {
   return email.includes('@') ? email : null
 }
 
-// Index of the selected channel among the discovered accounts, or null.
+// Index of the selected account among the discovered ones, or null.
+// Entries that cannot be selected never match.
 export function pickIndex(
-  accounts: readonly { index: number; channelId: string }[],
+  accounts: readonly { index: number; channelId: string; selectable?: boolean }[],
   selectedChannelId: string | null
 ): number | null {
   if (!selectedChannelId) return null
-  const hit = accounts.find((a) => a.channelId === selectedChannelId)
+  const hit = accounts.find((a) => a.selectable !== false && a.channelId === selectedChannelId)
   return hit ? hit.index : null
 }
 
@@ -203,36 +231,62 @@ export interface StatusDecision {
   activeIndex: number | null
   // Account to store as the selection (single account, nothing chosen yet).
   autoSelect: AccountInfo | null
+  // 'error' because the walk stopped early on a rejected index and the
+  // selected account was not among the indices before it.
+  incomplete?: boolean
 }
 
-// What the discovery result means for the app. `accounts` only holds
-// selectable entries (with a channel id).
+// What the discovery result means for the app. `accounts` holds every
+// signed-in index (selectable or not). `complete` is true when the walk
+// ended on a signed-out index (or the cap); false when YouTube rejected a
+// later index, so accounts past it are unknown.
 export function decideStatus(o: {
   connected: boolean
   accounts: readonly AccountInfo[]
   selectedChannelId: string | null
   failed: boolean
+  complete: boolean
 }): StatusDecision {
   if (!o.connected) return { status: 'not-connected', activeIndex: 0, autoSelect: null }
-  if (o.failed || o.accounts.length === 0) {
-    return { status: 'error', activeIndex: null, autoSelect: null }
+  if (o.failed) return { status: 'error', activeIndex: null, autoSelect: null }
+  if (o.accounts.length === 0) {
+    // The walk ended on index 0 itself: the browser has no signed-in
+    // account. Not an error: the user has to sign in there.
+    if (o.complete) return { status: 'empty', activeIndex: 0, autoSelect: null }
+    return { status: 'error', activeIndex: null, autoSelect: null, incomplete: true }
   }
   if (o.selectedChannelId) {
     const idx = pickIndex(o.accounts, o.selectedChannelId)
     if (idx !== null) return { status: 'ok', activeIndex: idx, autoSelect: null }
+    // The selected account may sit past the rejected index: only a complete
+    // walk can say it is gone. Until then keep the current index.
+    if (!o.complete) return { status: 'error', activeIndex: null, autoSelect: null, incomplete: true }
     // Never silent: keep working on the browser's default account and let
     // the renderer warn and offer the chooser.
     return { status: 'missing', activeIndex: 0, autoSelect: null }
   }
-  if (o.accounts.length === 1) {
-    return { status: 'ok', activeIndex: o.accounts[0].index, autoSelect: o.accounts[0] }
+  const selectable = o.accounts.filter((a) => a.selectable !== false)
+  // Auto-select only when the browser has exactly one signed-in account at
+  // all: a second one without a channel still means a choice to make.
+  if (o.complete && o.accounts.length === 1) {
+    const only = o.accounts[0]
+    return {
+      status: 'ok',
+      activeIndex: only.index,
+      autoSelect: only.selectable !== false ? only : null
+    }
   }
+  // Nothing could be chosen anyway: stay on the browser's default account.
+  if (selectable.length === 0) return { status: 'ok', activeIndex: 0, autoSelect: null }
   return { status: 'needs-choice', activeIndex: 0, autoSelect: null }
 }
 
-// Last 4 characters of a channel id, for logs.
+// Last 4 characters of a channel id, for logs. Email keys are hashes of an
+// email and never go to the log.
 export function idTail(channelId: string): string {
-  return channelId ? `…${channelId.slice(-4)}` : '(none)'
+  if (!channelId) return '(none)'
+  if (channelId.startsWith('em:')) return '(email key)'
+  return `…${channelId.slice(-4)}`
 }
 
 // Discovery failed while requests point at a non-default index (`errCode` is

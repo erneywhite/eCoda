@@ -1,3 +1,4 @@
+import { isAccountKey } from './account-parse'
 import { app } from 'electron'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { readFile, writeFile, rename } from 'node:fs/promises'
@@ -557,12 +558,11 @@ export async function disconnect(): Promise<void> {
   await writeConfig(config)
 }
 
-const CHANNEL_ID_RE = /^UC[\w-]{20,30}$/
-
+// Same rule as the IPC validation: a channel id or an 'em:' email key.
 function normalizeSelectedAccount(raw: unknown): SelectedAccount | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
-  if (typeof r.channelId !== 'string' || !CHANNEL_ID_RE.test(r.channelId)) return null
+  if (!isAccountKey(r.channelId)) return null
   const out: SelectedAccount = {
     channelId: r.channelId,
     name: typeof r.name === 'string' ? r.name : '',

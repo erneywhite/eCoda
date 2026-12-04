@@ -386,8 +386,9 @@ export class YtdlpDaemon {
       console.warn('[yt-dlp-daemon] unparseable stdout line:', line.slice(0, 200))
       return
     }
-    // The worker is alive and talking: the failure streak is over.
-    this.consecutiveFailures = 0
+    // The startup banner proves only that Python started: a worker that
+    // hangs or dies on every request prints it on each restart too, so it
+    // must not end the failure streak.
     if (resp.hello === true) {
       try {
         this.onHello?.(resp.patch_ok === true)
@@ -403,6 +404,9 @@ export class YtdlpDaemon {
     }
     this.pending.delete(resp.id)
     this.startHeadTimer()
+    // Any answer to a request (ok or a yt-dlp error) proves the worker
+    // processes requests: the hang/crash streak is over.
+    this.consecutiveFailures = 0
     if (resp.ok) {
       req.resolve({
         title: resp.title ?? '',

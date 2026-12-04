@@ -76,6 +76,8 @@ const kindOf = (msg, opts) => humanizeError(msg, 'playback', opts).kind
   assert.equal(net.kind, 'offline')
   assert.equal(net.raw, 'getaddrinfo failed')
   assert.equal(kindOf('ECODA_ERR:resolve: Requested format is not available'), 'noAudio')
+  assert.equal(kindOf('ECODA_ERR:account-gone: account not found in the browser'), 'accountGone')
+  assert.equal(kindOf('ECODA_ERR:account-partial: account list incomplete'), 'accountPartial')
   // Codes without a kind of their own fall through to the text rules.
   assert.equal(kindOf('ECODA_ERR:http: HTTP 403'), 'auth')
   assert.equal(kindOf('ECODA_ERR:http: /browse: HTTP 429 Too Many Requests'), 'rateLimited')
