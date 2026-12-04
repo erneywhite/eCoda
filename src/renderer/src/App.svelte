@@ -5834,12 +5834,16 @@
                   )}
                 {/snippet}
                 <section class="set-group">
-                  {@render setRow(
-                    t('settings.output.title'),
-                    t('settings.output.hint'),
-                    outputCtl,
-                    t('settings.output.hintLong')
-                  )}
+                  <!-- Column layout: device names are long, the select would not
+                       fit next to two hint paragraphs. -->
+                  <div class="set-row set-row-col">
+                    <div class="set-row-text">
+                      <div class="set-row-title">{t('settings.output.title')}</div>
+                      <p class="settings-hint">{t('settings.output.hint')}</p>
+                      <p class="settings-hint">{t('settings.output.hintLong')}</p>
+                    </div>
+                    {@render outputCtl()}
+                  </div>
                   {@render setRow(t('settings.crossfade.title'), t('settings.crossfade.hint'), crossfadeCtl)}
                 </section>
                 <h4 class="set-group-label">{t('settings.group.eq')}</h4>
@@ -8413,6 +8417,10 @@
     gap: 8px;
     min-width: 0;
   }
+  /* A long hint must not squeeze the slider column out of the card. */
+  .set-row-ctl:has(> .crossfade-row) {
+    flex-shrink: 0;
+  }
   /* Higher specificity than .settings-btn on purpose. */
   .set-row-ctl .settings-btn {
     align-self: center;
@@ -8725,10 +8733,11 @@
     display: flex;
     align-items: center;
     gap: 0.6rem;
-    margin: 0.4rem 0 0.5rem;
+    max-width: 520px;
   }
   .output-select {
-    flex: 1;
+    /* Zero basis: the select's intrinsic width is its longest option. */
+    flex: 1 1 0;
     min-width: 0;
     padding: 0.55rem 0.8rem;
     background: rgba(255, 255, 255, 0.06);
@@ -8770,7 +8779,9 @@
     display: flex;
     align-items: center;
     gap: 0.9rem;
-    margin: 0.4rem 0 0.5rem;
+    /* Fixed width so the hint text beside it never reflows while dragging. */
+    width: 240px;
+    max-width: 100%;
   }
   .crossfade-slider {
     flex: 1;
