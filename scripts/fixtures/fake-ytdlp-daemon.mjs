@@ -7,14 +7,18 @@
 //   hang  — reads requests and never answers
 //   slow  — answers like ok, one request at a time, 150 ms each
 //   account — answers like ok with title 't-<videoId>-a<authuser>'
-//   noisy — writes a path to stderr at startup, then answers like ok
+//   noisy — writes a path to stderr at startup (in two pipe writes split
+//           inside the path), then answers like ok
 // Every mode first prints the startup banner (patch_ok true), like the real
 // daemon does on each start.
 import { createInterface } from 'node:readline'
 
 const mode = process.argv[2] ?? 'ok'
 const banner = JSON.stringify({ id: 0, hello: true, patch_ok: true }) + '\n'
-if (mode === 'noisy') process.stderr.write('patch not applied: /synthetic-home/someone/yt_dlp/_base.py\n')
+if (mode === 'noisy') {
+  process.stderr.write('patch not applied: /synthetic-home/some')
+  setTimeout(() => process.stderr.write('one/yt_dlp/_base.py\n'), 30)
+}
 if (mode === 'crash') {
   // Exit once the banner is out: pipe writes are asynchronous on Windows.
   process.stdout.write(banner, () => process.exit(1))

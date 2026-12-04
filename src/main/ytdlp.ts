@@ -120,6 +120,16 @@ function fileStamp(path: string): string {
   }
 }
 
+function isMissingFile(path: string): boolean {
+  try {
+    statSync(path)
+    return false
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    return code === 'ENOENT' || code === 'ENOTDIR'
+  }
+}
+
 export async function readFirefoxProfileGroups(
   dbPaths: string[]
 ): Promise<Record<string, Array<{ path: string; name: string }> | null>> {
@@ -130,7 +140,10 @@ export async function readFirefoxProfileGroups(
     const stamp = fileStamp(db)
     stamps.set(db, stamp)
     if (!stamp) {
-      out[db] = null
+      // Absent (a stale StoreID after the profile manager was reset) means
+      // no group rows; only a database that exists but can't be read counts
+      // as unreadable, which brings unlisted folders back as a precaution.
+      out[db] = isMissingFile(db) ? [] : null
       continue
     }
     const hit = groupCache.get(db)
@@ -494,9 +507,7 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
 //
 // `stillCurrent` is asked right before the cookies file is replaced (and
 // only then, only on a successful read): a check overtaken by
-// Connect/Disconnect must not write the old account's cookies back. A
-// profile switch uses this call to claim the session (bump the auth epoch)
-// at the moment its cookies are committed.
+// Connect/Disconnect must not write the old account's cookies back.
 export async function verifyBrowserLogin(
   browser: string,
   stillCurrent: () => boolean = () => true
@@ -504,17 +515,35 @@ export async function verifyBrowserLogin(
   return (await checkBrowserLogin(browser, stillCurrent)) === 'ok'
 }
 
-// Longest a login check / cookie dump may take. A normal one is a few
-// seconds; past this it is killed and reported as 'read-failed'.
-const LOGIN_CHECK_TIMEOUT_MS = 60_000
+// Longest a login check / cookie dump may take by default. A normal one is
+// a few seconds, but on macOS a Chromium-family browser makes yt-dlp ask
+// the Keychain for its Safe Storage key, and that dialog waits for the
+// user: Connect and session refreshes must leave time to answer it. Past
+// the bound the read is killed and reported as 'read-failed'.
+export const LOGIN_CHECK_TIMEOUT_MS = 5 * 60_000
+// Bound for a profile switch, which holds the profile lock across the read
+// (Connect and every refresh queue behind it).
+export const PROFILE_SWITCH_LOGIN_TIMEOUT_MS = 60_000
+
+export interface LoginCheckOptions {
+  // Kill the read after this long (default LOGIN_CHECK_TIMEOUT_MS).
+  timeoutMs?: number
+  // Called synchronously right after the cookies file was replaced, in the
+  // same tick as the successful stillCurrent check. A profile switch claims
+  // the session here (bumps the auth epoch), so a promote that fails never
+  // claims it.
+  onPromoted?: () => void
+}
 
 // Same check with the reason for a failure: 'read-failed' (cookie DB
 // locked, decryption error, network, bot check) says nothing about the
 // login, only 'not-logged-in' does.
 export async function checkBrowserLogin(
   browser: string,
-  stillCurrent: () => boolean = () => true
+  stillCurrent: () => boolean = () => true,
+  opts: LoginCheckOptions = {}
 ): Promise<LoginCheck> {
+  const timeoutMs = opts.timeoutMs ?? LOGIN_CHECK_TIMEOUT_MS
   const cookieFile = getCookiesFilePath()
   // yt-dlp dumps the browser's WHOLE jar, so it writes to a scratch file
   // that is filtered and deleted below. The scratch file starts empty: with
@@ -545,21 +574,32 @@ export async function checkBrowserLogin(
       // signed in at all, and the LL page is fetched without the account
       // patch, so any other index would mix two accounts in one request.
     ], 0)
-    // Bounded: a profile switch holds the profile lock across this read, so
-    // a stalled yt-dlp (half-open network after sleep, a stuck keyring
-    // prompt) would otherwise block Connect and every refresh behind it.
+    // Bounded: a stalled yt-dlp (half-open network after sleep) would
+    // otherwise hang the caller forever. A profile switch passes a shorter
+    // bound because it holds the profile lock across this read.
     await run(cmd, args, {
       maxBuffer: 10 * 1024 * 1024,
       env: { ...ytdlpEnv, ...extraEnv },
-      timeout: LOGIN_CHECK_TIMEOUT_MS,
+      timeout: timeoutMs,
       killSignal: 'SIGKILL'
     })
     if (!stillCurrent()) {
       console.warn('[verifyBrowserLogin] superseded by connect/disconnect; cookies not saved')
       return 'read-failed'
     }
-    const { kept, dropped } = promoteCookieDump(dumpFile, cookieFile)
-    console.log(`[verifyBrowserLogin] kept ${kept} YouTube/Google cookies, discarded ${dropped} others`)
+    let promoted: { kept: number; dropped: number }
+    try {
+      promoted = promoteCookieDump(dumpFile, cookieFile)
+    } catch (err) {
+      // Disk full, a file locked by an antivirus: the read worked but the
+      // last working cookies file stays in place.
+      console.warn('[verifyBrowserLogin] could not save the cookies file:', (err as Error)?.message ?? err)
+      return 'read-failed'
+    }
+    opts.onPromoted?.()
+    console.log(
+      `[verifyBrowserLogin] kept ${promoted.kept} YouTube/Google cookies, discarded ${promoted.dropped} others`
+    )
     return 'ok'
   } catch (err) {
     // Surface the actual yt-dlp stderr so we can tell whether the failure
@@ -570,7 +610,7 @@ export async function checkBrowserLogin(
     if (e.killed || e.signal === 'SIGKILL') {
       // Says nothing about the login: no "logged out" banner for it.
       console.warn(
-        `[verifyBrowserLogin] yt-dlp timed out after ${LOGIN_CHECK_TIMEOUT_MS / 1000}s for browser=${describeBrowserSpec(browser)}`
+        `[verifyBrowserLogin] yt-dlp timed out after ${timeoutMs / 1000}s for browser=${describeBrowserSpec(browser)}`
       )
       return 'read-failed'
     }

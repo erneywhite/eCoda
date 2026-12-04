@@ -176,12 +176,18 @@ export class YtdlpDaemon {
       console.warn('[yt-dlp-daemon] stdin error:', err.message)
     })
 
-    proc.stderr?.on('data', (chunk: Buffer) => {
-      // Daemon writes diagnostic info to stderr. Forward to the main
-      // log so it ends up in <userData>/main.log via logger.ts.
-      const text = this.logFilter(chunk.toString('utf8').trimEnd())
-      if (text) console.warn(`[yt-dlp-daemon] ${text}`)
-    })
+    // Daemon writes diagnostic info to stderr. Forward to the main log so
+    // it ends up in <userData>/main.log via logger.ts. Whole lines only: the
+    // filter (home-directory scrub) must see a path in one piece, and a pipe
+    // chunk can end in the middle of one. readline emits a trailing partial
+    // line when the stream ends.
+    if (proc.stderr) {
+      const stderrReader = createInterface({ input: proc.stderr, crlfDelay: Infinity })
+      stderrReader.on('line', (line) => {
+        const text = this.logFilter(line.trimEnd())
+        if (text) console.warn(`[yt-dlp-daemon] ${text}`)
+      })
+    }
 
     // Spawn failures (ENOENT, EACCES) emit 'error', sometimes without a
     // following 'exit'. Both paths go through onProcessGone, which handles

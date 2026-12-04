@@ -8405,7 +8405,6 @@
   .layout:has(> .np-col) {
     grid-template-columns: 232px minmax(0, 1fr) clamp(300px, 24vw, 360px);
   }
-
   .sidebar {
     display: flex;
     flex-direction: column;
@@ -9128,19 +9127,17 @@
     .set-title {
       margin-left: 0;
     }
+    /* Tabs wrap onto a second line instead of scrolling sideways: a
+       hidden-scrollbar strip cut the last tab off in small windows. */
     .set-tabs {
       flex-direction: row;
-      overflow-x: auto;
-      scrollbar-width: none;
+      flex-wrap: wrap;
       gap: 4px;
-      /* The scroll box clips at its padding box; leave room for the
-         2px + 2px :focus-visible ring without shifting the tabs. */
-      padding: 4px;
-      margin: -4px;
     }
     .set-tab {
       flex: 0 0 auto;
       width: auto;
+      white-space: nowrap;
     }
   }
   @container view (max-width: 520px) {
@@ -9600,6 +9597,9 @@
   .quality-sub {
     font-size: 0.74rem;
     color: var(--ink-3);
+    /* One line: in a narrow view the cards wrap onto a second row
+       instead of breaking "4 min" off the bitrate line. */
+    white-space: nowrap;
   }
   .quality-btn.active .quality-sub {
     color: var(--ink-2);
@@ -9628,6 +9628,48 @@
     flex-direction: column;
     gap: 1.6rem;
   }
+  /* Placed after the shell rules they override (sidebar, top bar, view). */
+  /* Small windows (down to the 800×520 minimum: 1080p screens at 150%
+     scaling, 1366×768 laptops). Only the shell reacts to the window size
+     here; everything inside the view follows the `view` container. The
+     "Now playing" column is already gone below 1180px. */
+  @media (max-width: 960px) {
+    .layout {
+      grid-template-columns: 200px minmax(0, 1fr);
+    }
+    .sidebar {
+      padding: 0 8px 12px 12px;
+    }
+    .sidebar-brand .wordmark {
+      width: 136px;
+      height: 45px;
+    }
+    .topbar {
+      gap: var(--space-2);
+      padding: 0 12px 0 20px;
+    }
+    .view-wrap {
+      padding: 8px 20px 20px 20px;
+    }
+  }
+  /* Short windows: the brand block, top bar and player bar give height
+     back to the view and the pinned list. */
+  @media (max-height: 640px) {
+    .sidebar {
+      gap: 12px;
+    }
+    main:not(.platform-mac) .sidebar-brand {
+      padding-top: 10px;
+    }
+    .sidebar-brand .wordmark {
+      width: 120px;
+      height: 40px;
+    }
+    .topbar {
+      height: 54px;
+    }
+  }
+
 
   /* ---- search ------------------------------------------------------------- */
 
@@ -9978,6 +10020,20 @@
     line-height: 1.08;
     letter-spacing: -0.01em;
     overflow-wrap: anywhere;
+  }
+
+  /* Short windows: a smaller cover and title, so the first track rows
+     are visible without scrolling. */
+  @media (max-height: 640px) {
+    .playlist-header {
+      gap: 20px;
+    }
+    .playlist-cover {
+      width: clamp(110px, 18cqi, 160px);
+    }
+    .playlist-title {
+      font-size: clamp(20px, 3.6cqi, 34px);
+    }
   }
 
   .playlist-subtitle {
@@ -10517,10 +10573,28 @@
   .artist-name {
     color: #ffffff;
     font-family: var(--font-display);
-    font-size: 2.4rem;
+    /* Same container sizing as .playlist-title: a long name in a narrow
+       view wraps instead of pushing the view sideways. */
+    font-size: clamp(24px, 5cqi, 2.4rem);
     font-weight: 600;
     line-height: 1.05;
     letter-spacing: -0.01em;
+    overflow-wrap: anywhere;
+  }
+  @container view (max-width: 600px) {
+    .artist-photo {
+      width: 128px;
+      height: 128px;
+    }
+  }
+  @media (max-height: 640px) {
+    .artist-header {
+      padding: 0.6rem 0 0.8rem;
+    }
+    .artist-photo {
+      width: 112px;
+      height: 112px;
+    }
   }
   .artist-sub {
     color: var(--ink-2);
@@ -10836,6 +10910,38 @@
     color: var(--accent);
     background: rgba(255, 255, 255, 0.08);
   }
+  /* Player bar in small windows: tighter gaps so the title column keeps
+     some width next to the transport and the extras. */
+  @media (max-width: 960px) {
+    .bottom-row {
+      gap: var(--space-4);
+      padding: 0 var(--space-4);
+    }
+    .transport-buttons {
+      gap: 4px;
+    }
+    .now-playing {
+      gap: 10px;
+    }
+    /* Narrow windows: icon buttons keep their size, the volume slider
+       gives up the width instead. */
+    .player-extras .ctrl.small {
+      flex-shrink: 0;
+    }
+    .player-extras .vol {
+      flex: 1 1 110px;
+      min-width: 56px;
+    }
+  }
+  @media (max-height: 640px) {
+    .bottom-row {
+      min-height: 72px;
+    }
+    .np-cover-wrap {
+      width: 48px;
+      height: 48px;
+    }
+  }
 
   /* ---- up next (Now-playing column + queue popover) ---- */
   .np-queue {
@@ -10924,6 +11030,13 @@
     -webkit-backdrop-filter: blur(28px);
     border: 1px solid rgba(255, 255, 255, 0.08);
     box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  }
+  /* Follows the shorter player bar (see .bottom-row in short windows). */
+  @media (max-height: 640px) {
+    .queue-pop {
+      bottom: 86px;
+      max-height: calc(100vh - 86px - 64px);
+    }
   }
 
   /* ---- floating context menu (right-click on tracks) ----
@@ -11024,8 +11137,12 @@
     animation: confirm-bg-in 0.12s ease-out;
   }
   .confirm-card {
-    min-width: 340px;
-    max-width: 460px;
+    min-width: min(340px, calc(100vw - 32px));
+    max-width: min(460px, calc(100vw - 32px));
+    /* Small windows: the card scrolls inside instead of running off the
+       top and bottom of the window. */
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
     padding: 1.4rem 1.5rem 1.2rem;
     background: rgba(22, 19, 28, 0.97);
     backdrop-filter: blur(24px);
@@ -11076,7 +11193,7 @@
     box-shadow: 0 4px 14px rgba(255, 60, 120, 0.45);
   }
   .access-card {
-    max-width: 500px;
+    max-width: min(500px, calc(100vw - 32px));
   }
   .access-title {
     margin: 0 0 0.6rem;
@@ -11528,10 +11645,15 @@
     backdrop-filter: blur(14px);
     -webkit-backdrop-filter: blur(14px);
     border: 1px solid rgba(var(--accent-rgb), 0.35);
-    border-radius: 999px;
+    border-radius: 20px;
     color: #ffffff;
     font-size: 0.85rem;
     font-weight: 500;
+    /* A long message wraps inside the window instead of at half its width
+       (left: 50% leaves the shrink-to-fit box only the right half). */
+    width: max-content;
+    max-width: min(560px, calc(100vw - 32px));
+    text-align: center;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
     pointer-events: none;
     animation: toast-in 0.18s ease-out;
@@ -11694,9 +11816,15 @@
     padding: 0.15rem 0.6rem;
     font-size: 0.8rem;
     font-weight: 600;
+    white-space: nowrap;
   }
   .resolving-bar .err-btn.ghost {
     border-color: transparent;
+  }
+  @media (max-width: 960px) {
+    .resolving-bar {
+      padding: 0.4rem 1rem;
+    }
   }
   .mini-err-dot {
     position: absolute;

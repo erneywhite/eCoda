@@ -638,6 +638,43 @@ try {
       })
       st = await pr.listProfiles('firefox')
       assert.deepEqual(st.profiles.map((p) => p.name).sort(), ['Profile 1', 'default-release'])
+
+      // Startup with a saved choice does not wait for the group read: the
+      // saved folder is applied at once, the names follow in the background.
+      // An orphan folder (in neither the ini nor the group db) is in the
+      // provisional list only.
+      touch(join(gRoot, 'Profiles', 'iiii.orphan', 'cookies.sqlite'), 500)
+      const gggg = resolve(join(gRoot, 'Profiles', 'gggg.default-release'))
+      h.saved = { browser: 'firefox', id: gggg, name: 'Mine' }
+      let releaseGroups
+      const groupsGate = new Promise((r) => (releaseGroups = r))
+      let groupReads = 0
+      pr.setProfileGroupReader(async (dbs) => {
+        groupReads++
+        await groupsGate
+        return {
+          [dbs[0]]: [
+            { path: 'Profiles\\gggg.default-release', name: 'Mine' },
+            { path: 'Profiles\\hhhh.Profile 1', name: 'Stream' }
+          ]
+        }
+      })
+      await pr.resolveProfile('startup')
+      st = pr.getProfileState()
+      assert.equal(groupReads, 0)
+      assert.equal(st.activeId, gggg)
+      assert.equal(st.selectedName, 'Mine')
+      assert.equal(st.profiles.length, 3)
+      assert.deepEqual(ap.getActiveProfile(), { browser: 'firefox', id: gggg })
+      releaseGroups()
+      await pr.withProfileLock(async () => undefined)
+      st = pr.getProfileState()
+      assert.equal(groupReads, 1)
+      assert.equal(st.activeId, gggg)
+      assert.deepEqual(st.profiles.map((p) => p.name).sort(), ['Mine', 'Stream'])
+      assert.equal(st.status, 'chosen')
+      rmSync(join(gRoot, 'Profiles', 'iiii.orphan'), { recursive: true, force: true })
+      h.saved = null
       pr.setProfileGroupReader(async () => ({}))
     }
 

@@ -6,6 +6,7 @@ import { Readable } from 'node:stream'
 import icon from '../../resources/icon.png?asset'
 import {
   checkBrowserLogin,
+  PROFILE_SWITCH_LOGIN_TIMEOUT_MS,
   verifyBrowserLogin,
   startYtdlpDaemon,
   stopYtdlpDaemon,
@@ -92,6 +93,7 @@ import {
 import { installLogger, getLogPath } from './logger'
 import { deleteCookieFile, removeStaleCookieDumps, sanitizeCookieFile } from './cookie-file'
 import { isVideoId } from './validate'
+import { clampToWorkArea, defaultBounds, minSizeFor, sameRect, type Rect } from './window-bounds'
 import {
   searchSongs,
   getHomeSections,
@@ -355,24 +357,84 @@ function scheduleSaveWindowState(): void {
   }, 400)
 }
 
+// Minimum window size for the display the window (or a rect) is on: the
+// designed 800x520, but never larger than that display's work area.
+function minWindowSizeFor(b: Rect): { width: number; height: number } {
+  return minSizeFor(screen.getDisplayMatching(b).workArea)
+}
+
+// After a display change (scaling switched, monitor unplugged, resolution
+// changed) the window can end up larger than its work area or partly
+// off-screen. Re-apply the minimum for the current display and pull the
+// window back inside. Mini mode keeps its fixed size; exitMiniMode applies
+// the fresh minimum itself. A maximized window is left to the OS, only its
+// minimum is updated.
+// Set when a display change hit a maximized/minimized window: its normal
+// bounds are fitted on the next unmaximize/restore.
+let refitPending = false
+
+function refitMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (miniActive) {
+    // The mini-player keeps its fixed size; only bring it back on screen.
+    const b = mainWindow.getBounds()
+    const wa = screen.getDisplayMatching(b).workArea
+    const x = Math.min(Math.max(b.x, wa.x), wa.x + Math.max(0, wa.width - b.width))
+    const y = Math.min(Math.max(b.y, wa.y), wa.y + Math.max(0, wa.height - b.height))
+    if (x !== b.x || y !== b.y) mainWindow.setBounds({ x, y, width: b.width, height: b.height }, false)
+    return
+  }
+  const normal = mainWindow.isMaximized() ? mainWindow.getNormalBounds() : mainWindow.getBounds()
+  const display = screen.getDisplayMatching(normal)
+  const wa = display.workArea
+  const min = minSizeFor(wa)
+  mainWindow.setMinimumSize(min.width, min.height)
+  if (mainWindow.isMaximized() || mainWindow.isMinimized() || mainWindow.isFullScreen()) {
+    refitPending = true
+    return
+  }
+  refitPending = false
+  // Only move a window that no longer fits: one left straddling two monitors
+  // or partly past an edge on purpose stays where it is.
+  const tooBig = normal.width > wa.width || normal.height > wa.height
+  if (!tooBig && isOnScreen(normal)) return
+  const target = isOnScreen(normal) ? clampToWorkArea(normal, wa) : defaultBounds(screen.getPrimaryDisplay().workArea)
+  if (!sameRect(target, normal)) mainWindow.setBounds(target, false)
+}
+
+// The minimum follows the display the window is on (dragging it to a smaller
+// screen must not leave a minimum larger than that screen).
+function updateMinForCurrentDisplay(): void {
+  if (!mainWindow || mainWindow.isDestroyed() || miniActive) return
+  const min = minSizeFor(screen.getDisplayMatching(mainWindow.getBounds()).workArea)
+  const [w, h] = mainWindow.getMinimumSize()
+  if (w !== min.width || h !== min.height) mainWindow.setMinimumSize(min.width, min.height)
+}
+
 async function createWindow(): Promise<void> {
   const saved = await getWindowState().catch(() => null)
-  // Start from saved bounds if they exist AND are still on-screen.
-  // Otherwise fall back to defaults centred by Electron.
-  const useSaved =
-    saved &&
-    typeof saved.x === 'number' &&
-    typeof saved.y === 'number' &&
-    isOnScreen({ x: saved.x, y: saved.y, width: saved.width, height: saved.height })
+  // Start from saved bounds if they exist AND are still on-screen, fitted
+  // into the work area of the display they land on (a scaling change since
+  // the last run can make them larger than that screen). Otherwise use a
+  // first-run size derived from the primary display, centred.
+  const savedRect: Rect | null =
+    saved && typeof saved.x === 'number' && typeof saved.y === 'number'
+      ? { x: saved.x, y: saved.y, width: saved.width, height: saved.height }
+      : null
+  const initial: Rect =
+    savedRect && isOnScreen(savedRect)
+      ? clampToWorkArea(savedRect, screen.getDisplayMatching(savedRect).workArea)
+      : defaultBounds(screen.getPrimaryDisplay().workArea)
+  const initialMin = minWindowSizeFor(initial)
 
   const isMac = process.platform === 'darwin'
   mainWindow = new BrowserWindow({
-    width: useSaved ? saved!.width : 1200,
-    height: useSaved ? saved!.height : 800,
-    x: useSaved ? saved!.x : undefined,
-    y: useSaved ? saved!.y : undefined,
-    minWidth: 940,
-    minHeight: 560,
+    width: initial.width,
+    height: initial.height,
+    x: initial.x,
+    y: initial.y,
+    minWidth: initialMin.width,
+    minHeight: initialMin.height,
     show: false,
     autoHideMenuBar: true,
     // Frameless on both platforms but with the OS-native window-control
@@ -431,6 +493,12 @@ async function createWindow(): Promise<void> {
   mainWindow.on('move', scheduleSaveWindowState)
   mainWindow.on('maximize', scheduleSaveWindowState)
   mainWindow.on('unmaximize', scheduleSaveWindowState)
+  mainWindow.on('moved', updateMinForCurrentDisplay)
+  const refitIfPending = (): void => {
+    if (refitPending) refitMainWindow()
+  }
+  mainWindow.on('unmaximize', refitIfPending)
+  mainWindow.on('restore', refitIfPending)
   // Renderer warnings and errors go to main.log too: playback recovery
   // (stream errors, re-resolves, skips) is driven from the renderer, and the
   // packaged app has no DevTools to read them from. Level 2 = warning,
@@ -1290,6 +1358,20 @@ app.whenReady().then(async () => {
   closeActionCache = await getCloseAction()
 
   await createWindow()
+  // Display scaling changes, resolution changes and unplugged monitors can
+  // leave the window larger than its screen; refit after each.
+  // Debounced: a scaling switch fires several events in a row, and the OS
+  // moves windows off a removed monitor on its own first.
+  let refitTimer: NodeJS.Timeout | null = null
+  const scheduleRefit = (): void => {
+    if (refitTimer) clearTimeout(refitTimer)
+    refitTimer = setTimeout(() => {
+      refitTimer = null
+      refitMainWindow()
+    }, 300)
+  }
+  screen.on('display-metrics-changed', scheduleRefit)
+  screen.on('display-removed', scheduleRefit)
   await createTray()
   void startUpdater({
     getWindow: () => mainWindow,
@@ -1460,21 +1542,26 @@ type ProfileSwitch =
 // read, the new status is still published (the 'missing' warning) while
 // yt-dlp keeps reading the profile the session came from.
 //
-// Runs inside withProfileLock. Bumps authEpoch like Connect does, so a
-// session refresh still reading the old profile drops its result; a
-// Connect or Disconnect that comes later makes this one stop at the next
-// step and report it was superseded. The bump happens only once the new
-// profile's cookies have been read, right before they replace the cookies
-// file (the stillCurrent hook of checkBrowserLogin): a pick whose read
-// fails leaves the epoch alone, so the startup reconnect, a session
-// refresh and the account resolve they run are not dropped by it.
-async function switchProfileCookies(browser: string, sw: ProfileSwitch): Promise<ProfileResult> {
-  let myEpoch = authEpoch
+// Runs inside withProfileLock. `entryEpoch` is the auth epoch the caller
+// saw when it took the lock, before its first await (listing profiles can
+// take seconds): a Connect or Disconnect at any point after that makes the
+// switch stop at its next step and report it was superseded.
+//
+// Bumps authEpoch like Connect does, so a session refresh still reading the
+// old profile drops its result. The bump happens only once the new
+// profile's cookies have been read AND written to the cookies file (the
+// onPromoted hook of checkBrowserLogin): a pick whose read or save fails
+// leaves the epoch alone, so the startup reconnect, a session refresh and
+// the account resolve they run are not dropped by it.
+async function switchProfileCookies(
+  browser: string,
+  sw: ProfileSwitch,
+  entryEpoch: number
+): Promise<ProfileResult> {
+  let myEpoch = entryEpoch
   const current = (): boolean => myEpoch === authEpoch
-  const claimEpoch = (): boolean => {
-    if (!current()) return false
+  const claimEpoch = (): void => {
     myEpoch = ++authEpoch
-    return true
   }
   const superseded = (): ProfileResult => profileFail('not-connected', 'superseded by connect/disconnect')
   connectsInFlight++
@@ -1485,7 +1572,10 @@ async function switchProfileCookies(browser: string, sw: ProfileSwitch): Promise
     const arg = ytdlpBrowserArg(browser, nextId)
     if (!arg) return profileFail('not-connected', 'cookies path unresolved')
     console.log(`[profiles] reading cookies from ${browser} profile ${profileLogLabel(nextId)}`)
-    const check = await checkBrowserLogin(arg, claimEpoch)
+    const check = await checkBrowserLogin(arg, current, {
+      timeoutMs: PROFILE_SWITCH_LOGIN_TIMEOUT_MS,
+      onPromoted: claimEpoch
+    })
     if (!current()) return superseded()
     const prevActive = getActiveProfile()
     if (check !== 'ok') {
@@ -1546,11 +1636,15 @@ function selectBrowserProfile(rawId: unknown): Promise<ProfileResult> {
   if (typeof rawId !== 'string' || !rawId || rawId.length > 4096) {
     return Promise.resolve(profileFail('invalid', 'invalid profile id'))
   }
+  // Taken when the request arrives, not when the lock frees up: a Connect or
+  // Disconnect issued while this pick waited in the queue supersedes it.
+  const entryEpoch = authEpoch
   return withProfileLock(async () => {
     const browser = await getBrowser()
     if (!browser) return profileFail('not-connected', 'no browser connected')
     if (connectsInFlight > 0) return profileFail('not-connected', 'connect in progress')
     const { supported, profiles } = await listProfiles(browser)
+    if (entryEpoch !== authEpoch) return profileFail('not-connected', 'superseded by connect/disconnect')
     if (!supported) return profileFail('invalid', 'this browser has no profiles')
     const target = profiles.find((p) => sameProfile(p.id, rawId))
     if (!target) return profileFail('invalid', 'profile not found')
@@ -1563,7 +1657,7 @@ function selectBrowserProfile(rawId: unknown): Promise<ProfileResult> {
       await commit()
       return { ok: true }
     }
-    return switchProfileCookies(browser, { kind: 'select', targetId: target.id, commit })
+    return switchProfileCookies(browser, { kind: 'select', targetId: target.id, commit }, entryEpoch)
   })
 }
 
@@ -1571,17 +1665,21 @@ function selectBrowserProfile(rawId: unknown): Promise<ProfileResult> {
 // in use (the saved one disappeared or came back, a single new one), the
 // session moves to it, provided its cookies can be read.
 function refreshBrowserProfiles(): Promise<ProfileState> {
+  // Taken on arrival, as in selectBrowserProfile.
+  const entryEpoch = authEpoch
   return withProfileLock(async () => {
     // A Connect decides the profile itself when it finishes.
     if (connectsInFlight > 0) return getProfileState()
     const browser = await getBrowser()
     const st = getProfileState()
     const preview = browser ? await previewProfile(browser) : null
+    // A Connect or Disconnect meanwhile decides (or resets) the profile itself.
+    if (entryEpoch !== authEpoch) return getProfileState()
     if (!browser || !preview || (st.browser === browser && sameProfile(st.activeId, preview.activeId))) {
       await decideAndApplyProfile('refresh')
       return getProfileState()
     }
-    const r = await switchProfileCookies(browser, { kind: 'refresh', preview })
+    const r = await switchProfileCookies(browser, { kind: 'refresh', preview }, entryEpoch)
     if (!r.ok) console.warn(`[profiles] refresh: switch failed: ${r.error}`)
     return getProfileState()
   })
@@ -1659,7 +1757,12 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
   console.log(`${tag} refreshing cookies for`, browser)
   const t0 = Date.now()
   try {
-    const check = await checkBrowserLogin(arg, () => epoch === authEpoch)
+    // A refresh holds reconnectInflight, which every authenticated call waits
+    // on, so it gets the short bound. macOS keeps the long default: a Keychain
+    // prompt for a Chromium browser can appear here too and waits for the user.
+    const check = await checkBrowserLogin(arg, () => epoch === authEpoch, {
+      timeoutMs: process.platform === 'darwin' ? undefined : PROFILE_SWITCH_LOGIN_TIMEOUT_MS
+    })
     if (epoch !== authEpoch) {
       console.warn(`${tag} superseded by connect/disconnect; result dropped`)
       return 'error'
@@ -1936,7 +2039,6 @@ const MINI_SIZES = {
 } as const
 
 let preMiniBounds: { x: number; y: number; width: number; height: number } | null = null
-let preMiniMinSize: { width: number; height: number } | null = null
 let miniActive = false
 
 function enterMiniMode(layout: 'compact' | 'square'): void {
@@ -1949,7 +2051,6 @@ function enterMiniMode(layout: 'compact' | 'square'): void {
   // size, defeating the restore).
   if (mainWindow.isMaximized()) mainWindow.unmaximize()
   preMiniBounds = mainWindow.getBounds()
-  preMiniMinSize = { width: 940, height: 560 }
   // Drop the minimum so the resize below isn't clamped, then place the
   // mini window in the bottom-right corner of the current display.
   mainWindow.setMinimumSize(120, 80)
@@ -2001,13 +2102,21 @@ function exitMiniMode(): void {
   // Restore user-resize before restoring bounds + min size so the
   // window's interactive feel goes back to exactly what it was.
   mainWindow.setResizable(true)
-  if (preMiniMinSize) {
-    mainWindow.setMinimumSize(preMiniMinSize.width, preMiniMinSize.height)
-  }
+  // Minimum and bounds are computed now, not at enter time: the display
+  // setup may have changed while the mini-player was up (scaling switched,
+  // monitor unplugged), and the old rect may no longer fit.
   if (preMiniBounds) {
-    mainWindow.setBounds(preMiniBounds, false)
+    const wa = screen.getDisplayMatching(preMiniBounds).workArea
+    const min = minSizeFor(wa)
+    mainWindow.setMinimumSize(min.width, min.height)
+    const target = isOnScreen(preMiniBounds)
+      ? clampToWorkArea(preMiniBounds, wa)
+      : defaultBounds(screen.getPrimaryDisplay().workArea)
+    mainWindow.setBounds(target, false)
+  } else {
+    const min = minWindowSizeFor(mainWindow.getBounds())
+    mainWindow.setMinimumSize(min.width, min.height)
   }
   preMiniBounds = null
-  preMiniMinSize = null
   mainWindow.webContents.send('window:mini-changed', { active: false, layout: 'compact' })
 }

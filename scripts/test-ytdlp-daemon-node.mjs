@@ -61,14 +61,15 @@ try {
   }
 
   // noisy: the worker's stderr goes to the log through logFilter (the app
-  // passes the home-directory scrub there).
+  // passes the home-directory scrub there), one whole line at a time even
+  // when the pipe splits a path across two chunks.
   {
     const logged = []
     console.warn = (...a) => logged.push(a.join(' '))
     try {
       const { d } = make('noisy', { logFilter: (t) => t.replace('/synthetic-home/someone', '~') })
       await d.resolve('abc', 'firefox', 'deno')
-      await new Promise((r) => setTimeout(r, 50))
+      await new Promise((r) => setTimeout(r, 150))
       d.stop()
     } finally {
       console.warn = () => {}
@@ -76,6 +77,7 @@ try {
     const line = logged.find((l) => l.includes('patch not applied'))
     assert.ok(line, logged.join('\n'))
     assert.ok(line.includes('~/yt_dlp/_base.py') && !line.includes('someone'), line)
+    assert.ok(!logged.some((l) => l.includes('/synthetic-home/some')), logged.join('\n'))
   }
 
   // account: the startup banner reports the patch state; the account index

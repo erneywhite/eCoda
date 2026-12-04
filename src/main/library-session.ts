@@ -26,17 +26,50 @@ const CHROME_UA =
 // programmatic .set overwrite a cookie that's marked HttpOnly, and the
 // LSID / GAPS family won't take a domain attribute, so a partial earlier
 // state would survive between imports.
-export async function importCookiesToMusicSession(): Promise<number> {
+//
+// Serialized, latest wins: imports (and the Disconnect wipe) run one at a
+// time, and a run that a newer call has overtaken stops setting cookies
+// and resolves with the newer run's result. Two interleaved clear/set
+// loops (a session refresh racing a profile switch) would otherwise leave
+// a mix of two sessions' cookies in the partition.
+let importGen = 0
+let importTail: Promise<unknown> = Promise.resolve()
+let latestImport: Promise<number> = Promise.resolve(0)
+
+export function importCookiesToMusicSession(): Promise<number> {
+  const gen = ++importGen
+  const isLatest = (): boolean => gen === importGen
+  const run = importTail.then(() => (isLatest() ? runImport(isLatest) : 0))
+  importTail = run.then(
+    () => undefined,
+    () => undefined
+  )
+  // An overtaken run hands its caller the newer result, so "after await,
+  // the partition holds the current cookies" stays true for every caller.
+  const result: Promise<number> = run.then(
+    (n) => (isLatest() ? n : latestImport),
+    (err) => {
+      if (isLatest()) throw err
+      return latestImport
+    }
+  )
+  latestImport = result
+  return result
+}
+
+async function runImport(isLatest: () => boolean): Promise<number> {
   const cookies = readYouTubeCookies(getCookiesFilePath())
   if (cookies.length === 0) return 0
 
   const ses = session.fromPartition(MUSIC_PARTITION)
   ses.setUserAgent(CHROME_UA)
 
-  await clearMusicSessionCookies()
+  await clearAllCookies()
 
   let imported = 0
   for (const { domain, httpOnly, path: cookiePath, secure, expires, name, value } of cookies) {
+    // Overtaken: the newer run clears the partition and imports itself.
+    if (!isLatest()) return imported
     // Strip the Netscape leading "." from the domain field — Electron's
     // cookies API normalises it via the `domain` property; the URL just
     // needs a host it can resolve.
@@ -137,7 +170,23 @@ async function ensureConsentCookies(ses: Electron.Session): Promise<void> {
 
 // Clears every cookie from persist:music — fires on auth:disconnect so a
 // later signed-in account can't accidentally see the previous user's library.
-export async function clearMusicSessionCookies(): Promise<void> {
+// Goes through the same queue as the imports and cancels any still queued
+// or running, so none of them writes cookies back after the wipe.
+export function clearMusicSessionCookies(): Promise<void> {
+  ++importGen
+  const run = importTail.then(() => clearAllCookies())
+  importTail = run.then(
+    () => undefined,
+    () => undefined
+  )
+  latestImport = run.then(
+    () => 0,
+    () => 0
+  )
+  return run
+}
+
+async function clearAllCookies(): Promise<void> {
   const ses = session.fromPartition(MUSIC_PARTITION)
   const cookies = await ses.cookies.get({})
   await Promise.all(

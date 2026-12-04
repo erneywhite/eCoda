@@ -137,7 +137,11 @@ export async function previewProfile(browser: string): Promise<ProfileDecision> 
 // Re-reads the browser and the saved choice, lists the profiles, decides,
 // saves an automatic choice and applies the result. Returns whether the
 // profile yt-dlp uses changed. Call inside withProfileLock.
-export async function decideAndApplyProfile(reason: ProfileReason): Promise<{ changed: boolean }> {
+// `listed` reuses a listing the caller has just made for this browser.
+export async function decideAndApplyProfile(
+  reason: ProfileReason,
+  listed?: { browser: string; supported: boolean; profiles: BrowserProfile[] }
+): Promise<{ changed: boolean }> {
   const browser = await getBrowser()
   if (!browser) {
     const changed = storeActiveProfile(null)
@@ -157,7 +161,7 @@ export async function decideAndApplyProfile(reason: ProfileReason): Promise<{ ch
     // Left over from another browser: it can never apply here.
     await clearBrowserProfile().catch((err) => console.warn('[profiles] could not clear the saved profile:', err))
   }
-  const { supported, profiles } = await listProfiles(browser)
+  const { supported, profiles } = listed && listed.browser === browser ? listed : await listProfiles(browser)
   const d = decideProfileStatus({ supported, profiles, saved, caseInsensitive: CASE_INSENSITIVE })
   if (d.save) {
     const next = { browser, id: d.save.id, name: d.save.name }
@@ -186,7 +190,72 @@ export async function decideAndApplyProfile(reason: ProfileReason): Promise<{ ch
 }
 
 export function resolveProfile(reason: ProfileReason): Promise<{ changed: boolean }> {
-  return withProfileLock(() => decideAndApplyProfile(reason))
+  return withProfileLock(() => (reason === 'startup' ? decideStartup() : decideAndApplyProfile(reason)))
+}
+
+// Startup decision without waiting for Firefox's profile-group database.
+// Reading it spawns the bundled Python (cold start, antivirus scan), and
+// the startup reconnect waits on this decision. With a saved choice the
+// decision only needs that folder: it is looked up in the listing without
+// group rows (profiles.ini entries plus every folder under Profiles/, a
+// superset of the real list), applied right away, and the full listing
+// with the profile-manager names follows in the background and replaces
+// the provisional list. Without a saved choice, or when the saved folder
+// is not in the superset (a group-only profile at an absolute path), the
+// normal decision runs and waits for the read.
+async function decideStartup(): Promise<{ changed: boolean }> {
+  const browser = await getBrowser()
+  const source = browser ? getProfileSource(browser) : null
+  const savedRaw = browser ? await getBrowserProfile().catch(() => null) : null
+  const saved = savedRaw && savedRaw.browser === browser ? savedRaw : null
+  if (!browser || !source || source.family !== 'firefox' || !saved) return decideAndApplyProfile('startup')
+  if (firefoxGroupDbs(source.roots, nodeProfileFs).length === 0) return decideAndApplyProfile('startup')
+  const quick = enumerateProfiles(source, nodeProfileFs, CASE_INSENSITIVE, new Map())
+  const hit = quick.find((p) => sameProfile(p.id, saved.id))
+  if (!hit) return decideAndApplyProfile('startup')
+  const changed = storeActiveProfile({ browser, id: hit.id }, CASE_INSENSITIVE)
+  console.log(`[profiles] startup: ${browser}, saved profile ${profileLogLabel(hit.id)} found; names follow`)
+  setState({
+    status: quick.length === 1 ? 'single' : 'chosen',
+    browser,
+    profiles: quick,
+    selectedId: saved.id,
+    // The saved label, not the folder name the provisional list carries.
+    selectedName: saved.name || null,
+    activeId: hit.id
+  })
+  // Queued behind this decision (and anything already waiting for the lock).
+  void withProfileLock(() => relabelAfterStartup(browser, hit.id)).catch((err) =>
+    console.warn('[profiles] startup relabel failed:', err)
+  )
+  return { changed }
+}
+
+// Full listing after the provisional startup decision. Applied as a normal
+// decision when it keeps the same active profile (the usual case: it only
+// brings the names and drops leftover folders). When the full listing
+// would pick another profile, the active one stays: the session holds its
+// cookies, and moving needs the switch pipeline (profile:refresh or a pick
+// in Settings); only the list is replaced.
+async function relabelAfterStartup(browser: string, activeId: string): Promise<void> {
+  if ((await getBrowser()) !== browser || !sameProfile(state.activeId, activeId) || state.browser !== browser) {
+    return
+  }
+  const savedRaw = await getBrowserProfile().catch(() => null)
+  const saved = savedRaw && savedRaw.browser === browser ? savedRaw : null
+  const { supported, profiles } = await listProfiles(browser)
+  // Re-checked after the read: a Disconnect or a switch may have run.
+  if (state.browser !== browser || !sameProfile(state.activeId, activeId)) return
+  const d = decideProfileStatus({ supported, profiles, saved, caseInsensitive: CASE_INSENSITIVE })
+  if (sameProfile(d.activeId, activeId)) {
+    await decideAndApplyProfile('startup', { browser, supported, profiles })
+    return
+  }
+  console.warn(`[profiles] startup: full listing differs from the saved profile; kept ${profileLogLabel(activeId)}`)
+  // A saved profile that the full listing no longer has (removed in the
+  // browser's profile manager, folder left on disk) must show as missing,
+  // not pass silently.
+  setState({ ...state, profiles, status: d.status === 'missing' ? 'missing' : state.status })
 }
 
 // The user's pick, after the switch pipeline has read the new profile's
