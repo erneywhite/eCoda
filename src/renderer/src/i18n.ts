@@ -197,14 +197,14 @@ const RU: Strings = {
   'settings.account.refresh': 'Обновить список',
   'settings.account.refreshing': 'Ищу аккаунты…',
   'settings.account.retry': 'Повторить',
-  'settings.account.others': 'Другие аккаунты в браузере',
+  'settings.account.others': 'Аккаунты в браузере',
   'settings.account.empty':
-    'В {browser} не найден вошедший аккаунт YouTube. Войди в music.youtube.com в браузере и нажми «Обновить список».',
+    'В {browser} нет входа в YouTube. Войди на music.youtube.com в браузере и нажми «Обновить список».',
   'account.premium': 'Premium',
   'account.noPremium': 'Без Premium',
   'account.missing':
     'Аккаунт {name} не найден в браузере. Войди в него в {browser} или выбери другой. Если это канал бренда, переключись на него на YouTube в том же аккаунте Google.',
-  'account.needsChoice': 'В браузере несколько аккаунтов. Выбери, какой слушать в eCoda.',
+  'account.needsChoice': 'В браузере несколько аккаунтов. Выбери, с какого слушать музыку в eCoda.',
   'account.audioFallback':
     'Звук идёт через основной аккаунт браузера: переключить на выбранный не получилось. Плейлисты и лайки берутся из выбранного.',
   'account.switching': 'Переключаю…',
@@ -586,7 +586,7 @@ const EN: Strings = {
   'settings.account.refresh': 'Refresh list',
   'settings.account.refreshing': 'Looking for accounts…',
   'settings.account.retry': 'Try again',
-  'settings.account.others': 'Other accounts in the browser',
+  'settings.account.others': 'Accounts in the browser',
   'settings.account.empty':
     'No signed-in YouTube account found in {browser}. Sign in at music.youtube.com there, then press "Refresh list".',
   'account.premium': 'Premium',

@@ -2,9 +2,9 @@ import { app } from 'electron'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { dirname, delimiter, join } from 'node:path'
-import { existsSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { describeBrowserSpec, scrubHome } from './browser-profiles'
+import { FIREFOX_GROUP_READ_SCRIPT, describeBrowserSpec, scrubHome } from './browser-profiles'
 import { getCookiesFilePath } from './auth'
 import { NETSCAPE_HEADER, promoteCookieDump, scratchDumpPath } from './cookie-file'
 import { YtdlpDaemon, YtdlpDaemonPool } from './ytdlp-daemon'
@@ -91,6 +91,84 @@ function bundledPython3Path(): string {
   )
 }
 
+// Reads Firefox profile-manager databases (Profile Groups/<StoreID>.sqlite,
+// table Profiles(path, name)) for the profile picker's labels. Node in
+// Electron has no SQLite, the bundled Python does. Firefox keeps the
+// database open with its live data in the WAL, so the script copies the
+// database with its -wal/-shm files to a temp dir and reads the copy
+// (FIREFOX_GROUP_READ_SCRIPT in browser-profiles.ts).
+// Result: db path → rows, null for a database that could not be read.
+// Bounded (GROUP_READ_TIMEOUT_MS); the caller falls back to profiles.ini
+// names on any failure. Names are never logged.
+const GROUP_READ_TIMEOUT_MS = 8000
+// Keyed by db path; reused while neither the db nor its WAL changed.
+const groupCache = new Map<string, { stamp: string; rows: Array<{ path: string; name: string }> | null }>()
+
+function fileStamp(path: string): string {
+  try {
+    const a = statSync(path)
+    let b = ''
+    try {
+      const w = statSync(`${path}-wal`)
+      b = `${w.mtimeMs}:${w.size}`
+    } catch {
+      // no WAL file
+    }
+    return `${a.mtimeMs}:${a.size}|${b}`
+  } catch {
+    return ''
+  }
+}
+
+export async function readFirefoxProfileGroups(
+  dbPaths: string[]
+): Promise<Record<string, Array<{ path: string; name: string }> | null>> {
+  const out: Record<string, Array<{ path: string; name: string }> | null> = {}
+  const todo: string[] = []
+  const stamps = new Map<string, string>()
+  for (const db of dbPaths) {
+    const stamp = fileStamp(db)
+    stamps.set(db, stamp)
+    if (!stamp) {
+      out[db] = null
+      continue
+    }
+    const hit = groupCache.get(db)
+    if (hit && hit.stamp === stamp) out[db] = hit.rows
+    else todo.push(db)
+  }
+  if (todo.length === 0) return out
+  try {
+    const { stdout } = await run(bundledPython3Path(), ['-I', '-c', FIREFOX_GROUP_READ_SCRIPT, ...todo], {
+      maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+      timeout: GROUP_READ_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
+      windowsHide: true
+    })
+    const parsed = JSON.parse(stdout) as Record<string, unknown>
+    for (const db of todo) {
+      const raw = parsed?.[db]
+      const rows = Array.isArray(raw)
+        ? raw
+            .filter(
+              (r): r is { path: string; name: string } =>
+                !!r && typeof r === 'object' && typeof r.path === 'string' && typeof r.name === 'string'
+            )
+            .map((r) => ({ path: r.path, name: r.name }))
+        : null
+      out[db] = rows
+      // Only good reads are cached: a failed one is retried next time.
+      if (rows) groupCache.set(db, { stamp: stamps.get(db) ?? '', rows })
+    }
+  } catch (err) {
+    const e = err as { killed?: boolean; name?: string }
+    console.warn(`[profiles] profile group read failed (${e.killed ? 'timeout' : (e.name ?? 'error')})`)
+    for (const db of todo) out[db] = null
+  }
+  return out
+}
+
 // Per-call launcher that applies the account patch before running yt-dlp
 // (resources/yt-dlp-run.py, index from env ECODA_AUTHUSER).
 const runScriptPath = join(binDir, 'yt-dlp-run.py')
@@ -175,7 +253,10 @@ function getYtdlpDaemonPool(): YtdlpDaemonPool | null {
     // after a yt-dlp update must spawn on the new file.
     () =>
       new YtdlpDaemon(python, daemonScript, getActiveYtdlpPath, ytdlpEnv, {
-        onHello: setAudioPatchStatus
+        onHello: setAudioPatchStatus,
+        // Second layer behind the worker's own scrub: Python tracebacks and
+        // import errors carry full paths under the home directory.
+        logFilter: (text) => scrubHome(text, homedir())
       })
   )
   daemonPool.start()
@@ -411,15 +492,21 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
 // Side effect: refreshes the cookies file the library session and
 // youtubei.js read (YouTube/Google cookies only, see cookie-file.ts).
 //
-// `stillCurrent` is asked right before the cookies file is replaced: a
-// check overtaken by Connect/Disconnect must not write the old account's
-// cookies back.
+// `stillCurrent` is asked right before the cookies file is replaced (and
+// only then, only on a successful read): a check overtaken by
+// Connect/Disconnect must not write the old account's cookies back. A
+// profile switch uses this call to claim the session (bump the auth epoch)
+// at the moment its cookies are committed.
 export async function verifyBrowserLogin(
   browser: string,
   stillCurrent: () => boolean = () => true
 ): Promise<boolean> {
   return (await checkBrowserLogin(browser, stillCurrent)) === 'ok'
 }
+
+// Longest a login check / cookie dump may take. A normal one is a few
+// seconds; past this it is killed and reported as 'read-failed'.
+const LOGIN_CHECK_TIMEOUT_MS = 60_000
 
 // Same check with the reason for a failure: 'read-failed' (cookie DB
 // locked, decryption error, network, bot check) says nothing about the
@@ -458,7 +545,15 @@ export async function checkBrowserLogin(
       // signed in at all, and the LL page is fetched without the account
       // patch, so any other index would mix two accounts in one request.
     ], 0)
-    await run(cmd, args, { maxBuffer: 10 * 1024 * 1024, env: { ...ytdlpEnv, ...extraEnv } })
+    // Bounded: a profile switch holds the profile lock across this read, so
+    // a stalled yt-dlp (half-open network after sleep, a stuck keyring
+    // prompt) would otherwise block Connect and every refresh behind it.
+    await run(cmd, args, {
+      maxBuffer: 10 * 1024 * 1024,
+      env: { ...ytdlpEnv, ...extraEnv },
+      timeout: LOGIN_CHECK_TIMEOUT_MS,
+      killSignal: 'SIGKILL'
+    })
     if (!stillCurrent()) {
       console.warn('[verifyBrowserLogin] superseded by connect/disconnect; cookies not saved')
       return 'read-failed'
@@ -471,7 +566,14 @@ export async function checkBrowserLogin(
     // is "Firefox profile is locked, close the browser", "no YouTube login
     // in this browser", or something else. Otherwise the user just sees a
     // generic "not signed in" UI message and has nothing to act on.
-    const e = err as { stderr?: string; stdout?: string; message?: string }
+    const e = err as { stderr?: string; stdout?: string; message?: string; killed?: boolean; signal?: string | null }
+    if (e.killed || e.signal === 'SIGKILL') {
+      // Says nothing about the login: no "logged out" banner for it.
+      console.warn(
+        `[verifyBrowserLogin] yt-dlp timed out after ${LOGIN_CHECK_TIMEOUT_MS / 1000}s for browser=${describeBrowserSpec(browser)}`
+      )
+      return 'read-failed'
+    }
     const full = (e.stderr ?? e.stdout ?? e.message ?? '').toString()
     const detail = scrubHome(full, homedir())
       .split(/\r?\n/)

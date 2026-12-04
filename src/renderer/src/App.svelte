@@ -2756,17 +2756,20 @@
       else if (view === 'library') void loadLibraryData({ force: true })
       else if (view === 'artist' && openArtistId) void loadArtistData(openArtistId)
       // Radio is skipped (a reload would re-run the seed autoplay), and
-      // Downloaded is local data. A playlist load still in flight is left
-      // to finish (main holds InnerTube calls until the startup reconnect
-      // is done), so a pinned hover-play started meanwhile still plays.
+      // Downloaded is local data. After a same-account refresh a playlist
+      // load still in flight is left to finish (main holds InnerTube calls
+      // until the startup reconnect is done), so a pinned hover-play
+      // started meanwhile still plays. After an account or profile switch
+      // that load ran on the old account's page: it is dropped and redone.
       if (
         openPlaylistId &&
-        !playlistLoading &&
+        (!playlistLoading || info.reason === 'account') &&
         !isRadioId(openPlaylistId) &&
         !isDownloadedId(openPlaylistId)
       ) {
         const id = openPlaylistId
         playlistLoad.invalidate()
+        playlistLoading = false
         playlistView = null
         openPlaylistId = null
         // Elsewhere it reloads on the next visit.
@@ -7587,71 +7590,9 @@
     <div class="toast" role="status">{toast.msg}</div>
   {/if}
 
-  <!-- Confirm dialog — Promise-based replacement for native confirm().
-       Backdrop dims everything; centred glass card matches Settings
-       look. ESC = cancel (wired in onMount alongside the ctx-menu
-       handler), click on backdrop also cancels. -->
-  {#if confirmDialog}
-    <!-- Backdrop click cancels; ESC handled globally in onMount's
-         onWindowKeyDown so the dialog itself only needs the visual
-         shell, the buttons handle their own keyboard. -->
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class="confirm-backdrop"
-      onclick={(e) => {
-        if (e.target === e.currentTarget) closeConfirm(false)
-      }}
-    >
-      <div class="confirm-card" role="dialog" aria-modal="true" tabindex="-1">
-        <div class="confirm-message">{confirmDialog.message}</div>
-        <div class="confirm-actions">
-          <button class="confirm-btn cancel" onclick={() => closeConfirm(false)}>
-            {confirmDialog.cancelLabel}
-          </button>
-          <button
-            class="confirm-btn ok"
-            class:danger={confirmDialog.danger}
-            onclick={() => closeConfirm(true)}
-          >
-            {confirmDialog.confirmLabel}
-          </button>
-        </div>
-      </div>
-    </div>
-  {/if}
-
-  <!-- macOS Full Disk Access prompt. macOS gives apps no way to request
-       FDA with a system dialog, so this explains why it's needed and
-       deep-links to the right Settings pane; the grant only reliably
-       applies after a restart, hence the relaunch button. -->
-  {#if accessDialog}
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class="confirm-backdrop"
-      onclick={(e) => {
-        if (e.target === e.currentTarget) accessDialog = null
-      }}
-    >
-      <div class="confirm-card access-card" role="dialog" aria-modal="true" tabindex="-1">
-        <h3 class="access-title">{t('access.title')}</h3>
-        <div class="confirm-message">{t('access.body', { browser: accessDialog.browser })}</div>
-        <div class="confirm-actions">
-          <button class="confirm-btn cancel" onclick={() => (accessDialog = null)}>
-            {t('access.later')}
-          </button>
-          <button class="confirm-btn" onclick={relaunchApp}>
-            {t('access.relaunch')}
-          </button>
-          <button class="confirm-btn ok" onclick={openAccessSettings}>
-            {t('access.openSettings')}
-          </button>
-        </div>
-      </div>
-    </div>
-  {/if}
-
+  <!-- Rendered before the confirm and access dialogs on purpose: those
+       share the backdrop z-index, so one opened while a chooser is up must
+       come later in the DOM to sit on top (Escape closes them first). -->
   <!-- Account chooser: opens when the browser holds several accounts and
        none is chosen yet, or (once per run) when the chosen one is gone.
        Never over the mini-player; it waits until mini mode ends. -->
@@ -7737,6 +7678,72 @@
       </div>
     </div>
   {/if}
+
+  <!-- Confirm dialog — Promise-based replacement for native confirm().
+       Backdrop dims everything; centred glass card matches Settings
+       look. ESC = cancel (wired in onMount alongside the ctx-menu
+       handler), click on backdrop also cancels. -->
+  {#if confirmDialog}
+    <!-- Backdrop click cancels; ESC handled globally in onMount's
+         onWindowKeyDown so the dialog itself only needs the visual
+         shell, the buttons handle their own keyboard. -->
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="confirm-backdrop"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) closeConfirm(false)
+      }}
+    >
+      <div class="confirm-card" role="dialog" aria-modal="true" tabindex="-1">
+        <div class="confirm-message">{confirmDialog.message}</div>
+        <div class="confirm-actions">
+          <button class="confirm-btn cancel" onclick={() => closeConfirm(false)}>
+            {confirmDialog.cancelLabel}
+          </button>
+          <button
+            class="confirm-btn ok"
+            class:danger={confirmDialog.danger}
+            onclick={() => closeConfirm(true)}
+          >
+            {confirmDialog.confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  <!-- macOS Full Disk Access prompt. macOS gives apps no way to request
+       FDA with a system dialog, so this explains why it's needed and
+       deep-links to the right Settings pane; the grant only reliably
+       applies after a restart, hence the relaunch button. -->
+  {#if accessDialog}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="confirm-backdrop"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) accessDialog = null
+      }}
+    >
+      <div class="confirm-card access-card" role="dialog" aria-modal="true" tabindex="-1">
+        <h3 class="access-title">{t('access.title')}</h3>
+        <div class="confirm-message">{t('access.body', { browser: accessDialog.browser })}</div>
+        <div class="confirm-actions">
+          <button class="confirm-btn cancel" onclick={() => (accessDialog = null)}>
+            {t('access.later')}
+          </button>
+          <button class="confirm-btn" onclick={relaunchApp}>
+            {t('access.relaunch')}
+          </button>
+          <button class="confirm-btn ok" onclick={openAccessSettings}>
+            {t('access.openSettings')}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
 </main>
 
 <style>

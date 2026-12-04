@@ -71,6 +71,9 @@ export interface YtdlpDaemonOptions {
   // Called with the worker's startup banner: whether the account patch
   // (resources/yt-dlp-patch.py) could be installed.
   onHello?: (patchOk: boolean) => void
+  // Applied to the worker's stderr before it goes to the log (ytdlp.ts
+  // passes the home-directory scrub: Python errors name file paths).
+  logFilter?: (text: string) => string
 }
 
 interface PendingRequest {
@@ -120,6 +123,7 @@ export class YtdlpDaemon {
   private startedAt = 0
   private broken = false
   private brokenAt = 0
+  private readonly logFilter: (text: string) => string
 
   constructor(
     pythonPath: string,
@@ -139,6 +143,7 @@ export class YtdlpDaemon {
     this.timeoutMs = opts.timeoutMs ?? 45_000
     this.maxFailures = opts.maxFailures ?? 6
     this.onHello = opts.onHello ?? null
+    this.logFilter = opts.logFilter ?? ((t) => t)
   }
 
   start(): void {
@@ -174,7 +179,7 @@ export class YtdlpDaemon {
     proc.stderr?.on('data', (chunk: Buffer) => {
       // Daemon writes diagnostic info to stderr. Forward to the main
       // log so it ends up in <userData>/main.log via logger.ts.
-      const text = chunk.toString('utf8').trimEnd()
+      const text = this.logFilter(chunk.toString('utf8').trimEnd())
       if (text) console.warn(`[yt-dlp-daemon] ${text}`)
     })
 

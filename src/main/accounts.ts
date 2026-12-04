@@ -81,6 +81,24 @@ interface Discovery {
 let partialListFresh = false
 let discoveryInflight: Promise<Discovery> | null = null
 
+// Asked before an automatic account choice is saved. index.ts points it at
+// the profile state: while the browser profile is still to be chosen
+// ('needs-choice') or the chosen one is gone ('missing'), the cookies come
+// from whichever profile was used last, maybe someone else's. Its only
+// account is then used for this session but not saved; the choice is made
+// once the profile is known. Kept as a hook so this module does not import
+// profiles.ts.
+let autoSelectAllowed: () => boolean = () => true
+export function setAutoSelectGate(fn: () => boolean): void {
+  autoSelectAllowed = fn
+}
+
+// Channel id (or email key) of the account listed at `index`; null when
+// the list has nothing there.
+function accountAt(list: readonly AccountInfo[], index: number): string | null {
+  return list.find((a) => a.index === index)?.channelId || null
+}
+
 // Commit queue: every step that reads or writes the saved selection and
 // applies an index (resolve, select, disconnect) runs here one at a time.
 // Without it a discovery that read the old choice could save and apply it
@@ -224,8 +242,10 @@ function discoverShared(): Promise<Discovery> {
 }
 
 // Re-discovers the accounts and points requests at the selected one.
-// Returns true when the active index changed (the caller tells the renderer
-// to reload). `isCurrent` is asked before applying the result: a discovery
+// Returns true when the active account changed (the caller tells the
+// renderer to reload): another index, or another person at the same index
+// (the cookies now come from another browser profile or the browser's
+// accounts were reordered). `isCurrent` is asked before applying the result: a discovery
 // overtaken by Connect/Disconnect must not touch the new session.
 export async function resolveActiveAccount(
   reason: AccountReason,
@@ -271,6 +291,8 @@ export async function resolveActiveAccount(
   // The result reports a change against this, so a retry on index 0 that
   // ends there (or fails there) is announced too.
   const startIndex = getActiveAuthUser()
+  // Who the views on screen were loaded for, when the previous list says.
+  const startWho = accountAt(state.accounts, startIndex)
   let found: Discovery = { accounts: [], complete: true }
   let failure: unknown = null
   try {
@@ -361,10 +383,14 @@ export async function resolveActiveAccount(
     if (d.autoSelect) {
       const a = d.autoSelect
       selected = { channelId: a.channelId, name: a.name, handle: a.handle, lastIndex: a.index }
-      try {
-        await setSelectedAccount(selected)
-      } catch (err) {
-        console.warn('[accounts] could not save the account:', err)
+      if (!autoSelectAllowed()) {
+        console.log('[accounts] browser profile not chosen yet: the only account is used but not saved')
+      } else {
+        try {
+          await setSelectedAccount(selected)
+        } catch (err) {
+          console.warn('[accounts] could not save the account:', err)
+        }
       }
     } else if (d.status === 'ok' && sel && d.activeIndex !== null && sel.lastIndex !== d.activeIndex) {
       // Keep the launch hint (and the display name) current.
@@ -394,7 +420,10 @@ export async function resolveActiveAccount(
       selectedName: selected?.name || null,
       error: null
     })
-    return getActiveAuthUser() !== startIndex
+    const endIndex = getActiveAuthUser()
+    if (endIndex !== startIndex) return true
+    // Same index, someone else behind it: the views must reload as well.
+    return startWho !== null && accountAt(accounts, endIndex) !== startWho
   })
 }
 

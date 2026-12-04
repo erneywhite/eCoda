@@ -23,11 +23,15 @@ import {
 import {
   decideProfileStatus,
   enumerateProfiles,
+  firefoxGroupDbs,
+  nodeProfileFs,
   profileLogLabel,
   sameProfileId,
   storeActiveProfile,
   type BrowserProfile,
+  type GroupProfile,
   type ProfileDecision,
+  type ProfileGroups,
   type ProfileState
 } from './browser-profiles'
 
@@ -87,19 +91,41 @@ export function sameProfile(a: string | null, b: string | null): boolean {
   return sameProfileId(a, b, CASE_INSENSITIVE)
 }
 
+// Reads Firefox profile-manager databases (path → rows, null = unreadable).
+// index.ts sets it to the bundled-Python reader; until then (and in tests)
+// nothing is read and the labels come from profiles.ini / folder names.
+export type ProfileGroupReader = (dbPaths: string[]) => Promise<Record<string, GroupProfile[] | null>>
+let groupReader: ProfileGroupReader = async () => ({})
+export function setProfileGroupReader(fn: ProfileGroupReader): void {
+  groupReader = fn
+}
+
+async function readGroups(dbs: string[]): Promise<ProfileGroups> {
+  if (dbs.length === 0) return new Map()
+  try {
+    return new Map(Object.entries(await groupReader(dbs)))
+  } catch (err) {
+    // Labels fall back to profiles.ini / folder names; never logs names.
+    console.warn('[profiles] could not read the Firefox profile groups:', (err as Error)?.name ?? 'error')
+    return new Map()
+  }
+}
+
 // Fresh list for one browser. supported=false: the browser has no profiles
 // to pick from (Safari, Opera).
-export function listProfiles(browser: string): { supported: boolean; profiles: BrowserProfile[] } {
+export async function listProfiles(browser: string): Promise<{ supported: boolean; profiles: BrowserProfile[] }> {
   const source = getProfileSource(browser)
   if (!source) return { supported: false, profiles: [] }
-  return { supported: true, profiles: enumerateProfiles(source, undefined, CASE_INSENSITIVE) }
+  const groups =
+    source.family === 'firefox' ? await readGroups(firefoxGroupDbs(source.roots, nodeProfileFs)) : undefined
+  return { supported: true, profiles: enumerateProfiles(source, nodeProfileFs, CASE_INSENSITIVE, groups) }
 }
 
 // What a decision for `browser` would be, without saving or applying it.
 // Connect uses it to read the right profile before the browser is saved.
 export async function previewProfile(browser: string): Promise<ProfileDecision> {
   const saved = await getBrowserProfile().catch(() => null)
-  const { supported, profiles } = listProfiles(browser)
+  const { supported, profiles } = await listProfiles(browser)
   return decideProfileStatus({
     supported,
     profiles,
@@ -131,7 +157,7 @@ export async function decideAndApplyProfile(reason: ProfileReason): Promise<{ ch
     // Left over from another browser: it can never apply here.
     await clearBrowserProfile().catch((err) => console.warn('[profiles] could not clear the saved profile:', err))
   }
-  const { supported, profiles } = listProfiles(browser)
+  const { supported, profiles } = await listProfiles(browser)
   const d = decideProfileStatus({ supported, profiles, saved, caseInsensitive: CASE_INSENSITIVE })
   if (d.save) {
     const next = { browser, id: d.save.id, name: d.save.name }

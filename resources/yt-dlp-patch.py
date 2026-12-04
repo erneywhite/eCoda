@@ -61,7 +61,9 @@ def apply(get_index) -> bool:
     try:
         from yt_dlp.extractor.youtube._base import YoutubeBaseInfoExtractor as Base
     except Exception as err:  # noqa: BLE001
-        sys.stderr.write(f"[yt-dlp-patch] youtube extractor not importable: {err}\n")
+        # Type only: the message of an ImportError names the module file,
+        # a path under the user's home directory.
+        sys.stderr.write(f"[yt-dlp-patch] youtube extractor not importable: {type(err).__name__}\n")
         return False
 
     if getattr(Base, _MARK, False):

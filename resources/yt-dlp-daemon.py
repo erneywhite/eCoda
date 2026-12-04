@@ -45,26 +45,6 @@ import yt_dlp  # noqa: E402
 _current_authuser = 0
 
 
-def _load_patch_and_apply() -> bool:
-    """Installs yt-dlp-patch.py (next to this file). False when the hooks
-    could not be installed: resolves then use the browser's default account
-    whatever index is asked for."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yt-dlp-patch.py")
-    try:
-        spec = importlib.util.spec_from_file_location("ecoda_ytdlp_patch", path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"cannot load {path}")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return bool(mod.apply(lambda: _current_authuser))
-    except Exception as err:  # noqa: BLE001
-        sys.stderr.write(f"[yt-dlp-daemon] account patch not applied: {err}\n")
-        return False
-
-
-PATCH_OK = _load_patch_and_apply()
-
-
 def _home_pattern(home: str):
     """Regex for the home directory in any form yt-dlp prints it: separators
     match one or more slashes or backslashes, because its "could not find
@@ -89,6 +69,27 @@ def scrub(text) -> str:
     if _HOME_RE is not None:
         text = _HOME_RE.sub("~", text)
     return text
+
+
+def _load_patch_and_apply() -> bool:
+    """Installs yt-dlp-patch.py (next to this file). False when the hooks
+    could not be installed: resolves then use the browser's default account
+    whatever index is asked for."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yt-dlp-patch.py")
+    try:
+        spec = importlib.util.spec_from_file_location("ecoda_ytdlp_patch", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return bool(mod.apply(lambda: _current_authuser))
+    except Exception as err:  # noqa: BLE001
+        # Scrubbed: a missing file or an ImportError names a full path.
+        sys.stderr.write(f"[yt-dlp-daemon] account patch not applied: {scrub(err)}\n")
+        return False
+
+
+PATCH_OK = _load_patch_and_apply()
 
 
 class _QuietLogger:

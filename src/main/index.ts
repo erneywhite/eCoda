@@ -12,7 +12,8 @@ import {
   initYtdlp,
   checkYtdlpUpdate,
   getYtdlpVersionInfo,
-  restartYtdlpDaemonWhenIdle
+  restartYtdlpDaemonWhenIdle,
+  readFirefoxProfileGroups
 } from './ytdlp'
 import {
   commitProfileChoice,
@@ -26,6 +27,7 @@ import {
   resolveProfile,
   restoreActiveProfile,
   sameProfile,
+  setProfileGroupReader,
   withProfileLock,
   type ProfileState
 } from './profiles'
@@ -143,6 +145,7 @@ import {
   refreshAccounts,
   resolveActiveAccount,
   selectAccount,
+  setAutoSelectGate,
   type AccountReason
 } from './accounts'
 import {
@@ -804,6 +807,15 @@ app.whenReady().then(async () => {
   onAccountState((s) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('account:state', s)
   })
+  // While the browser profile is unknown (several, none chosen) or the
+  // chosen one is gone, cookies come from whichever profile was used last:
+  // its only account is not saved as the user's choice.
+  setAutoSelectGate(() => {
+    const st = getProfileState().status
+    return st !== 'needs-choice' && st !== 'missing'
+  })
+  // Firefox profile-manager names come from SQLite, read by bundled Python.
+  setProfileGroupReader(readFirefoxProfileGroups)
   // Browser profile picker (above the account in Settings → Account).
   ipcMain.handle('profile:getState', () => getProfileState())
   ipcMain.handle('profile:select', (_event, id: unknown) =>
@@ -1451,10 +1463,19 @@ type ProfileSwitch =
 // Runs inside withProfileLock. Bumps authEpoch like Connect does, so a
 // session refresh still reading the old profile drops its result; a
 // Connect or Disconnect that comes later makes this one stop at the next
-// step and report it was superseded.
+// step and report it was superseded. The bump happens only once the new
+// profile's cookies have been read, right before they replace the cookies
+// file (the stillCurrent hook of checkBrowserLogin): a pick whose read
+// fails leaves the epoch alone, so the startup reconnect, a session
+// refresh and the account resolve they run are not dropped by it.
 async function switchProfileCookies(browser: string, sw: ProfileSwitch): Promise<ProfileResult> {
-  const myEpoch = ++authEpoch
+  let myEpoch = authEpoch
   const current = (): boolean => myEpoch === authEpoch
+  const claimEpoch = (): boolean => {
+    if (!current()) return false
+    myEpoch = ++authEpoch
+    return true
+  }
   const superseded = (): ProfileResult => profileFail('not-connected', 'superseded by connect/disconnect')
   connectsInFlight++
   try {
@@ -1464,7 +1485,7 @@ async function switchProfileCookies(browser: string, sw: ProfileSwitch): Promise
     const arg = ytdlpBrowserArg(browser, nextId)
     if (!arg) return profileFail('not-connected', 'cookies path unresolved')
     console.log(`[profiles] reading cookies from ${browser} profile ${profileLogLabel(nextId)}`)
-    const check = await checkBrowserLogin(arg, current)
+    const check = await checkBrowserLogin(arg, claimEpoch)
     if (!current()) return superseded()
     const prevActive = getActiveProfile()
     if (check !== 'ok') {
@@ -1529,7 +1550,7 @@ function selectBrowserProfile(rawId: unknown): Promise<ProfileResult> {
     const browser = await getBrowser()
     if (!browser) return profileFail('not-connected', 'no browser connected')
     if (connectsInFlight > 0) return profileFail('not-connected', 'connect in progress')
-    const { supported, profiles } = listProfiles(browser)
+    const { supported, profiles } = await listProfiles(browser)
     if (!supported) return profileFail('invalid', 'this browser has no profiles')
     const target = profiles.find((p) => sameProfile(p.id, rawId))
     if (!target) return profileFail('invalid', 'profile not found')

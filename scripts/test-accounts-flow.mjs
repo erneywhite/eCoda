@@ -542,4 +542,47 @@ function restoreLogs() {
   assert.equal(getActiveAuthUser(), 1)
 }
 
+
+// Browser profile not chosen yet (the gate says no): the only account of
+// the fallback profile is used for this session, but not saved. Once the
+// gate opens, the next discovery saves it as before.
+{
+  reset({ accounts: [CH[2]] })
+  await acc.resolveActiveAccount('refresh')
+  h.selected = null
+  h.writes = []
+  acc.setAutoSelectGate(() => false)
+  try {
+    await acc.resolveActiveAccount('connect')
+    const s = acc.getAccountState()
+    assert.equal(s.status, 'ok')
+    assert.equal(s.selectedChannelId, CH[2])
+    assert.equal(h.selected, null)
+    assert.deepEqual(h.writes, [])
+  } finally {
+    acc.setAutoSelectGate(() => true)
+  }
+  await acc.resolveActiveAccount('refresh')
+  assert.equal(h.selected.channelId, CH[2])
+}
+
+// A session refresh finds another person at the same index (the cookies
+// came from another profile): reported as a change so the views reload.
+// The same person at the same index is not.
+{
+  reset({ accounts: [CH[0]] })
+  await acc.resolveActiveAccount('refresh')
+  assert.equal(getActiveAuthUser(), 0)
+  assert.equal(await acc.resolveActiveAccount('session-refresh'), false)
+  h.browserAccounts = [CH[1]]
+  const changed = await acc.resolveActiveAccount('session-refresh')
+  assert.equal(changed, true)
+  assert.equal(getActiveAuthUser(), 0)
+  assert.equal(acc.getAccountState().status, 'missing')
+  // Signed out at index 0 entirely: also a change.
+  h.browserAccounts = []
+  assert.equal(await acc.resolveActiveAccount('session-refresh'), true)
+  assert.equal(acc.getAccountState().status, 'empty')
+}
+
 console.log('accounts-flow: all tests passed')

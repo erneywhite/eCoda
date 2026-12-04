@@ -16,11 +16,12 @@
 // directly in tests (scripts/test-browser-profiles.mjs). File access goes
 // through a small ProfileFs layer the tests can point at temp dirs.
 //
-// Logging rule: never a full path (it contains the OS user name) and never an
-// email. profileLogLabel gives the folder / directory name only.
+// Logging rule: never a full path (it contains the OS user name), never an
+// email and never a profile name. profileLogLabel gives the folder /
+// directory name only.
 
 import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { basename, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 export interface BrowserProfile {
   id: string
@@ -150,13 +151,92 @@ export function sameProfileId(a: string, b: string, caseInsensitive: boolean): b
   return idKey(a, caseInsensitive) === idKey(b, caseInsensitive)
 }
 
-// Firefox and its forks. Profiles listed in profiles.ini plus any folder
-// under Profiles/ that has a cookies database but is missing from the ini.
+// Firefox's profile manager (Firefox 2025+) keeps the names the user sees
+// in `Profile Groups/<StoreID>.sqlite` next to profiles.ini, table
+// Profiles(path, name). profiles.ini then lists only some of the profiles
+// (each listed one carries StoreID=<id>) and its Name= is stale. Node in
+// Electron can't read SQLite, so profiles.ts reads those databases first
+// (with the bundled Python, see readFirefoxProfileGroups in ytdlp.ts) and
+// passes the rows in here.
+export interface GroupProfile {
+  // As stored: relative to the profiles.ini dir (backslashes on Windows)
+  // or absolute.
+  path: string
+  name: string
+}
+// Group database path → its rows; null (or no entry) = could not be read.
+export type ProfileGroups = ReadonlyMap<string, readonly GroupProfile[] | null>
+
+const STORE_ID = /^[A-Za-z0-9_-]{1,64}$/
+
+function storeDbPath(iniDir: string, storeId: string): string {
+  return join(iniDir, 'Profile Groups', `${storeId}.sqlite`)
+}
+
+// Python run with `-I -c <this> <db>...` (readFirefoxProfileGroups in
+// ytdlp.ts; tested in scripts/test-browser-profiles.mjs). Firefox keeps the
+// database open with its live data in the WAL, so the database and its
+// -wal/-shm files are copied to a temp dir and the copy is read. Prints
+// {db path: [{path, name}] | null} as UTF-8 JSON.
+export const FIREFOX_GROUP_READ_SCRIPT = `
+import json, os, shutil, sqlite3, sys, tempfile
+sys.stdout.reconfigure(encoding="utf-8")
+out = {}
+for db in sys.argv[1:]:
+    rows = None
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            dst = os.path.join(tmp, "groups.sqlite")
+            shutil.copyfile(db, dst)
+            for ext in ("-wal", "-shm"):
+                if os.path.exists(db + ext):
+                    shutil.copyfile(db + ext, dst + ext)
+            con = sqlite3.connect(dst)
+            try:
+                rows = [
+                    {"path": p, "name": n}
+                    for p, n in con.execute("SELECT path, name FROM Profiles")
+                    if isinstance(p, str) and isinstance(n, str)
+                ]
+            finally:
+                con.close()
+    except Exception:
+        rows = None
+    out[db] = rows
+sys.stdout.write(json.dumps(out, ensure_ascii=False))
+`
+
+// The group databases the roots' profiles.ini files point at.
+export function firefoxGroupDbs(roots: Array<{ iniDir: string }>, fs: ProfileFs): string[] {
+  const out: string[] = []
+  for (const root of roots) {
+    const ini = fs.readText(join(root.iniDir, 'profiles.ini'))
+    if (!ini) continue
+    for (const s of parseIni(ini)) {
+      const id = s.values.StoreID?.trim()
+      if (!/^Profile\d+$/i.test(s.name) || !id || !STORE_ID.test(id)) continue
+      const db = storeDbPath(root.iniDir, id)
+      if (!out.includes(db)) out.push(db)
+    }
+  }
+  return out
+}
+
+// Firefox and its forks.
+//  - profiles.ini present: the profiles it lists plus the ones in its
+//    Profile Groups database. Other folders under Profiles/ are leftovers of
+//    older installs (with an old cookies.sqlite of their own) and are not
+//    offered. Only when a group database the ini names could not be read
+//    are unlisted folders kept, so a real profile never goes missing.
+//  - no profiles.ini: every folder under Profiles/ with a cookies database.
 // Profiles without cookies.sqlite are left out (nothing to read there).
+// Labels: the profile manager's name, else the ini Name, else the folder
+// name after its random prefix.
 export function enumerateFirefoxProfiles(
   roots: Array<{ iniDir: string; profilesDir: string }>,
   fs: ProfileFs,
-  caseInsensitive: boolean
+  caseInsensitive: boolean,
+  groups: ProfileGroups = new Map()
 ): BrowserProfile[] {
   const byKey = new Map<string, BrowserProfile>()
   for (const root of roots) {
@@ -171,19 +251,40 @@ export function enumerateFirefoxProfiles(
       }
     }
     const listed: Array<{ path: string; name: string | null; legacyDefault: boolean }> = []
+    const groupNames = new Map<string, string>()
+    let groupMissing = false
     for (const s of sections) {
-      if (!/^Profile\d+$/i.test(s.name) || !s.values.Path) continue
+      if (!/^Profile\d+$/i.test(s.name)) continue
+      const id = s.values.StoreID?.trim()
+      if (id && STORE_ID.test(id)) {
+        const rows = groups.get(storeDbPath(root.iniDir, id))
+        if (!rows) groupMissing = true
+        for (const r of rows ?? []) {
+          if (typeof r.path !== 'string' || !r.path || typeof r.name !== 'string') continue
+          const path = iniPath(root.iniDir, r.path, !isAbsolute(r.path.replace(/[\\/]+/g, '/')))
+          const key = idKey(path, caseInsensitive)
+          if (r.name.trim() && !groupNames.has(key)) groupNames.set(key, r.name.trim())
+          if (!listed.some((l) => sameProfileId(l.path, path, caseInsensitive))) {
+            listed.push({ path, name: null, legacyDefault: false })
+          }
+        }
+      }
+      if (!s.values.Path) continue
       const rel = s.values.IsRelative !== '0'
-      listed.push({
-        path: iniPath(root.iniDir, s.values.Path, rel),
-        name: s.values.Name?.trim() || null,
-        legacyDefault: s.values.Default === '1'
-      })
+      const path = iniPath(root.iniDir, s.values.Path, rel)
+      const at = listed.findIndex((l) => sameProfileId(l.path, path, caseInsensitive))
+      const entry = { path, name: s.values.Name?.trim() || null, legacyDefault: s.values.Default === '1' }
+      if (at >= 0) listed[at] = { ...entry, path: listed[at].path }
+      else listed.push(entry)
     }
-    for (const dir of fs.listDirs(root.profilesDir)) {
-      const path = resolve(root.profilesDir, dir)
-      if (!listed.some((l) => sameProfileId(l.path, path, caseInsensitive))) {
-        listed.push({ path, name: null, legacyDefault: false })
+    // A profiles.ini without any [Profile…] section (empty, unreadable)
+    // counts as none: fall back to the folder scan.
+    if (!sections.some((s) => /^Profile\d+$/i.test(s.name)) || groupMissing) {
+      for (const dir of fs.listDirs(root.profilesDir)) {
+        const path = resolve(root.profilesDir, dir)
+        if (!listed.some((l) => sameProfileId(l.path, path, caseInsensitive))) {
+          listed.push({ path, name: null, legacyDefault: false })
+        }
       }
     }
     for (const l of listed) {
@@ -194,7 +295,7 @@ export function enumerateFirefoxProfiles(
       const isDefault = installDefaults.size > 0 ? installDefaults.has(key) : l.legacyDefault
       byKey.set(key, {
         id: l.path,
-        name: l.name || firefoxFolderLabel(basename(l.path)),
+        name: groupNames.get(key) || l.name || firefoxFolderLabel(basename(l.path)),
         email: null,
         // The WAL file changes on every write; the main file only on a
         // checkpoint, so the newer of the two is the real "last used".
@@ -203,7 +304,18 @@ export function enumerateFirefoxProfiles(
       })
     }
   }
-  return sortProfiles([...byKey.values()])
+  return sortProfiles(disambiguateLabels([...byKey.values()]))
+}
+
+// Two profiles under one label (an ini Name equal to another folder's
+// suffix, two installs with a 'default-release'): the folder name is added
+// to each, so the user can tell which is which.
+function disambiguateLabels(list: BrowserProfile[]): BrowserProfile[] {
+  const count = new Map<string, number>()
+  for (const p of list) count.set(p.name.toLowerCase(), (count.get(p.name.toLowerCase()) ?? 0) + 1)
+  return list.map((p) =>
+    (count.get(p.name.toLowerCase()) ?? 0) > 1 ? { ...p, name: `${p.name} (${basename(p.id)})` } : p
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -242,9 +354,14 @@ export function parseLocalState(text: string | null): Record<string, InfoCacheEn
   return {}
 }
 
+// Profiles named in Local State's info_cache. Chromium drops a deleted
+// profile from there at once, while its folder (cookies included) can stay
+// on disk until a later start: such folders are not offered. The directory
+// scan is only the fallback for a missing or corrupt Local State.
 export function enumerateChromiumProfiles(root: string, fs: ProfileFs): BrowserProfile[] {
   const info = parseLocalState(fs.readText(join(root, 'Local State')))
-  const names = new Set<string>([...Object.keys(info), ...fs.listDirs(root)])
+  const cached = Object.keys(info)
+  const names = new Set<string>(cached.length > 0 ? cached : fs.listDirs(root))
   const out: BrowserProfile[] = []
   for (const dir of names) {
     if (!isChromiumProfileDir(dir) || CHROMIUM_SKIP.has(dir.toLowerCase())) continue
@@ -271,11 +388,92 @@ export function sortProfiles(list: BrowserProfile[]): BrowserProfile[] {
 export function enumerateProfiles(
   source: ProfileSource,
   fs: ProfileFs = nodeProfileFs,
-  caseInsensitive = process.platform === 'win32' || process.platform === 'darwin'
+  caseInsensitive = process.platform === 'win32' || process.platform === 'darwin',
+  groups?: ProfileGroups
 ): BrowserProfile[] {
   return source.family === 'firefox'
-    ? enumerateFirefoxProfiles(source.roots, fs, caseInsensitive)
+    ? enumerateFirefoxProfiles(source.roots, fs, caseInsensitive, groups)
     : enumerateChromiumProfiles(source.root, fs)
+}
+
+// ---------------------------------------------------------------------------
+// Browser definition → profile source / yt-dlp spec. Pure, so the code that
+// turns a stored profile id into the --cookies-from-browser value is tested
+// (scripts/test-browser-profiles.mjs) against yt-dlp's own cookie lookup.
+
+export interface SpecBrowser {
+  id: string
+  // Firefox family: the Profiles directory; Chromium: the user data dir;
+  // '' when unknown.
+  profileRoot: string
+  kind: 'native' | 'firefox-fork'
+}
+
+// yt-dlp browsers without profiles: Safari has one cookie store, and yt-dlp
+// ignores a profile for Opera (it logs an error and reads the main dir).
+const NO_PROFILES = new Set(['safari', 'opera'])
+
+export function isFirefoxFamily(def: SpecBrowser): boolean {
+  return def.id === 'firefox' || def.kind === 'firefox-fork'
+}
+
+// Where the browser's profiles live; null when it has none to choose from.
+export function profileSourceFor(
+  def: SpecBrowser,
+  env: { isWin: boolean; localAppData: string }
+): ProfileSource | null {
+  if (!def.profileRoot || NO_PROFILES.has(def.id)) return null
+  if (isFirefoxFamily(def)) {
+    const roots = [{ iniDir: dirname(def.profileRoot), profilesDir: def.profileRoot }]
+    if (env.isWin && def.id === 'firefox' && env.localAppData) {
+      // Microsoft Store build: same layout under the package's LocalCache.
+      // yt-dlp searches it too when no profile is given.
+      const store = join(
+        env.localAppData,
+        'Packages',
+        'Mozilla.Firefox_n80bbvh6b1yt2',
+        'LocalCache',
+        'Roaming',
+        'Mozilla',
+        'Firefox'
+      )
+      roots.push({ iniDir: store, profilesDir: join(store, 'Profiles') })
+    }
+    return { family: 'firefox', roots }
+  }
+  return { family: 'chromium', root: def.profileRoot }
+}
+
+// The --cookies-from-browser spec for one profile:
+//  - Firefox family: firefox:<profile dir> (an absolute path, glob-escaped:
+//    yt-dlp turns it into glob patterns)
+//  - Chromium: <browser>:<user data dir>/<profile dir>. A path rather than
+//    the bare directory name, so yt-dlp reads the same user data dir the
+//    picker listed (its built-in one can differ, e.g. Whale on macOS) and
+//    takes Local State (the cookie key) from the path's parent.
+// null when the id can't belong to this browser.
+export function profileSpec(def: SpecBrowser, profileId: string): string | null {
+  if (isFirefoxFamily(def)) return isAbsolute(profileId) ? `firefox:${globEscapePath(profileId)}` : null
+  if (NO_PROFILES.has(def.id) || !def.profileRoot) return null
+  if (!isChromiumProfileDir(profileId)) return null
+  return `${def.id}:${join(def.profileRoot, profileId)}`
+}
+
+// Spec for a browser with an optional profile. Without one (or with one
+// that can't belong to it): yt-dlp's own pick for native browsers, and for
+// forks firefox:<the profile `newestFirefoxProfile` names>.
+export function browserSpec(
+  def: SpecBrowser,
+  profileId: string | null,
+  newestFirefoxProfile: (profilesDir: string) => string | null
+): string | null {
+  if (profileId) {
+    const spec = profileSpec(def, profileId)
+    if (spec) return spec
+  }
+  if (def.kind === 'native') return def.id
+  const profile = newestFirefoxProfile(def.profileRoot)
+  return profile ? `firefox:${globEscapePath(profile)}` : null
 }
 
 // Folder / directory name only: safe for logs.

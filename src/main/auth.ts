@@ -1,10 +1,10 @@
 import { isAccountKey } from './account-parse'
-import { getActiveProfile, globEscapePath, type ProfileSource } from './browser-profiles'
+import { browserSpec, getActiveProfile, profileSourceFor, type ProfileSource } from './browser-profiles'
 import { app } from 'electron'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { readFile, writeFile, rename } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { join } from 'node:path'
 import { normalizeDefaultTab, type DefaultTab } from './settings-logic'
 import { addAnnounced } from './update-logic'
 
@@ -272,52 +272,12 @@ function resolveFirefoxProfile(profilesDir: string): string | null {
   return best?.path ?? null
 }
 
-// yt-dlp browsers without profiles: Safari has one cookie store, and yt-dlp
-// ignores a profile for Opera (it logs an error and reads the main dir).
-const NO_PROFILES = new Set(['safari', 'opera'])
-function isFirefoxFamily(def: BrowserDef): boolean {
-  return def.id === 'firefox' || def.kind === 'firefox-fork'
-}
-
 // Where the browser's profiles live, for the profile picker; null when the
-// browser has no profiles to choose from.
+// browser has no profiles to choose from. Built by the pure
+// profileSourceFor (browser-profiles.ts, tested there).
 export function getProfileSource(id: string): ProfileSource | null {
   const def = BROWSERS.find((b) => b.id === id)
-  if (!def || !def.profileRoot || NO_PROFILES.has(def.id)) return null
-  if (isFirefoxFamily(def)) {
-    const roots = [{ iniDir: dirname(def.profileRoot), profilesDir: def.profileRoot }]
-    if (isWin && def.id === 'firefox' && LOCALAPPDATA) {
-      // Microsoft Store build: same layout under the package's LocalCache.
-      // yt-dlp searches it too when no profile is given.
-      const store = join(
-        LOCALAPPDATA,
-        'Packages',
-        'Mozilla.Firefox_n80bbvh6b1yt2',
-        'LocalCache',
-        'Roaming',
-        'Mozilla',
-        'Firefox'
-      )
-      roots.push({ iniDir: store, profilesDir: join(store, 'Profiles') })
-    }
-    return { family: 'firefox', roots }
-  }
-  return { family: 'chromium', root: def.profileRoot }
-}
-
-// The --cookies-from-browser spec for one profile:
-//  - Firefox family: firefox:<profile dir> (an absolute path)
-//  - Chromium: <browser>:<user data dir>/<profile dir>. A path rather than
-//    the bare directory name, so yt-dlp reads the same user data dir the
-//    picker listed (its built-in one can differ, e.g. Whale on macOS) and
-//    takes Local State (the cookie key) from the path's parent.
-// null when the id can't belong to this browser.
-function profileSpec(def: BrowserDef, profileId: string): string | null {
-  // Glob-escaped: yt-dlp turns a Firefox profile path into glob patterns.
-  if (isFirefoxFamily(def)) return isAbsolute(profileId) ? `firefox:${globEscapePath(profileId)}` : null
-  if (NO_PROFILES.has(def.id) || !def.profileRoot) return null
-  if (/[\\/:\0]/.test(profileId) || profileId === '.' || profileId === '..') return null
-  return `${def.id}:${join(def.profileRoot, profileId)}`
+  return def ? profileSourceFor(def, { isWin, localAppData: LOCALAPPDATA }) : null
 }
 
 // Maps a stored browser id to the --cookies-from-browser argument for yt-dlp.
@@ -328,7 +288,8 @@ function profileSpec(def: BrowserDef, profileId: string): string | null {
 // null = no profile; a string = that profile (Connect and the profile switch
 // use it before the choice is committed). Without a profile it is the old
 // behaviour: yt-dlp's own pick (the most recently used profile), and for
-// forks the profile whose cookies changed last.
+// forks the profile whose cookies changed last. The spec itself comes from
+// the pure browserSpec (browser-profiles.ts, tested there).
 export function ytdlpBrowserArg(id: string, profileId?: string | null): string | null {
   const def = BROWSERS.find((b) => b.id === id)
   if (!def) return null
@@ -337,13 +298,7 @@ export function ytdlpBrowserArg(id: string, profileId?: string | null): string |
     const a = getActiveProfile()
     pid = a && a.browser === id ? a.id : null
   }
-  if (pid) {
-    const spec = profileSpec(def, pid)
-    if (spec) return spec
-  }
-  if (def.kind === 'native') return def.id
-  const profile = resolveFirefoxProfile(def.profileRoot)
-  return profile ? `firefox:${globEscapePath(profile)}` : null
+  return browserSpec(def, pid ?? null, resolveFirefoxProfile)
 }
 
 // Whether eCoda may read the browser's profile directory. macOS-only

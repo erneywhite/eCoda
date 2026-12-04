@@ -5,16 +5,24 @@
 // Node 23.6+ loads the .ts files directly.
 // Run: node scripts/test-browser-profiles.mjs
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { register } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import {
   decideProfileStatus,
   describeBrowserSpec,
   enumerateChromiumProfiles,
+  browserSpec,
   enumerateFirefoxProfiles,
+  enumerateProfiles,
+  FIREFOX_GROUP_READ_SCRIPT,
   firefoxFolderLabel,
+  firefoxGroupDbs,
+  profileSourceFor,
+  profileSpec,
   getActiveProfile,
   globEscapePath,
   isChromiumProfileDir,
@@ -54,7 +62,7 @@ try {
     const main = join(profiles, 'aaaa1111.default-release')
     const stream = join(profiles, 'bbbb2222.Профиль 1')
     const empty = join(profiles, 'cccc3333.default') // no cookies db: hidden
-    const stray = join(profiles, 'dddd4444.stray') // not in the ini
+    const stray = join(profiles, 'dddd4444.stray') // not in the ini: a leftover, hidden
     const outside = join(tmp, 'elsewhere', 'eeee5555.custom') // absolute path in the ini
     touch(join(main, 'cookies.sqlite'), 1_000)
     touch(join(main, 'cookies.sqlite-wal'), 5_000) // WAL is newer: that is "last used"
@@ -110,7 +118,6 @@ try {
         // Install default first (beats the legacy Default=1 on another one)
         ['default-release', resolve(main), true, null, 5_000_000],
         ['Custom place', resolve(outside), false, null, 4_000_000],
-        ['stray', resolve(stray), false, null, 3_000_000],
         ['Профиль 1', resolve(stream), false, null, 2_000_000]
       ]
     )
@@ -144,6 +151,79 @@ try {
     )
     assert.deepEqual(solo.map((p) => p.name), ['solo'])
 
+    // Firefox profile manager: profiles.ini lists one profile with a
+    // StoreID; the group database (rows passed in, as profiles.ts reads
+    // them with Python) has every profile with the name the user sees.
+    // Paths there are relative, with backslashes on Windows. A leftover
+    // folder of an older install with the same suffix as the real profile
+    // is in neither and stays hidden.
+    {
+      const pmRoot = join(tmp, 'PM', 'Firefox')
+      const pmp = join(pmRoot, 'Profiles')
+      touch(join(pmp, 'aaaa0001.default-release', 'cookies.sqlite'), 4_000)
+      touch(join(pmp, 'bbbb0002.Profile 1', 'cookies.sqlite'), 3_000)
+      touch(join(pmp, 'cccc0003.Profile 2', 'cookies.sqlite'), 2_000)
+      touch(join(pmp, 'dddd0004.default-release', 'cookies.sqlite'), 1_000) // leftover
+      mkdirSync(join(pmp, 'eeee0005.nocookies'), { recursive: true })
+      writeFileSync(
+        join(pmRoot, 'profiles.ini'),
+        [
+          '[Profile0]',
+          'Name=default-release',
+          'IsRelative=1',
+          'Path=Profiles/aaaa0001.default-release',
+          'StoreID=ab12cd34',
+          '',
+          '[Install1234]',
+          'Default=Profiles/aaaa0001.default-release',
+          ''
+        ].join('\n')
+      )
+      const roots = [{ iniDir: pmRoot, profilesDir: pmp }]
+      const dbs = firefoxGroupDbs(roots, nodeProfileFs)
+      assert.deepEqual(dbs, [join(pmRoot, 'Profile Groups', 'ab12cd34.sqlite')])
+      const groups = new Map([
+        [
+          dbs[0],
+          [
+            { path: 'Profiles\\aaaa0001.default-release', name: 'Main' },
+            { path: 'Profiles\\bbbb0002.Profile 1', name: 'Streaming' },
+            { path: 'Profiles/cccc0003.Profile 2', name: 'Spare' },
+            { path: 'Profiles\\eeee0005.nocookies', name: 'Empty' }
+          ]
+        ]
+      ])
+      const named = enumerateFirefoxProfiles(roots, nodeProfileFs, true, groups)
+      assert.deepEqual(
+        named.map((p) => [p.name, p.id, p.isDefault]),
+        [
+          ['Main', resolve(pmp, 'aaaa0001.default-release'), true],
+          ['Spare', resolve(pmp, 'cccc0003.Profile 2'), false],
+          ['Streaming', resolve(pmp, 'bbbb0002.Profile 1'), false]
+        ]
+      )
+      // Group database unreadable: ini Name / folder labels, and unlisted
+      // folders kept (a real profile must not vanish). The leftover then
+      // shares the real profile's label: both get their folder name.
+      const fallback = enumerateFirefoxProfiles(roots, nodeProfileFs, true, new Map([[dbs[0], null]]))
+      assert.deepEqual(
+        fallback.map((p) => p.name),
+        ['default-release (aaaa0001.default-release)', 'default-release (dddd0004.default-release)', 'Profile 1', 'Profile 2']
+      )
+      assert.deepEqual(
+        enumerateFirefoxProfiles(roots, nodeProfileFs, true).map((p) => p.name).length,
+        4
+      )
+      // A malformed StoreID is never turned into a path.
+      writeFileSync(join(pmRoot, 'profiles.ini'), '[Profile0]\nPath=Profiles/aaaa0001.default-release\nStoreID=../x\n')
+      assert.deepEqual(firefoxGroupDbs(roots, nodeProfileFs), [])
+      // No StoreID, ini present: only the ini's profiles.
+      assert.deepEqual(
+        enumerateFirefoxProfiles(roots, nodeProfileFs, true).map((p) => p.name),
+        ['default-release']
+      )
+    }
+
     // Missing install: empty list, no throw.
     assert.deepEqual(
       enumerateFirefoxProfiles([{ iniDir: join(tmp, 'nope'), profilesDir: join(tmp, 'nope', 'P') }], nodeProfileFs, true),
@@ -157,7 +237,7 @@ try {
     touch(join(root, 'Default', 'Network', 'Cookies'), 1_000)
     touch(join(root, 'Profile 1', 'Network', 'Cookies'), 2_000)
     touch(join(root, 'Profile 1', 'Cookies'), 3_000) // older layout too: newest wins
-    touch(join(root, 'Profile 2', 'Cookies'), 1_500) // not in Local State
+    touch(join(root, 'Profile 2', 'Cookies'), 1_500) // not in Local State: a deleted profile, hidden
     mkdirSync(join(root, 'Profile 3'), { recursive: true }) // no cookies: hidden
     touch(join(root, 'System Profile', 'Network', 'Cookies'), 1_000) // skipped
     touch(join(root, 'Guest Profile', 'Network', 'Cookies'), 1_000) // skipped
@@ -180,7 +260,6 @@ try {
       list.map((p) => [p.id, p.name, p.email, p.isDefault, p.lastUsed]),
       [
         ['Default', 'Person 1', null, true, 1_000_000],
-        ['Profile 2', 'Profile 2', null, false, 1_500_000],
         ['Profile 1', 'Work', 'someone@example.test', false, 3_000_000]
       ]
     )
@@ -189,6 +268,9 @@ try {
     const root2 = join(tmp, 'Edge', 'User Data')
     touch(join(root2, 'Default', 'Network', 'Cookies'), 1_000)
     writeFileSync(join(root2, 'Local State'), '{not json')
+    assert.deepEqual(enumerateChromiumProfiles(root2, nodeProfileFs).map((p) => p.name), ['Default'])
+    // Local State without any profile in info_cache: directory scan too.
+    writeFileSync(join(root2, 'Local State'), '{"profile":{"info_cache":{}}}')
     assert.deepEqual(enumerateChromiumProfiles(root2, nodeProfileFs).map((p) => p.name), ['Default'])
     assert.deepEqual(parseLocalState(null), {})
     assert.deepEqual(parseLocalState('{"profile":{"info_cache":[1]}}'), {})
@@ -281,6 +363,120 @@ try {
     assert.equal(globEscapePath('/p/a*b?c'), '/p/a[*]b[?]c')
     assert.equal(globEscapePath('/p/plain.default'), '/p/plain.default')
     assert.equal(describeBrowserSpec(`firefox:${globEscapePath(join(tmp, 'eeee.Work [old] *'))}`), 'firefox:eeee.Work [old] *')
+  }
+
+  // ---- Profile source and yt-dlp spec (the code auth.ts runs)
+  {
+    const ff = { id: 'firefox', profileRoot: join(tmp, 'Spec', 'Mozilla', 'Firefox', 'Profiles'), kind: 'native' }
+    const fork = { id: 'librewolf', profileRoot: join(tmp, 'Spec', 'librewolf', 'Profiles'), kind: 'firefox-fork' }
+    const chrome = { id: 'chrome', profileRoot: join(tmp, 'Spec', 'Chrome', 'User Data'), kind: 'native' }
+    const safari = { id: 'safari', profileRoot: join(tmp, 'Spec', 'Safari'), kind: 'native' }
+    const opera = { id: 'opera', profileRoot: join(tmp, 'Spec', 'Opera'), kind: 'native' }
+
+    // Sources
+    assert.deepEqual(profileSourceFor(ff, { isWin: false, localAppData: '' }), {
+      family: 'firefox',
+      roots: [{ iniDir: dirname(ff.profileRoot), profilesDir: ff.profileRoot }]
+    })
+    const store = profileSourceFor(ff, { isWin: true, localAppData: join(tmp, 'LAD') })
+    assert.equal(store.roots.length, 2)
+    assert.equal(
+      store.roots[1].profilesDir,
+      join(tmp, 'LAD', 'Packages', 'Mozilla.Firefox_n80bbvh6b1yt2', 'LocalCache', 'Roaming', 'Mozilla', 'Firefox', 'Profiles')
+    )
+    assert.equal(store.roots[1].iniDir, dirname(store.roots[1].profilesDir))
+    // The Store root is Firefox-only.
+    assert.equal(profileSourceFor(fork, { isWin: true, localAppData: join(tmp, 'LAD') }).roots.length, 1)
+    assert.deepEqual(profileSourceFor(chrome, { isWin: true, localAppData: '' }), { family: 'chromium', root: chrome.profileRoot })
+    assert.equal(profileSourceFor(safari, { isWin: false, localAppData: '' }), null)
+    assert.equal(profileSourceFor(opera, { isWin: true, localAppData: '' }), null)
+    assert.equal(profileSourceFor({ ...chrome, profileRoot: '' }, { isWin: true, localAppData: '' }), null)
+
+    // Specs for one profile
+    const ffDir = join(ff.profileRoot, 'aaaa.Work [old]')
+    assert.equal(profileSpec(ff, ffDir), `firefox:${globEscapePath(ffDir)}`)
+    assert.ok(profileSpec(ff, ffDir).includes('[[]old]'))
+    assert.equal(profileSpec(fork, ffDir), `firefox:${globEscapePath(ffDir)}`)
+    assert.equal(profileSpec(ff, 'relative.dir'), null)
+    assert.equal(profileSpec(chrome, 'Profile 1'), `chrome:${join(chrome.profileRoot, 'Profile 1')}`)
+    for (const bad of ['..', '.', 'a/b', 'a\\b', 'C:x', '']) assert.equal(profileSpec(chrome, bad), null, bad)
+    assert.equal(profileSpec(safari, 'Default'), null)
+    assert.equal(profileSpec(opera, 'Default'), null)
+
+    // Without a usable profile: the old behaviour.
+    const newest = (dir) => join(dir, 'zzzz.newest [x]')
+    assert.equal(browserSpec(ff, null, newest), 'firefox')
+    assert.equal(browserSpec(chrome, null, newest), 'chrome')
+    assert.equal(browserSpec(chrome, '../x', newest), 'chrome')
+    assert.equal(browserSpec(ff, 'not absolute', newest), 'firefox')
+    assert.equal(browserSpec(fork, null, newest), `firefox:${globEscapePath(newest(fork.profileRoot))}`)
+    assert.equal(browserSpec(fork, null, () => null), null)
+    assert.equal(browserSpec(safari, 'x', newest), 'safari')
+    assert.equal(browserSpec(chrome, 'Default', newest), `chrome:${join(chrome.profileRoot, 'Default')}`)
+
+    // End to end: enumerate → id → spec → the daemon's spec parser →
+    // yt-dlp's own cookie lookup (bundled zipapp) finds exactly the listed
+    // profile's database, never its neighbour.
+    touch(join(ff.profileRoot, 'aaaa.Work [old]', 'cookies.sqlite'), 1_000)
+    touch(join(ff.profileRoot, 'bbbb.Профиль 1', 'cookies.sqlite'), 3_000)
+    touch(join(ff.profileRoot, 'cccc.Work o', 'cookies.sqlite'), 5_000) // decoy for the bracket
+    touch(join(chrome.profileRoot, 'Default', 'Network', 'Cookies'), 2_000)
+    touch(join(chrome.profileRoot, 'Profile 1', 'Network', 'Cookies'), 1_000)
+    writeFileSync(
+      join(chrome.profileRoot, 'Local State'),
+      JSON.stringify({ profile: { info_cache: { Default: { name: 'A' }, 'Profile 1': { name: 'B' } } } })
+    )
+    const ffList = enumerateProfiles(profileSourceFor(ff, { isWin: false, localAppData: '' }), nodeProfileFs, true)
+    const chList = enumerateProfiles(profileSourceFor(chrome, { isWin: false, localAppData: '' }), nodeProfileFs, true)
+    const cases = [
+      ...ffList.map((p) => ({ family: 'firefox', spec: profileSpec(ff, p.id), want: join(p.id, 'cookies.sqlite') })),
+      ...chList.map((p) => ({
+        family: 'chromium',
+        spec: profileSpec(chrome, p.id),
+        want: join(chrome.profileRoot, p.id, 'Network', 'Cookies')
+      }))
+    ]
+    assert.equal(cases.length, 5)
+    const repo = join(dirname(fileURLToPath(import.meta.url)), '..')
+    const pythonCandidates = [
+      join(repo, 'resources', 'python-win', 'python.exe'),
+      join(repo, 'resources', 'python-mac', 'bin', 'python3')
+    ]
+    const python = pythonCandidates.find((p) => existsSync(p))
+    const zipapp = join(repo, 'resources', 'yt-dlp')
+    if (!python || !existsSync(zipapp)) {
+      console.log('browser-profiles: bundled Python or yt-dlp missing, yt-dlp lookup check skipped')
+    } else {
+      const r = spawnSync(
+        python,
+        ['-I', join(repo, 'scripts', 'fixtures', 'spec-probe.py'), zipapp, JSON.stringify(cases.map((c) => c.spec))],
+        { encoding: 'utf8', env: { ...process.env, PYTHONIOENCODING: 'utf-8' }, timeout: 60_000 }
+      )
+      assert.equal(r.status, 0, r.stderr)
+      const found = JSON.parse(r.stdout)
+      const norm = (p) => resolve(p).toLowerCase()
+      cases.forEach((c, i) => {
+        assert.deepEqual(found[i].map(norm), [norm(c.want)], `${c.family} ${describeBrowserSpec(c.spec)}`)
+      })
+
+      // The profile-group reader main runs with the bundled Python reads a
+      // database Firefox holds open with its rows still in the WAL, and
+      // reports an unreadable one as null.
+      const gdir = join(tmp, 'GroupDb')
+      mkdirSync(gdir, { recursive: true })
+      const g = spawnSync(
+        python,
+        ['-I', join(repo, 'scripts', 'fixtures', 'group-db-probe.py'), FIREFOX_GROUP_READ_SCRIPT, gdir],
+        { encoding: 'utf8', env: { ...process.env, PYTHONIOENCODING: 'utf-8' }, timeout: 60_000 }
+      )
+      assert.equal(g.status, 0, g.stderr)
+      const rows = JSON.parse(g.stdout)
+      assert.deepEqual(rows[join(gdir, 'Profile Groups', 'ab12.sqlite')], [
+        { path: 'Profiles\\aaaa.default-release', name: 'Main' },
+        { path: 'Profiles\\bbbb.Профиль 1', name: 'Второй [x]' }
+      ])
+      assert.equal(rows[join(gdir, 'Profile Groups', 'none.sqlite')], null)
+    }
   }
 
   // ---- Active profile holder
@@ -409,6 +605,41 @@ try {
     await switchRun
     await locked
     assert.equal(h.saved, null)
+
+    // Profile-manager names: profiles.ts reads the group database the ini
+    // names through the reader hook (bundled Python in the app) and labels
+    // the profiles with it; a failing reader falls back to folder labels.
+    {
+      const gRoot = join(tmp, 'Groups', 'Firefox')
+      touch(join(gRoot, 'Profiles', 'gggg.default-release', 'cookies.sqlite'), 1_000)
+      touch(join(gRoot, 'Profiles', 'hhhh.Profile 1', 'cookies.sqlite'), 2_000)
+      writeFileSync(
+        join(gRoot, 'profiles.ini'),
+        '[Profile0]\nName=default-release\nPath=Profiles/gggg.default-release\nStoreID=00ff\n'
+      )
+      h.browser = 'firefox'
+      h.saved = null
+      h.source = { family: 'firefox', roots: [{ iniDir: gRoot, profilesDir: join(gRoot, 'Profiles') }] }
+      const asked = []
+      pr.setProfileGroupReader(async (dbs) => {
+        asked.push(...dbs)
+        return {
+          [dbs[0]]: [
+            { path: 'Profiles\\gggg.default-release', name: 'Mine' },
+            { path: 'Profiles\\hhhh.Profile 1', name: 'Stream' }
+          ]
+        }
+      })
+      let st = await pr.listProfiles('firefox')
+      assert.deepEqual(asked, [join(gRoot, 'Profile Groups', '00ff.sqlite')])
+      assert.deepEqual(st.profiles.map((p) => p.name).sort(), ['Mine', 'Stream'])
+      pr.setProfileGroupReader(async () => {
+        throw new Error('python missing')
+      })
+      st = await pr.listProfiles('firefox')
+      assert.deepEqual(st.profiles.map((p) => p.name).sort(), ['Profile 1', 'default-release'])
+      pr.setProfileGroupReader(async () => ({}))
+    }
 
     // Every state push is a copy.
     assert.ok(states.length >= 6)

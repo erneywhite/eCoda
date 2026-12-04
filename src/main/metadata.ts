@@ -9,6 +9,11 @@ import { getActiveAuthUser } from './auth-user'
 
 let innertube: Innertube | null = null
 let innertubeCreatedAt = 0
+// Bumped by resetInnertube (connect, disconnect, session refresh, profile
+// or account switch). An instance whose build started before a reset was
+// made from the previous cookies file and is never cached: the account
+// index alone can't tell, two profiles can sit on the same index.
+let innertubeGen = 0
 // eCoda lives in the tray for days. A days-old Innertube keeps the cookie
 // header and visitor data it was built with, so it is rebuilt periodically.
 const INNERTUBE_MAX_AGE_MS = 12 * 60 * 60_000
@@ -31,6 +36,7 @@ async function getInnertube(): Promise<Innertube> {
     innertube = null
   }
   if (!innertube) {
+    const gen = innertubeGen
     const cookie = readCookieHeader()
     // Phase B: harvest visitor_data + client info from a hidden
     // music.youtube.com window. Passing visitor_data into Innertube.create
@@ -54,9 +60,9 @@ async function getInnertube(): Promise<Innertube> {
       `[metadata] creating Innertube cookie=${!!cookie} visitor_data=${!!tokens?.visitorData} lang=${hl} gl=${gl} authuser=${accountIndex}`
     )
     const created = await mod.Innertube.create(opts)
-    // The account switched while this was being built: serve this call, but
-    // don't keep an instance bound to the old index.
-    if (getActiveAuthUser() !== accountIndex) return created
+    // The account or the cookies changed while this was being built: serve
+    // this call, but don't keep an instance bound to the old session.
+    if (gen !== innertubeGen || getActiveAuthUser() !== accountIndex) return created
     innertube = created
     innertubeCreatedAt = Date.now()
   }
@@ -67,6 +73,7 @@ async function getInnertube(): Promise<Innertube> {
 // (dis)connects so cookies for the new session take effect.
 export function resetInnertube(): void {
   innertube = null
+  innertubeGen++
 }
 
 export interface SearchResult {

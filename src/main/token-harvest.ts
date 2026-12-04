@@ -21,6 +21,7 @@ function musicUrl(authUser: number): string {
 export function setActiveAuthUser(n: number): boolean {
   if (!storeActiveAuthUser(n)) return false
   cache = null
+  harvestGen++
   // Later callers must not join a harvest running for the old index.
   inflight = null
   retireProxyWindow()
@@ -41,6 +42,10 @@ export interface HarvestedTokens {
 const TTL_MS = 30 * 60 * 1000
 let cache: { tokens: HarvestedTokens; at: number } | null = null
 let inflight: Promise<HarvestedTokens | null> | null = null
+// Bumped whenever the session behind the tokens changes (resetHarvest,
+// setActiveAuthUser): a harvest that started earlier read the old page and
+// its result is returned to its callers but never cached.
+let harvestGen = 0
 
 // Launch gate: authenticated InnerTube traffic awaits this before touching
 // the page proxy. index.ts points it at the startup silentReconnect, so the
@@ -67,12 +72,14 @@ export async function harvestTokens(): Promise<HarvestedTokens | null> {
   if (cache && Date.now() - cache.at < TTL_MS) return cache.tokens
   if (inflight) return inflight
   const authUser = getActiveAuthUser()
+  const gen = harvestGen
   const p = doHarvest(authUser)
   inflight = p
   try {
     const r = await p
-    // Tokens harvested for an index that is no longer active are not kept.
-    if (r && authUser === getActiveAuthUser()) cache = { tokens: r, at: Date.now() }
+    // Tokens harvested for an index or a session that is no longer active
+    // are not kept.
+    if (r && gen === harvestGen && authUser === getActiveAuthUser()) cache = { tokens: r, at: Date.now() }
     return r
   } finally {
     // An account switch may have started a newer harvest meanwhile: leave
@@ -146,6 +153,9 @@ async function doHarvest(authUser: number): Promise<HarvestedTokens | null> {
 // running on the old page finish first (see retireProxyWindow).
 export function resetHarvest(): void {
   cache = null
+  harvestGen++
+  // Later callers must not join a harvest of the old session's page.
+  inflight = null
   retireProxyWindow()
 }
 
