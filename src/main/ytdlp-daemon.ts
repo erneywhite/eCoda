@@ -406,6 +406,9 @@ export class YtdlpDaemonPool {
   private readonly size: number
   private readonly factory: () => YtdlpDaemon
   private daemons: YtdlpDaemon[] = []
+  // Daemons asked to exit by stop(). A busy one reads 'exit' only after its
+  // current resolve, so killNow() must still be able to reach it.
+  private retired: YtdlpDaemon[] = []
 
   constructor(size: number, factory: () => YtdlpDaemon) {
     this.size = size
@@ -423,12 +426,14 @@ export class YtdlpDaemonPool {
 
   stop(): void {
     for (const d of this.daemons) d.stop()
+    this.retired.push(...this.daemons)
     this.daemons = []
   }
 
   killNow(): void {
-    for (const d of this.daemons) d.killNow()
+    for (const d of [...this.daemons, ...this.retired]) d.killNow()
     this.daemons = []
+    this.retired = []
   }
 
   pendingCount(): number {

@@ -2624,10 +2624,11 @@
     // App update snapshots from main. Subscribe first, then pull, so a
     // snapshot pushed before the subscription is not lost.
     const unsubUpd = window.api.updater.onState((s) => (updateState = s))
-    // Tray update item: bring Settings up (last open section) before main installs.
+    // Tray update item / update notification: open Settings on «О программе»,
+    // where the update card lives. Normal Settings navigation keeps the last section.
     const unsubReveal = window.api.updater.onReveal(() => {
       if (miniMode) void window.api.window.exitMini()
-      openSettings()
+      openSettings('about')
     })
     void window.api.updater.getState().then((s) => (updateState = s))
     // Window maximize/restore state — seed for the initial paint, then
@@ -5713,6 +5714,7 @@
                       <button
                         class="seg-btn"
                         class:active={lang === code}
+                        aria-pressed={lang === code}
                         onclick={() => changeLang(code as Lang)}
                       >
                         {label}
@@ -5726,6 +5728,7 @@
                       <button
                         class="seg-btn"
                         class:active={defaultTab === tab}
+                        aria-pressed={defaultTab === tab}
                         onclick={() => void changeDefaultTab(tab as StartTab)}
                       >
                         {t(key)}
@@ -5738,6 +5741,7 @@
                     <button
                       class="seg-btn"
                       class:active={closeAction === 'tray'}
+                      aria-pressed={closeAction === 'tray'}
                       onclick={() => void changeCloseAction('tray')}
                     >
                       {t('settings.closeAction.tray')}
@@ -5745,6 +5749,7 @@
                     <button
                       class="seg-btn"
                       class:active={closeAction === 'quit'}
+                      aria-pressed={closeAction === 'quit'}
                       onclick={() => void changeCloseAction('quit')}
                     >
                       {t('settings.closeAction.quit')}
@@ -5853,6 +5858,7 @@
                         <button
                           class="eq-preset"
                           class:active={eqPreset === p}
+                          aria-pressed={eqPreset === p}
                           disabled={!eqEnabled}
                           onclick={() => applyEqPreset(p)}
                         >
@@ -5920,6 +5926,7 @@
                         <button
                           class="quality-btn"
                           class:active={audioQuality === q}
+                          aria-pressed={audioQuality === q}
                           onclick={() => changeAudioQuality(q as 'best' | 'medium' | 'low')}
                         >
                           <span class="quality-label">{t(`settings.quality.${q}`)}</span>
@@ -5962,6 +5969,7 @@
                     <button
                       class="seg-btn"
                       class:active={mediaKeyMode === 'system'}
+                      aria-pressed={mediaKeyMode === 'system'}
                       onclick={() => void changeMediaKeyMode('system')}
                     >
                       {t('settings.mediaKeys.system')}
@@ -5969,6 +5977,7 @@
                     <button
                       class="seg-btn"
                       class:active={mediaKeyMode === 'global'}
+                      aria-pressed={mediaKeyMode === 'global'}
                       onclick={() => void changeMediaKeyMode('global')}
                     >
                       {t('settings.mediaKeys.global')}
@@ -8491,6 +8500,10 @@
       overflow-x: auto;
       scrollbar-width: none;
       gap: 4px;
+      /* The scroll box clips at its padding box; leave room for the
+         2px + 2px :focus-visible ring without shifting the tabs. */
+      padding: 4px;
+      margin: -4px;
     }
     .set-tab {
       flex: 0 0 auto;

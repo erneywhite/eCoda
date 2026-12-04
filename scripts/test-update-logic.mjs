@@ -8,6 +8,7 @@ import {
   tagObjectUrl,
   mayAutoInstall,
   willInstallOnQuit,
+  checkFailureOutcome,
   judgeStartup,
   addAnnounced,
   shouldAnnounce,
@@ -109,6 +110,19 @@ assert.deepEqual(
   judgeStartup({ current: '1.8.0', marker: null, failedVersion: null, now: NOW }),
   { failedVersion: null, notifyFailed: null, deleteMarker: false }
 )
+
+// checkFailureOutcome
+const nf = 'Cannot find latest.yml in the latest release artifacts: HttpError: 404'
+const cf = (o) => checkFailureOutcome({ message: nf, manual: false, prevPhase: 'idle', macStaged: false, ...o })
+assert.equal(cf({}), 'up-to-date')
+assert.equal(cf({ manual: true, prevPhase: 'available' }), 'up-to-date')
+assert.equal(cf({ prevPhase: 'downloaded' }), 'keep')
+assert.equal(cf({ manual: true, prevPhase: 'downloaded' }), 'keep')
+assert.equal(cf({ prevPhase: 'up-to-date', macStaged: true }), 'keep')
+assert.equal(cf({ prevPhase: 'error', macStaged: true }), 'keep')
+assert.equal(cf({ message: 'net::ERR_INTERNET_DISCONNECTED', manual: true, prevPhase: 'available' }), 'error')
+assert.equal(cf({ message: 'net::ERR_INTERNET_DISCONNECTED', manual: true, prevPhase: 'downloaded' }), 'keep')
+assert.equal(cf({ message: 'net::ERR_INTERNET_DISCONNECTED', manual: false, prevPhase: 'idle' }), 'keep')
 
 // willInstallOnQuit
 const base = { phase: 'downloaded', autoUpdate: true, failed: false, macStaged: false, suppressed: false }

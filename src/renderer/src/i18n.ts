@@ -232,7 +232,7 @@ const RU: Strings = {
   'settings.cache.stats': '{tracks} треков · {size}',
   'settings.cache.loading': 'Загружаю…',
   'settings.cache.hint':
-    'Скачанные треки играют с диска, даже без интернета. Отдельные треки удаляются из плейлистов.',
+    'Скачанные треки играют с диска, даже без интернета. Чтобы убрать один трек с диска, нажми на значок загрузки в его строке.',
   'settings.cache.open': 'Открыть папку',
   'settings.cache.verify': 'Проверить скачанное',
   'settings.cache.verifyHint': 'Находит файлы без записи и убирает записи о пропавших файлах.',
@@ -571,7 +571,7 @@ const EN: Strings = {
   'settings.cache.stats': '{tracks} tracks · {size}',
   'settings.cache.loading': 'Loading…',
   'settings.cache.hint':
-    'Downloaded tracks play from disk, even offline. Remove single tracks from playlists.',
+    'Downloaded tracks play from disk, even offline. To remove one track from disk, click the download icon on its row.',
   'settings.cache.open': 'Open folder',
   'settings.cache.verify': 'Check downloads',
   'settings.cache.verifyHint': 'Finds files with no record and drops records of missing files.',

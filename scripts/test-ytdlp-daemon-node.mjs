@@ -205,6 +205,21 @@ try {
     pool.stop()
   }
 
+  // Pool: killNow() after stop() still kills a daemon busy with a resolve
+  // (it reads the graceful 'exit' only after its queue drains).
+  {
+    const pool = new YtdlpDaemonPool(1, () => make('slow', { backoff: () => 5000 }).d)
+    pool.start()
+    const pending = ['aaa', 'bbb', 'ccc', 'ddd'].map((id) => pool.resolve(id, 'f', 'd'))
+    await sleep(100)
+    pool.stop()
+    const t0 = Date.now()
+    pool.killNow()
+    const res = await Promise.allSettled(pending)
+    assert.ok(Date.now() - t0 < 150, 'killed right away, not after the queue')
+    assert.ok(res.every((r) => r.status === 'rejected'))
+  }
+
   // A missing interpreter is handled as an exit, not an uncaught error.
   {
     const d = new YtdlpDaemon(join(here, 'no-such-python.exe'), fixture, () => 'ok', process.env, {

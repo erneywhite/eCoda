@@ -259,4 +259,15 @@ assert.deepEqual(startEntry('library', 'DOWNLOADED'), { kind: 'library' })
   }
 }
 
+{
+  // The cache hint must read as an instruction about removing a download from
+  // disk, not as a side effect that drops tracks from (YouTube) playlists.
+  for (const lang of ['ru', 'en']) {
+    const v = translate(lang, 'settings.cache.hint')
+    assert.notEqual(v, 'settings.cache.hint')
+    assert.ok(!/удаляются из плейлистов|from playlists/i.test(v), `${lang} cache hint: ${v}`)
+  }
+  assert.match(translate('ru', 'settings.cache.hint'), /с диска.*значок загрузки/)
+}
+
 console.log('test-settings-ui: all passed')

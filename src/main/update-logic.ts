@@ -114,6 +114,22 @@ export function willInstallOnQuit(i: {
   return i.phase === 'downloaded' && i.autoUpdate && !i.failed
 }
 
+// What a failed update check does to the state. A 404 means the newest
+// release has no latest*.yml yet (assets are uploaded by hand, Mac ones days
+// later): nothing newer for now, but a downloaded or staged update must stay.
+export function checkFailureOutcome(i: {
+  message: string
+  manual: boolean
+  prevPhase: string
+  macStaged: boolean
+}): 'up-to-date' | 'error' | 'keep' {
+  if (/404|not found/i.test(i.message)) {
+    return i.prevPhase === 'downloaded' || i.macStaged ? 'keep' : 'up-to-date'
+  }
+  if (i.manual && i.prevPhase !== 'downloaded') return 'error'
+  return 'keep'
+}
+
 export const STARTUP_MIN_AGE_MS = 60000
 
 // Decides what the install marker left by the previous run means. A marker

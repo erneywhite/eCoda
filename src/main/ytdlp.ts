@@ -143,16 +143,27 @@ export function startYtdlpDaemon(): void {
   getYtdlpDaemonPool()
 }
 
+// Pools stopped gracefully (before-quit, the idle swap after a yt-dlp
+// update). Their daemons may still be finishing a resolve; the hard kill
+// before an install must reach them too. Old entries are long gone, so only
+// the last few are kept.
+let retiredPools: YtdlpDaemonPool[] = []
+
 export function stopYtdlpDaemon(): void {
-  daemonPool?.stop()
+  if (daemonPool) {
+    daemonPool.stop()
+    retiredPools = [...retiredPools.slice(-3), daemonPool]
+  }
   daemonPool = null
 }
 
 // Synchronous hard kill of the daemon pool, for the moment before the app
-// installer starts.
+// installer starts. Covers pools already stopped by before-quit.
 export function killYtdlpDaemonNow(): void {
   daemonPool?.killNow()
   daemonPool = null
+  for (const p of retiredPools) p.killNow()
+  retiredPools = []
 }
 
 // A newer yt-dlp was just installed. Daemons have the old zipapp imported,

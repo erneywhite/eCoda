@@ -38,4 +38,5 @@ function handle(line) {
       : { id: req.id, ok: true, title: `t-${req.videoId}`, ext: 'webm', url: `u-${req.videoId}` }
   process.stdout.write(JSON.stringify(reply) + '\n')
 }
-rl.on('close', () => process.exit(0))
+// Like the real daemon, EOF is seen only after the queued requests.
+rl.on('close', () => void chain.then(() => process.exit(0)))

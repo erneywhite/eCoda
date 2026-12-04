@@ -20,6 +20,7 @@ import {
 import { cancelAllDownloads } from './downloads'
 import { killYtdlpDaemonNow } from './ytdlp'
 import {
+  checkFailureOutcome,
   judgeStartup,
   mayAutoInstall,
   parseRecommendation,
@@ -102,15 +103,25 @@ let state: UpdateState = {
 
 // Squirrel.Mac has the update staged: it installs on quit whatever we do.
 let macStaged = false
+// The version Squirrel staged. state.version can already point at a newer
+// release that is still downloading, while ShipIt installs this one on quit.
+let macStagedVersion: string | null = null
+// Version MacUpdater handed to Squirrel; becomes macStagedVersion once
+// Squirrel reports it staged (a later check may move state.version meanwhile).
+let macPendingVersion: string | null = null
 // Set by app:relaunch and session-end: this quit must not install.
 let suppressed = false
 let busy: 'check' | 'download' | null = null
 // Recommendation per version; only successful lookups are cached.
 const recCache = new Map<string, { recommended: boolean; reason: string | null }>()
+// One lookup per version at a time; versions already announced this session.
+const recInflight = new Map<string, Promise<void>>()
+const announcing = new Set<string>()
 let failedVersion: string | null = null
-// Keeps the shown notification alive (an unreferenced one can be collected
-// and its click handler lost).
-let notificationRef: Notification | null = null
+// Keeps shown notifications alive: an unreferenced one can be collected and
+// its click handler lost. On Windows 'close' also fires when the toast times
+// out into Action Center, where it can still be clicked, so it stays here.
+const liveNotifications = new Set<Notification>()
 const listeners = new Set<(s: UpdateState) => void>()
 let hooks: UpdaterHooks | null = null
 let started = false
@@ -221,7 +232,8 @@ autoUpdater.on('download-progress', (p) => {
 
 // On macOS downloadUpdate() may not resolve until Squirrel finishes staging;
 // this event marks the file as ready on every platform.
-autoUpdater.on('update-downloaded', () => {
+autoUpdater.on('update-downloaded', (info) => {
+  if (isMac && info && typeof info.version === 'string') macPendingVersion = info.version
   if (state.phase === 'downloading') finishDownload()
 })
 
@@ -241,6 +253,9 @@ autoUpdater.on('error', (err) => {
 if (isMac) {
   nativeUpdater.on('update-downloaded', () => {
     macStaged = true
+    // Prefer the version MacUpdater dispatched: state.version can already
+    // point at a newer release found by a check while Squirrel was staging.
+    macStagedVersion = macPendingVersion ?? state.version
     console.log('[updater] macStaged: Squirrel has the update staged')
     emit()
   })
@@ -252,6 +267,7 @@ if (isMac) {
     console.warn('[updater] native error:', errMessage(err))
     if (!inFlight) return
     macStaged = false
+    macStagedVersion = null
     if (state.version) setFailedVersion(state.version)
     if (state.phase === 'installing') removeMarker()
     state.phase = 'error'
@@ -262,8 +278,20 @@ if (isMac) {
   })
 }
 
+// Emitted only once an explicit install really quits: by BaseUpdater right
+// before app.quit() after the installer started (Windows), and by Squirrel's
+// quitAndInstall once the update is staged (macOS). Cleanup that must not
+// happen for an aborted install lives here, not in installNow.
 try {
-  nativeUpdater.on('before-quit-for-update', () => hooks?.beforeInstall())
+  nativeUpdater.on('before-quit-for-update', () => {
+    hooks?.beforeInstall()
+    try {
+      killYtdlpDaemonNow()
+      cancelAllDownloads()
+    } catch (err) {
+      console.warn('[updater] pre-install cleanup failed:', err)
+    }
+  })
 } catch (err) {
   console.warn('[updater] before-quit-for-update hook unavailable:', err)
 }
@@ -370,6 +398,8 @@ export async function checkForUpdates(mode: 'manual' | 'background'): Promise<Up
     if (v === state.version && prev.phase === 'downloaded') {
       state.phase = 'downloaded'
       emit()
+      // A lookup that failed earlier is retried; a cached one costs nothing.
+      if (!recCache.has(v)) void resolveRecommendation(v)
       return snapshot()
     }
     if (v !== state.version) {
@@ -392,10 +422,16 @@ export async function checkForUpdates(mode: 'manual' | 'background'): Promise<Up
     return snapshot()
   } catch (err) {
     const msg = errMessage(err)
-    if (/404|not found/i.test(msg)) {
-      state.checkedAt = Date.now()
+    const outcome = checkFailureOutcome({
+      message: msg,
+      manual: mode === 'manual',
+      prevPhase: prev.phase,
+      macStaged: isMac && macStaged
+    })
+    if (/404|not found/i.test(msg)) state.checkedAt = Date.now()
+    if (outcome === 'up-to-date') {
       setUpToDate()
-    } else if (mode === 'manual' && prev.phase !== 'downloaded') {
+    } else if (outcome === 'error') {
       state.phase = 'error'
       state.errorStage = 'check'
       state.error = msg
@@ -473,17 +509,23 @@ function finishDownload(): void {
 async function installNow(): Promise<{ ok: boolean }> {
   const v = state.version
   if (state.phase !== 'downloaded' || !v) return { ok: false }
-  hooks?.beforeInstall()
-  killYtdlpDaemonNow()
-  cancelAllDownloads()
+  // Phase changes before the first await: a second call (double click, tray
+  // plus button) is rejected by the check above. Two quitAndInstall calls
+  // would reset electron-updater's re-entry guard and start a second
+  // installer from its quit handler.
+  state.phase = 'installing'
+  emit()
+  // The explicit install below owns the installer; the quit-time install
+  // must never run on top of it.
+  if (!isMac) autoUpdater.autoInstallOnAppQuit = false
+  // forceQuit, daemon kill and download cancel run on before-quit-for-update,
+  // so an install that fails to start leaves the app as it was.
   await flushPendingConfigWrite().catch(() => undefined)
   try {
     writeMarker(v, false)
   } catch (err) {
     console.warn('[updater] marker write failed:', err)
   }
-  state.phase = 'installing'
-  emit()
   try {
     autoUpdater.quitAndInstall(true, true)
   } catch (err) {
@@ -520,6 +562,11 @@ export async function setAutoUpdateMode(on: boolean): Promise<UpdateState> {
     console.warn('[updater] autoUpdate save failed:', err)
   }
   state.autoUpdate = on
+  if (isMac && state.phase === 'downloading' && !state.installAfterDownload) {
+    // MacUpdater reads the flag only when its download finishes, so a late
+    // change still decides whether Squirrel stages the update.
+    autoUpdater.autoInstallOnAppQuit = on && !state.failed
+  }
   emit()
   if (state.phase === 'disabled') return snapshot()
   if (on && state.phase === 'available' && !state.failed && busy === null) {
@@ -532,7 +579,11 @@ export async function setAutoUpdateMode(on: boolean): Promise<UpdateState> {
 }
 
 function onQuit(code: number): void {
-  if (state.phase === 'installing') return
+  if (state.phase === 'installing') {
+    // The explicit quitAndInstall already started the installer.
+    if (!isMac) autoUpdater.autoInstallOnAppQuit = false
+    return
+  }
   const will =
     code === 0 &&
     willInstallOnQuit({
@@ -551,15 +602,25 @@ function onQuit(code: number): void {
   } catch (err) {
     console.warn('[updater] pre-install cleanup failed:', err)
   }
-  if (!state.version) return
+  // macOS installs what Squirrel staged, not necessarily state.version.
+  const markerVersion = isMac ? macStagedVersion : state.version
+  if (!markerVersion) return
   try {
-    writeMarker(state.version, true)
+    writeMarker(markerVersion, true)
   } catch (err) {
     console.warn('[updater] marker write failed:', err)
   }
 }
 
-async function resolveRecommendation(v: string): Promise<void> {
+function resolveRecommendation(v: string): Promise<void> {
+  const running = recInflight.get(v)
+  if (running) return running
+  const p = lookupRecommendation(v).finally(() => recInflight.delete(v))
+  recInflight.set(v, p)
+  return p
+}
+
+async function lookupRecommendation(v: string): Promise<void> {
   let rec = recCache.get(v)
   if (!rec) {
     try {
@@ -589,6 +650,9 @@ async function resolveRecommendation(v: string): Promise<void> {
     emit()
   }
   if (!rec.recommended) return
+  // Marked before any await, so overlapping calls announce once.
+  if (announcing.has(v)) return
+  announcing.add(v)
   let announced: string[] = []
   try {
     announced = await getAnnouncedRecommended()
@@ -619,14 +683,16 @@ async function showNotification(
     )
     const n = new Notification({ title: text.title, body: text.body })
     n.on('click', () => {
+      liveNotifications.delete(n)
       hooks?.showWindow()
       const win = hooks?.getWindow() ?? null
       if (win && !win.isDestroyed()) win.webContents.send('update:reveal')
     })
     n.on('close', () => {
-      if (notificationRef === n) notificationRef = null
+      if (process.platform !== 'win32') liveNotifications.delete(n)
     })
-    notificationRef = n
+    n.on('failed', () => liveNotifications.delete(n))
+    liveNotifications.add(n)
     n.show()
   } catch (err) {
     console.warn('[updater] notification failed:', err)
