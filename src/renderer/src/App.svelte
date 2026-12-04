@@ -2645,7 +2645,12 @@
     const unsubPct = window.api.downloads.onTrackProgress(handleTrackProgress)
     // App update snapshots from main. Subscribe first, then pull, so a
     // snapshot pushed before the subscription is not lost.
-    const unsubUpd = window.api.updater.onState((s) => (updateState = s))
+    // Block bodies, not `(s) => (x = s)`: the callback's return value crosses
+    // contextBridge back to the preload, and a Svelte assignment returns the
+    // $state proxy, which can't be cloned ("An object could not be cloned").
+    const unsubUpd = window.api.updater.onState((s) => {
+      updateState = s
+    })
     // Tray update item / update notification: open Settings on «О программе»,
     // where the update card lives. Normal Settings navigation keeps the last section.
     const unsubReveal = window.api.updater.onReveal(() => {
@@ -2657,7 +2662,9 @@
     // mirror OS-driven changes (Aero snap, double-click drag region,
     // system menu) so the custom titlebar's icon stays accurate.
     void window.api.window.isMaximized().then((m) => (windowMaximized = m))
-    const unsubWin = window.api.window.onMaximizeChanged((m) => (windowMaximized = m))
+    const unsubWin = window.api.window.onMaximizeChanged((m) => {
+      windowMaximized = m
+    })
     const unsubMini = window.api.window.onMiniChanged((state) => {
       miniMode = state.active
       miniLayout = state.layout
