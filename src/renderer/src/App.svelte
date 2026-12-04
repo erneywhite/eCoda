@@ -57,6 +57,16 @@
     type AccountState,
     type AccountStatus
   } from './lib/account-view'
+  import {
+    lastUsedNote,
+    profileChoiceSettled,
+    profileChooserTrigger,
+    profileView,
+    settledProfileStatus,
+    type BrowserProfile,
+    type ProfileState,
+    type ProfileStatus
+  } from './lib/profile-view'
   import type {
     ArtistView,
     CacheVerifyResult,
@@ -2780,6 +2790,18 @@
         if (!accountPushed) applyAccountState(s)
       })
       .catch((err) => console.warn('[account] getState failed:', err))
+    // Browser profile state: same push + initial read pattern.
+    let profilePushed = false
+    const unsubProfile = window.api.profile.onState((s) => {
+      profilePushed = true
+      applyProfileState(s)
+    })
+    void window.api.profile
+      .getState()
+      .then((s) => {
+        if (!profilePushed) applyProfileState(s)
+      })
+      .catch((err) => console.warn('[profile] getState failed:', err))
     const unsubExpired = window.api.auth.onExpired((info) => {
       console.warn('[renderer] auth expired:', info.reason)
       authExpired = info.reason
@@ -2850,7 +2872,8 @@
         !confirmDialog &&
         !addModal &&
         !accessDialog &&
-        !accountChooser
+        !accountChooser &&
+        !profileChooser
       ) {
         e.preventDefault()
         topSearchEl.focus()
@@ -2868,6 +2891,7 @@
         !addModal &&
         !accessDialog &&
         !accountChooser &&
+        !profileChooser &&
         playing &&
         !e.altKey &&
         !miniMode
@@ -2919,6 +2943,11 @@
         }
         if (accessDialog) {
           accessDialog = null
+          return
+        }
+        // The profile step sits on top of the account step.
+        if (profileChooser && !miniMode) {
+          closeProfileChooser()
           return
         }
         if (accountChooser && !miniMode) {
@@ -3039,6 +3068,7 @@
       unsubAuth()
       unsubExpired()
       unsubAccount()
+      unsubProfile()
       unsubAccess()
       unsubWin()
       unsubMini()
@@ -3133,6 +3163,7 @@
     if (
       chooserPending &&
       !accountChooser &&
+      !profileBusyId &&
       !miniMode &&
       connectedBrowser &&
       !confirmDialog &&
@@ -3176,7 +3207,7 @@
   }
 
   async function selectAccount(a: AccountInfo): Promise<void> {
-    if (accountBusyId || accountRefreshing || acctView.busy || !isSelectable(a)) return
+    if (accountBusyId || profileBusyId || accountRefreshing || acctView.busy || !isSelectable(a)) return
     if (accountState?.status === 'ok' && accountState.selectedChannelId === a.channelId) {
       closeAccountChooser()
       return
@@ -3197,8 +3228,15 @@
   }
 
   async function refreshAccounts(): Promise<void> {
-    if (accountRefreshing || accountBusyId) return
+    if (accountRefreshing || accountBusyId || profileBusyId) return
     accountRefreshing = true
+    // The profile list is re-read by the same button (a profile created or
+    // removed in the browser since launch). Its failure is not worth a
+    // toast: the account refresh below reports the real problem, if any.
+    const profiles =
+      profileState && profileState.status !== 'unsupported' && profileState.status !== 'not-connected'
+        ? window.api.profile.refresh().catch((err) => console.warn('[profile] refresh failed:', err))
+        : null
     try {
       // The result is not applied here: main pushes every state change on
       // account:state, in order, and a returned snapshot could be older than
@@ -3207,8 +3245,120 @@
     } catch (err) {
       showToast(errText(presentError(err, 'account')))
     } finally {
+      await profiles
       accountRefreshing = false
     }
+  }
+
+  // ---- Browser profile (one browser may hold several) ---------------------
+  // Main enumerates the connected browser's profiles and keeps the choice
+  // per browser. The chain is browser -> profile -> account: switching the
+  // profile re-imports cookies and re-runs account discovery, whose state
+  // arrives on account:state as usual.
+  let profileState = $state<ProfileState | null>(null)
+  let profileBusyId = $state<string | null>(null)
+  // Profile step of the chooser; it goes before the account step.
+  let profilePending = $state<'needs-choice' | 'missing' | null>(null)
+  let profileChooser = $state<'needs-choice' | 'missing' | null>(null)
+  let profileSettled: ProfileStatus | null = null
+  let missingProfileShown = false
+  const profBrowser = $derived(browserName(profileState?.browser ?? connectedBrowser))
+  const profView = $derived(profileView(profileState, profBrowser))
+
+  function applyProfileState(s: ProfileState): void {
+    const trigger = profileChooserTrigger(profileSettled, s, missingProfileShown)
+    profileSettled = settledProfileStatus(profileSettled, s)
+    profileState = s
+    if (trigger) profilePending = trigger
+    if (profileChoiceSettled(s)) {
+      profilePending = null
+      profileChooser = null
+    }
+    if (s.status === 'not-connected') {
+      profileSettled = null
+      missingProfileShown = false
+    }
+  }
+
+  $effect(() => {
+    if (
+      profilePending &&
+      !profileChooser &&
+      !miniMode &&
+      connectedBrowser &&
+      !confirmDialog &&
+      !addModal &&
+      !accessDialog
+    ) {
+      if (profilePending === 'missing') missingProfileShown = true
+      profileChooser = profilePending
+      profilePending = null
+    }
+  })
+
+  // Focus into the profile step when it opens (same as the account step).
+  let profChooserEl = $state<HTMLElement | null>(null)
+  $effect(() => {
+    const el = profChooserEl
+    if (!profileChooser || !el) return
+    const raf = requestAnimationFrame(() => {
+      const target =
+        el.querySelector<HTMLElement>('.acct-row[aria-pressed="true"]:not(:disabled)') ??
+        el.querySelector<HTMLElement>('.acct-row:not(:disabled)') ??
+        el
+      target.focus()
+    })
+    return () => cancelAnimationFrame(raf)
+  })
+
+  function closeProfileChooser(): void {
+    profileChooser = null
+  }
+
+  function profileSwitchFailText(e: unknown): string {
+    const h = presentError(e, 'account')
+    if (h.kind === 'unknown') {
+      return t('err.compose', { lead: t('profile.selectFailed'), reason: t('profile.selectRetry') })
+    }
+    return errText(h, 'profile.selectFailed')
+  }
+
+  async function selectProfile(p: BrowserProfile): Promise<void> {
+    if (profileBusyId || accountBusyId || accountRefreshing || profView.busy) return
+    const s = profileState
+    if (s && (s.status === 'chosen' || s.status === 'single') && s.activeId === p.id) {
+      closeProfileChooser()
+      return
+    }
+    profileBusyId = p.id
+    // The new profile gets its own account discovery. Forget the settled
+    // account status, so a needs-choice there opens the account step even
+    // when the old profile was already waiting for a choice.
+    accountSettled = null
+    try {
+      const res = await window.api.profile.select(p.id)
+      if (res.ok) {
+        closeProfileChooser()
+      } else {
+        showToast(profileSwitchFailText(res.error ?? ''))
+      }
+    } catch (err) {
+      showToast(profileSwitchFailText(err))
+    } finally {
+      profileBusyId = null
+    }
+  }
+
+  // Display label: name, Google email (Chromium), "default" mark.
+  function profileLabel(p: BrowserProfile): string {
+    const base = [p.name, p.email].filter(Boolean).join(' · ')
+    return p.isDefault ? `${base} (${t('profile.default')})` : base
+  }
+
+  // Second line of a profile row: email and when it was last used.
+  function profileSub(p: BrowserProfile): string {
+    const used = lastUsedNote(p.lastUsed, Date.now(), lang)
+    return [p.email, used ? t(used.key, used.vars) : null].filter(Boolean).join(' · ')
   }
 
   function markPhotoFailed(url: string): void {
@@ -3249,6 +3399,8 @@
     authExpired = null
     chooserPending = null
     accountChooser = null
+    profilePending = null
+    profileChooser = null
     homeSections = null
     searchResults = []
     searched = false
@@ -4822,7 +4974,7 @@
       class:selected={pressed}
       aria-pressed={pressed}
       aria-busy={busy}
-      disabled={!selectable || accountBusyId != null || accountRefreshing || acctView.busy}
+      disabled={!selectable || accountBusyId != null || profileBusyId != null || accountRefreshing || acctView.busy}
       title={busy ? t('account.switching') : undefined}
       onclick={() => void selectAccount(a)}
     >
@@ -4841,6 +4993,39 @@
         {#if busy}
           <span class="spinner spinner-inline"></span>
         {:else if selectedId === a.channelId}
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12.5l4.5 4.5L19 7.5" />
+          </svg>
+        {/if}
+      </span>
+    </button>
+  {/snippet}
+  <!-- One browser profile as a pressable row; Settings and the chooser. -->
+  {#snippet profileRow(p: BrowserProfile, selectedId: string | null)}
+    {@const busy = profileBusyId === p.id}
+    {@const pressed = selectedId === p.id}
+    {@const sub = profileSub(p)}
+    <button
+      class="acct-row"
+      class:selected={pressed}
+      aria-pressed={pressed}
+      aria-busy={busy}
+      disabled={profileBusyId != null || accountBusyId != null || accountRefreshing || profView.busy}
+      title={busy ? t('profile.switching') : undefined}
+      onclick={() => void selectProfile(p)}
+    >
+      <span class="acct-avatar prof-avatar" aria-hidden="true">
+        <span class="acct-initial">{initialOf(p.name)}</span>
+      </span>
+      <span class="acct-row-text">
+        <span class="acct-row-name">{p.name}</span>
+        {#if sub}<span class="acct-row-sub">{sub}</span>{/if}
+      </span>
+      {#if p.isDefault}<span class="acct-chip">{t('profile.default')}</span>{/if}
+      <span class="acct-row-mark" aria-hidden="true">
+        {#if busy}
+          <span class="spinner spinner-inline"></span>
+        {:else if pressed}
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M5 12.5l4.5 4.5L19 7.5" />
           </svg>
@@ -6234,7 +6419,37 @@
               {:else if settingsSection === 'account'}
                 {@const av = acctView}
                 {@const busyRefresh = accountRefreshing || av.busy}
-                {@const refreshLocked = busyRefresh || accountBusyId != null}
+                {@const refreshLocked = busyRefresh || accountBusyId != null || profileBusyId != null}
+                {@const pv = profView}
+                {#if pv.mode === 'line' && pv.current}
+                  <p class="settings-hint prof-line">
+                    {t('settings.profile.line', { browser: profBrowser, name: profileLabel(pv.current) })}
+                  </p>
+                {:else if pv.mode === 'block'}
+                  <h4 class="set-group-label">{t('settings.profile.title', { browser: profBrowser })}</h4>
+                  <section class="set-group prof-group">
+                    <div class="acct-notes prof-notes">
+                      {#if pv.current}
+                        <p class="acct-note">{profileLabel(pv.current)}</p>
+                      {:else}
+                        <p class="acct-note">{t('settings.profile.auto')}</p>
+                      {/if}
+                      {#each pv.notes as n (n.key)}
+                        <p class="acct-note" class:warn={n.key === 'profile.missing'} role="status">
+                          {t(n.key, n.vars)}
+                        </p>
+                      {/each}
+                    </div>
+                    {#if pv.list.length > 0}
+                      <div class="prof-rows">
+                        {#each pv.list as p (p.id)}
+                          {@render profileRow(p, pv.selectedId)}
+                        {/each}
+                      </div>
+                    {/if}
+                  </section>
+                  <h4 class="set-group-label">{t('settings.account.youtube')}</h4>
+                {/if}
                 <section class="set-group">
                   <div class="set-row acct-main">
                     {#if av.card === 'loading'}
@@ -7419,7 +7634,46 @@
   <!-- Account chooser: opens when the browser holds several accounts and
        none is chosen yet, or (once per run) when the chosen one is gone.
        Never over the mini-player; it waits until mini mode ends. -->
-  {#if accountChooser && accountState && !miniMode}
+  {#if profileChooser && profileState && !miniMode}
+    <!-- Profile step: which browser profile to take cookies from. It goes
+         first; the account step (if any) shows once this one closes. -->
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="confirm-backdrop"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) closeProfileChooser()
+      }}
+    >
+      <div
+        class="confirm-card acct-chooser"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="prof-chooser-title"
+        tabindex="-1"
+        bind:this={profChooserEl}
+      >
+        <h3 class="access-title" id="prof-chooser-title">
+          {t('profile.chooser.title', { browser: profBrowser })}
+        </h3>
+        <div class="confirm-message">
+          {profileChooser === 'missing'
+            ? t('profile.chooser.missingBody', { name: profileState.selectedName ?? '?' })
+            : t('profile.chooser.body', { browser: profBrowser })}
+        </div>
+        <div class="acct-chooser-list">
+          {#each profileState.profiles as p (p.id)}
+            {@render profileRow(p, profView.selectedId)}
+          {/each}
+        </div>
+        <div class="confirm-actions">
+          <button class="confirm-btn cancel" onclick={closeProfileChooser}>
+            {t('account.chooser.later')}
+          </button>
+        </div>
+      </div>
+    </div>
+  {:else if accountChooser && accountState && !miniMode}
     {@const browser = browserName(connectedBrowser)}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -10910,6 +11164,26 @@
   }
   .acct-list {
     padding: 4px 8px;
+  }
+  /* Profiles get a neutral initial circle: the accent one means an account. */
+  .acct-avatar.prof-avatar {
+    background: rgba(255, 255, 255, 0.1);
+  }
+  .prof-avatar .acct-initial {
+    color: var(--ink-1);
+  }
+  .prof-line {
+    margin: 0 0 10px;
+    overflow-wrap: anywhere;
+  }
+  .prof-notes {
+    padding-bottom: 8px;
+  }
+  .prof-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0 -8px 8px;
   }
   /* Overrides the scoped generic `button {}` accent pill. */
   .acct-row {

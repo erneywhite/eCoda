@@ -51,6 +51,17 @@ const api = {
       return () => ipcRenderer.removeListener('account:state', wrapped)
     }
   },
+  // Browser profile picker. State pushes come as 'profile:state'.
+  profile: {
+    getState: () => ipcRenderer.invoke('profile:getState'),
+    select: (id: string) => ipcRenderer.invoke('profile:select', id),
+    refresh: () => ipcRenderer.invoke('profile:refresh'),
+    onState: (cb: (s: unknown) => void) => {
+      const wrapped = (_e: unknown, s: unknown): void => cb(s)
+      ipcRenderer.on('profile:state', wrapped)
+      return () => ipcRenderer.removeListener('profile:state', wrapped)
+    }
+  },
   metadata: {
     search: (query: string) => ipcRenderer.invoke('metadata:search', query),
     home: () => ipcRenderer.invoke('metadata:home'),

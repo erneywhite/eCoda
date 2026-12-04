@@ -7,6 +7,8 @@
 #   stdout ← {"id": 0, "hello": true, "patch_ok": <bool>}   (first line, once)
 #   stdin  → {"id": <int>, "cmd": "resolve", "videoId": "...", "browser": "...", "denoPath": "...",
 #             "authuser": <int, optional, default 0>}
+#             "browser" is a --cookies-from-browser value (BROWSER[+KEYRING][:PROFILE][::CONTAINER]),
+#             parsed into the cookiesfrombrowser tuple the way the yt-dlp CLI does it
 #   stdout ← {"id": <int>, "ok": true, "title": "...", "ext": "...", "url": "..."}
 #          | {"id": <int>, "ok": false, "error": "..."}
 #   stdin  → {"id": <int>, "cmd": "ping"}        → {"id": ..., "ok": true, "patch_ok": <bool>}
@@ -22,6 +24,7 @@
 import sys
 import os
 import io
+import re
 import json
 import contextlib
 import importlib.util
@@ -62,6 +65,20 @@ def _load_patch_and_apply() -> bool:
 PATCH_OK = _load_patch_and_apply()
 
 
+_HOME = os.path.expanduser("~")
+
+
+def scrub(text) -> str:
+    """Replaces the home directory (it carries the OS user name) with ~ in
+    text that goes to main.log or the renderer: yt-dlp names the profile
+    path in its cookie errors."""
+    text = str(text)
+    if _HOME and _HOME not in ("~", os.sep):
+        flags = re.IGNORECASE if os.name == "nt" else 0
+        text = re.sub(re.escape(_HOME), "~", text, flags=flags)
+    return text
+
+
 class _QuietLogger:
     """yt-dlp logger that drops debug/info. Warnings and errors go to
     stderr, which Node forwards to main.log: they are the only trace of WHY
@@ -81,10 +98,10 @@ class _QuietLogger:
     def warning(self, msg):
         if msg not in self._seen:
             self._seen.add(msg)
-            sys.stderr.write(f"[yt-dlp] {msg}\n")
+            sys.stderr.write(f"[yt-dlp] {scrub(msg)}\n")
 
     def error(self, msg):
-        sys.stderr.write(f"[yt-dlp] {msg}\n")
+        sys.stderr.write(f"[yt-dlp] {scrub(msg)}\n")
 
 
 _BASE_OPTS = {
@@ -105,7 +122,7 @@ _BASE_OPTS = {
 
 # YoutubeDL instances are expensive to construct (loading 1864 extractors,
 # spinning up the requests session, parsing cookies). Cache one per
-# (browser, denoPath, authuser) combination so subsequent resolves reuse it.
+# (browser spec, denoPath, authuser) combination so subsequent resolves reuse it.
 # The account index is part of the key so nothing an extractor keeps between
 # calls (ytcfg, session data) can carry over from one account to another;
 # instances for other indices are dropped when a new one is built, since the
@@ -126,16 +143,41 @@ def _parse_authuser(raw) -> int:
     return raw if 0 < raw < 100 else 0
 
 
+# Same grammar as yt-dlp's --cookies-from-browser option,
+# BROWSER[+KEYRING][:PROFILE][::CONTAINER] (yt_dlp/__init__.py, 2026.11.23).
+_BROWSER_SPEC = re.compile(r'''(?x)
+    (?P<name>[^+:]+)
+    (?:\s*\+\s*(?P<keyring>[^:]+))?
+    (?:\s*:\s*(?!:)(?P<profile>.+?))?
+    (?:\s*::\s*(?P<container>.+))?
+''')
+
+
+def parse_browser_spec(spec: str) -> tuple:
+    """The cookiesfrombrowser tuple (BROWSER, PROFILE, KEYRING, CONTAINER)
+    the CLI builds from a --cookies-from-browser value. eCoda sends the same
+    string to both, e.g. "firefox:<profile dir>" or "chrome:<profile path>";
+    passed whole as BROWSER, yt-dlp rejected it as an unknown browser.
+    yt-dlp itself checks the name and keyring when it loads the cookies."""
+    m = _BROWSER_SPEC.fullmatch(spec)
+    if m is None:
+        raise ValueError("invalid cookies from browser arguments")
+    name, keyring, profile, container = m.group("name", "keyring", "profile", "container")
+    return (name.strip().lower(), profile, keyring.upper() if keyring is not None else None, container)
+
+
 def _get_ydl(browser: str | None, deno_path: str | None, authuser: int = 0) -> yt_dlp.YoutubeDL:
+    # The browser spec (and with it the profile) is part of the key: another
+    # profile means other cookies. Instances for another spec or index are
+    # dropped when a new one is built, since the app uses one at a time.
     key = (browser, deno_path, authuser)
     if key in _ydl_cache:
         return _ydl_cache[key]
-    for other in [k for k in _ydl_cache if k[2] != authuser]:
+    for other in [k for k in _ydl_cache if k[0] != browser or k[2] != authuser]:
         _ydl_cache.pop(other, None)
     opts = dict(_BASE_OPTS)
     if browser:
-        # cookiesfrombrowser is a tuple: (BROWSER, PROFILE, KEYRING, CONTAINER)
-        opts["cookiesfrombrowser"] = (browser,)
+        opts["cookiesfrombrowser"] = parse_browser_spec(browser)
     if deno_path:
         # Same shape the CLI builds from `--js-runtimes deno:<path>` —
         # see yt_dlp/__init__.py "js_runtimes = {...}" parsing.
@@ -184,7 +226,7 @@ def _resolve(payload: dict) -> dict:
         # really unavailable is one rebuild (~3s) per click.
         if not reused:
             raise
-        sys.stderr.write(f"[yt-dlp-daemon] {video_id} failed, re-reading cookies and retrying: {err}\n")
+        sys.stderr.write(f"[yt-dlp-daemon] {video_id} failed, re-reading cookies and retrying: {scrub(err)}\n")
         _ydl_cache.pop(key, None)
         return _extract(_get_ydl(browser, deno_path, authuser), url)
 
@@ -219,8 +261,8 @@ def main() -> int:
             else:
                 _write({"id": req_id, "ok": False, "error": f"unknown cmd {cmd}"})
         except Exception as err:  # noqa: BLE001
-            sys.stderr.write(f"[yt-dlp-daemon] error: {traceback.format_exc()}")
-            _write({"id": req_id, "ok": False, "error": str(err)})
+            sys.stderr.write(f"[yt-dlp-daemon] error: {scrub(traceback.format_exc())}")
+            _write({"id": req_id, "ok": False, "error": scrub(err)})
     return 0
 
 

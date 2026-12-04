@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, readdir
 import { spawn } from 'node:child_process'
 import { getAudioQuality, type AudioQuality } from './auth'
 import { ytdlpInvocation } from './ytdlp'
+import { homedir } from 'node:os'
+import { scrubHome } from './browser-profiles'
 import { assertVideoId, isHttpsUrl, isVideoId } from './validate'
 
 // Cross-platform binary paths. Resolved at runtime (rather than via
@@ -758,7 +760,7 @@ function summarizeDownloadError(err: unknown): string {
     .map((l) => l.trim())
     .reverse()
     .find((l) => l.length > 0 && !l.startsWith('[debug]') && !l.startsWith('[download]'))
-  if (last) return last.slice(0, 240)
+  if (last) return scrubHome(last, homedir()).slice(0, 240)
   return e.message
 }
 

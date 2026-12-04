@@ -199,4 +199,59 @@ with tempfile.TemporaryDirectory() as tmp:
     proc.stdin.close()
     proc.wait(timeout=10)
 
+# 3. Browser spec with a profile: the daemon hands yt-dlp the parsed
+# cookiesfrombrowser tuple, and another profile gets its own instance.
+SPEC_STUB = """
+import json, os
+BUILDS = os.environ["STUB_BUILDS"]
+
+class YoutubeDL:
+    def __init__(self, opts):
+        with open(BUILDS, "a") as f:
+            f.write("x")
+        self.n = len(open(BUILDS).read())
+        self.cfb = opts.get("cookiesfrombrowser")
+
+    def extract_info(self, url, download=False):
+        return {"title": json.dumps({"cfb": self.cfb, "n": self.n}), "ext": "webm", "url": "http://stream/x"}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    with open(os.path.join(tmp, "yt_dlp.py"), "w") as f:
+        f.write(SPEC_STUB)
+    builds = os.path.join(tmp, "builds")
+    proc = start(tmp, builds)
+    json.loads(proc.stdout.readline())
+
+    def cfb(browser):
+        proc.stdin.write(json.dumps({"id": 3, "cmd": "resolve", "videoId": "vid0000000a", "browser": browser}) + "\n")
+        proc.stdin.flush()
+        r = json.loads(proc.stdout.readline())
+        assert r["ok"], r
+        return json.loads(r["title"])
+
+    prof_a = os.path.join(tmp, "Profiles", "aaaa.first")
+    prof_b = os.path.join(tmp, "Profiles", "bbbb.second")
+    t = cfb("firefox")
+    assert t["cfb"] == ["firefox", None, None, None], t
+    t = cfb(f"firefox:{prof_a}")
+    assert t["cfb"] == ["firefox", prof_a, None, None], t
+    n_a = t["n"]
+    assert cfb(f"firefox:{prof_a}")["n"] == n_a
+    t = cfb(f"firefox:{prof_b}")
+    assert t["cfb"] == ["firefox", prof_b, None, None] and t["n"] != n_a, t
+    t = cfb("chrome:Profile 1")
+    assert t["cfb"] == ["chrome", "Profile 1", None, None], t
+    # Back to A: its instance was dropped when B's was built (one profile at
+    # a time), so it is rebuilt.
+    assert cfb(f"firefox:{prof_a}")["n"] not in (n_a,)
+
+    # A malformed spec is an error reply, not a crash.
+    proc.stdin.write(json.dumps({"id": 4, "cmd": "resolve", "videoId": "vid0000000a", "browser": ":x"}) + "\n")
+    proc.stdin.flush()
+    r = json.loads(proc.stdout.readline())
+    assert r["id"] == 4 and not r["ok"], r
+
+    proc.stdin.close()
+    proc.wait(timeout=10)
+
 print("ok")

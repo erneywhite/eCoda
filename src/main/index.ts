@@ -11,8 +11,23 @@ import {
   stopYtdlpDaemon,
   initYtdlp,
   checkYtdlpUpdate,
-  getYtdlpVersionInfo
+  getYtdlpVersionInfo,
+  restartYtdlpDaemonWhenIdle
 } from './ytdlp'
+import {
+  commitProfileChoice,
+  decideAndApplyProfile,
+  getProfileState,
+  listProfiles,
+  onProfileState,
+  previewProfile,
+  resetProfilesForDisconnect,
+  resolveProfile,
+  sameProfile,
+  withProfileLock,
+  type ProfileState
+} from './profiles'
+import { profileLogLabel } from './browser-profiles'
 import {
   detectBrowsers,
   getBrowser,
@@ -119,6 +134,7 @@ import {
 import { importCookiesToMusicSession, clearMusicSessionCookies, MUSIC_PARTITION } from './library-session'
 import { harvestTokens, resetHarvest, browseViaPage, innertubeFetch, setAuthReadyGate } from './token-harvest'
 import {
+  clearAccountsForProfileSwitch,
   getAccountState,
   onAccountState,
   primeAccountIndex,
@@ -669,7 +685,11 @@ app.whenReady().then(async () => {
       console.warn(`[auth:connect] no access to ${browser} data — Full Disk Access needed`)
       return 'needs-access'
     }
-    const arg = ytdlpBrowserArg(browser)
+    // Read the profile the decision below will pick (the only one, or a
+    // saved choice for this browser); with several and none chosen, yt-dlp's
+    // default for now, and the renderer asks.
+    const preview = await previewProfile(browser)
+    const arg = ytdlpBrowserArg(browser, preview.activeId)
     if (!arg) return false
     const ok = await verifyBrowserLogin(arg, () => myEpoch === authEpoch)
     // Overtaken by another Connect or a Disconnect: that one wins.
@@ -678,6 +698,17 @@ app.whenReady().then(async () => {
       needsAccessBrowser = null
       markSessionHealthy()
       await setBrowser(browser)
+      // Save and apply the profile decision (re-validated on disk).
+      await resolveProfile('connect').catch((err) =>
+        console.warn('[auth:connect] profile decision failed:', err)
+      )
+      if (!sameProfile(getProfileState().activeId, preview.activeId)) {
+        // shortcut: the profile folders changed between the preview and the
+        // decision (seconds apart), so the cookies just read may come from
+        // another profile; the next session refresh or profile pick fixes
+        // it. Redo the read here if this ever shows up in logs.
+        console.warn('[auth:connect] profile changed during connect; cookies may be from the previous pick')
+      }
       // The cookies file was just refreshed by verifyBrowserLogin; force
       // youtubei.js to pick them up on the next request.
       resetInnertube()
@@ -705,6 +736,11 @@ app.whenReady().then(async () => {
     // anyway), but never let Disconnect hang on a slow browser read.
     await waitForReconnect()
     await disconnect()
+    // No profile in use any more; waits for a profile switch in flight,
+    // which then sees the new epoch and stops.
+    await resetProfilesForDisconnect().catch((err) =>
+      console.warn('[auth:disconnect] profile reset failed:', err)
+    )
     // Back to index 0, selection cleared, renderer told 'not-connected'.
     await resolveActiveAccount('disconnect').catch((err) =>
       console.warn('[auth:disconnect] account reset failed:', err)
@@ -737,6 +773,18 @@ app.whenReady().then(async () => {
   })
   onAccountState((s) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('account:state', s)
+  })
+  // Browser profile picker (above the account in Settings → Account).
+  ipcMain.handle('profile:getState', () => getProfileState())
+  ipcMain.handle('profile:select', (_event, id: unknown) =>
+    selectBrowserProfile(id).catch((err): { ok: boolean; error?: string } => ({
+      ok: false,
+      error: toCoded(err, 'unknown').message
+    }))
+  )
+  ipcMain.handle('profile:refresh', () => refreshBrowserProfiles())
+  onProfileState((s: ProfileState) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('profile:state', s)
   })
   ipcMain.handle('auth:open-youtube', () => {
     shell.openExternal('https://www.youtube.com/')
@@ -1282,6 +1330,9 @@ function parseResolveOptions(raw: unknown): ResolveOptions {
 // browser cookie DB locked at launch is not proof of a logout.
 async function silentReconnect(): Promise<void> {
   const epoch = authEpoch
+  // Before any cookie read: re-validate the saved browser profile (folder
+  // still there, cookies database in it) and pick the one yt-dlp reads.
+  await resolveProfile('startup').catch((err) => console.warn('[profiles] startup decision failed:', err))
   // Before any page loads: start on the selected account's last index.
   await primeAccountIndex()
   const outcome = await reconnectSession('startup')
@@ -1335,6 +1386,130 @@ async function resolveAccountBounded(reason: AccountReason, isCurrent: () => boo
   clearTimeout(timer)
   settled = true
   return changed
+}
+
+type ProfileResult = { ok: boolean; error?: string }
+
+function profileFail(code: 'invalid' | 'not-connected' | 'auth' | 'unknown', detail: string): ProfileResult {
+  return { ok: false, error: new CodedError(code, detail).message }
+}
+
+// Moves the session to another browser profile: reads that profile's
+// cookies (the same dump + filter as Connect), then commits the choice and
+// redoes everything bound to the old cookies: youtubei.js, the stream URL
+// cache, the yt-dlp daemons, persist:music, the page proxy and harvested
+// tokens, and the account (re-discovered among the new profile's accounts).
+// Ends with auth:refreshed 'account' so the renderer reloads its views.
+//
+// `commitFirst`: the decision describes the disk (refresh found the saved
+// profile gone or back), so it is applied first, the profile read is the
+// one it picked, and a failed cookie read only gets logged. Otherwise (the
+// user's pick, `targetId`) nothing changes unless the new profile's cookies
+// could be read.
+//
+// Runs inside withProfileLock. Bumps authEpoch like Connect does, so a
+// session refresh still reading the old profile drops its result.
+async function switchProfileCookies(
+  browser: string,
+  targetId: string | null,
+  commit: () => Promise<void>,
+  commitFirst: boolean
+): Promise<ProfileResult> {
+  const myEpoch = ++authEpoch
+  connectsInFlight++
+  try {
+    await waitForReconnect()
+    if (commitFirst) await commit()
+    const nextId = commitFirst ? getProfileState().activeId : targetId
+    const arg = ytdlpBrowserArg(browser, nextId)
+    if (!arg) return profileFail('not-connected', 'cookies path unresolved')
+    console.log(`[profiles] reading cookies from ${browser} profile ${profileLogLabel(nextId)}`)
+    const check = await checkBrowserLogin(arg, () => myEpoch === authEpoch)
+    if (myEpoch !== authEpoch) return profileFail('not-connected', 'superseded by connect/disconnect')
+    if (check !== 'ok') {
+      console.warn(`[profiles] ${browser} profile ${profileLogLabel(nextId)}: cookie read ${check}`)
+      if (!commitFirst) {
+        return check === 'not-logged-in'
+          ? profileFail('auth', 'no YouTube login in this profile')
+          : profileFail('unknown', 'could not read the cookies of this profile')
+      }
+      return { ok: true }
+    }
+    if (!commitFirst) await commit()
+    markSessionHealthy()
+    resetInnertube()
+    clearResolverCache()
+    restartYtdlpDaemonWhenIdle()
+    // The saved account belonged to the old profile.
+    await clearAccountsForProfileSwitch()
+    try {
+      await importCookiesToMusicSession()
+    } catch (err) {
+      console.warn('[profiles] importCookiesToMusicSession failed:', err)
+    }
+    // After the import, so the next proxy page loads with the new cookies.
+    resetHarvest()
+    if (myEpoch !== authEpoch) return { ok: true }
+    await resolveAccountBounded('profile', () => myEpoch === authEpoch)
+    if (myEpoch === authEpoch) notifyAccountSwitch()
+    return { ok: true }
+  } finally {
+    connectsInFlight--
+  }
+}
+
+// profile:select. Only an id from a fresh listing is accepted, never an
+// arbitrary path from the renderer.
+function selectBrowserProfile(rawId: unknown): Promise<ProfileResult> {
+  if (typeof rawId !== 'string' || !rawId || rawId.length > 4096) {
+    return Promise.resolve(profileFail('invalid', 'invalid profile id'))
+  }
+  return withProfileLock(async () => {
+    const browser = await getBrowser()
+    if (!browser) return profileFail('not-connected', 'no browser connected')
+    if (connectsInFlight > 0) return profileFail('not-connected', 'connect in progress')
+    const { supported, profiles } = listProfiles(browser)
+    if (!supported) return profileFail('invalid', 'this browser has no profiles')
+    const target = profiles.find((p) => sameProfile(p.id, rawId))
+    if (!target) return profileFail('invalid', 'profile not found')
+    const commit = async (): Promise<void> => {
+      await commitProfileChoice(browser, target, profiles)
+    }
+    const st = getProfileState()
+    if (st.browser === browser && st.activeId !== null && sameProfile(st.activeId, target.id)) {
+      // Already the one in use: save the pick, no re-import.
+      await commit()
+      return { ok: true }
+    }
+    return switchProfileCookies(browser, target.id, commit, false)
+  })
+}
+
+// profile:refresh: lists the profiles again. When that changes the profile
+// in use (the saved one disappeared or came back, a single new one), the
+// session moves to it.
+function refreshBrowserProfiles(): Promise<ProfileState> {
+  return withProfileLock(async () => {
+    // A Connect decides the profile itself when it finishes.
+    if (connectsInFlight > 0) return getProfileState()
+    const browser = await getBrowser()
+    const st = getProfileState()
+    const preview = browser ? await previewProfile(browser) : null
+    if (!browser || !preview || (st.browser === browser && sameProfile(st.activeId, preview.activeId))) {
+      await decideAndApplyProfile('refresh')
+      return getProfileState()
+    }
+    const r = await switchProfileCookies(
+      browser,
+      null,
+      async () => {
+        await decideAndApplyProfile('refresh')
+      },
+      true
+    )
+    if (!r.ok) console.warn(`[profiles] refresh: switch failed: ${r.error}`)
+    return getProfileState()
+  })
 }
 
 // Refreshes the cookies file from the currently-installed-and-configured

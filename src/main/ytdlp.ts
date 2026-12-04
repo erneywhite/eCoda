@@ -3,6 +3,8 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { dirname, delimiter, join } from 'node:path'
 import { existsSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { describeBrowserSpec, scrubHome } from './browser-profiles'
 import { getCookiesFilePath } from './auth'
 import { NETSCAPE_HEADER, promoteCookieDump } from './cookie-file'
 import { YtdlpDaemon, YtdlpDaemonPool } from './ytdlp-daemon'
@@ -221,12 +223,12 @@ export function killYtdlpDaemonNow(): void {
 // resolve lazily builds a fresh pool on the new zipapp. Per-call spawns
 // (downloads, login check) pick up the new path immediately.
 let swapTimer: ReturnType<typeof setInterval> | null = null
-function swapDaemonPoolWhenIdle(): void {
+function swapDaemonPoolWhenIdle(why = 'on the updated yt-dlp'): void {
   if (swapTimer) return
   const trySwap = (): boolean => {
     if (!daemonPool) return true
     if (daemonPool.pendingCount() > 0) return false
-    console.log('[ytdlp] restarting daemon pool on the updated yt-dlp')
+    console.log(`[ytdlp] restarting daemon pool ${why}`)
     stopYtdlpDaemon()
     return true
   }
@@ -239,12 +241,19 @@ function swapDaemonPoolWhenIdle(): void {
   }, 2000)
 }
 
+// The browser profile changed. Daemon instances are keyed by the browser
+// spec, so new requests read the new profile right away; the restart frees
+// the old profile's instances (and their copy of its cookies) once idle.
+export function restartYtdlpDaemonWhenIdle(): void {
+  swapDaemonPoolWhenIdle('for the new browser profile')
+}
+
 // Called once from app startup, before anything resolves.
 export function initYtdlp(): void {
   initYtdlpUpdater({
     bundledZipapp: bundledYtdlpPath,
     pythonPath: bundledPython3Path,
-    onUpdated: swapDaemonPoolWhenIdle
+    onUpdated: () => swapDaemonPoolWhenIdle()
   })
   scheduleYtdlpUpdates()
 }
@@ -380,7 +389,7 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
     }))
   } catch (err) {
     const e = err as { stderr?: unknown; message?: string; killed?: boolean; signal?: string | null }
-    const detail = String(e.stderr || e.message || err)
+    const detail = scrubHome(String(e.stderr || e.message || err), homedir())
       .trim()
       .split(/\r?\n/)
       .slice(-3)
@@ -464,13 +473,13 @@ export async function checkBrowserLogin(
     // generic "not signed in" UI message and has nothing to act on.
     const e = err as { stderr?: string; stdout?: string; message?: string }
     const full = (e.stderr ?? e.stdout ?? e.message ?? '').toString()
-    const detail = full
+    const detail = scrubHome(full, homedir())
       .split(/\r?\n/)
       .filter((l) => l.trim())
       .slice(-5)
       .join('\n')
     const result = classifyLoginFailure(`${full}\n${e.message ?? ''}`)
-    console.warn(`[verifyBrowserLogin] yt-dlp failed for browser=${browser} (${result}):\n${detail}`)
+    console.warn(`[verifyBrowserLogin] yt-dlp failed for browser=${describeBrowserSpec(browser)} (${result}):\n${detail}`)
     return result
   } finally {
     rmSync(dumpFile, { force: true })

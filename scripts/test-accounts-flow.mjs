@@ -492,4 +492,34 @@ function restoreLogs() {
   assert.equal(acc.getAccountState().status, 'error')
 }
 
+// Browser profile switch: the old profile's choice is cleared, requests go
+// back to index 0, a discovery still running on the old cookies is dropped,
+// and the new profile's discovery starts over (single account auto-picked).
+{
+  reset({ accounts: [CH[0], CH[1]], selected: { channelId: CH[1], name: 'B', handle: null, lastIndex: 1 } })
+  await acc.resolveActiveAccount('refresh')
+  assert.equal(getActiveAuthUser(), 1)
+  h.fetchDelay = 10
+  const stale = acc.resolveActiveAccount('session-refresh')
+  await sleep(3)
+  await acc.clearAccountsForProfileSwitch()
+  assert.equal(h.selected, null)
+  assert.equal(getActiveAuthUser(), 0)
+  let s = acc.getAccountState()
+  assert.equal(s.status, 'loading')
+  assert.equal(s.selectedChannelId, null)
+  assert.deepEqual(s.accounts, [])
+  // The new profile has one account, signed in at index 0.
+  h.browserAccounts = [CH[2]]
+  assert.equal(await stale, false)
+  assert.equal(h.selected, null)
+  h.fetchDelay = 1
+  await acc.resolveActiveAccount('profile')
+  s = acc.getAccountState()
+  assert.equal(s.status, 'ok')
+  assert.equal(s.selectedChannelId, CH[2])
+  assert.equal(h.selected.channelId, CH[2])
+  assert.equal(getActiveAuthUser(), 0)
+}
+
 console.log('accounts-flow: all tests passed')

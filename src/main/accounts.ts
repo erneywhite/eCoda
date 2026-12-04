@@ -52,7 +52,9 @@ export interface AccountState {
   error: string | null
 }
 
-export type AccountReason = 'startup' | 'connect' | 'session-refresh' | 'refresh' | 'disconnect'
+// 'profile': the browser profile changed (see profiles.ts); the cookies now
+// belong to another set of accounts, so it starts over like 'connect'.
+export type AccountReason = 'startup' | 'connect' | 'session-refresh' | 'refresh' | 'disconnect' | 'profile'
 
 const MAX_ACCOUNTS = 10
 
@@ -229,7 +231,7 @@ export async function resolveActiveAccount(
   reason: AccountReason,
   isCurrent: () => boolean = () => true
 ): Promise<boolean> {
-  if (reason === 'disconnect' || reason === 'connect') {
+  if (reason === 'disconnect' || reason === 'connect' || reason === 'profile') {
     // A discovery still running belongs to the previous session: its
     // result is dropped, and nobody may join it.
     generation++
@@ -393,6 +395,32 @@ export async function resolveActiveAccount(
       error: null
     })
     return getActiveAuthUser() !== startIndex
+  })
+}
+
+// The browser profile is about to change: the saved account belonged to
+// the old profile's cookies. Drops any discovery in flight (generation),
+// clears the choice in the commit queue (so a select already writing
+// finishes first and is then cleared) and goes back to the default index
+// until resolveActiveAccount('profile') runs on the new cookies.
+export async function clearAccountsForProfileSwitch(): Promise<void> {
+  generation++
+  discoveryInflight = null
+  await exclusive(async () => {
+    try {
+      await clearSelectedAccount()
+    } catch (err) {
+      console.warn('[accounts] could not clear the saved account:', err)
+    }
+    partialListFresh = false
+    applyIndex(0)
+    setState({
+      status: 'loading',
+      accounts: [],
+      selectedChannelId: null,
+      selectedName: null,
+      error: null
+    })
   })
 }
 

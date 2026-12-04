@@ -1,0 +1,206 @@
+// Which profile of the connected browser eCoda reads the cookies from.
+//
+// Chain: browser → profile (here) → Google account inside that profile
+// (accounts.ts). The choice is stored per browser in config.browserProfile
+// and re-validated on every startup and connect: the folder must still be
+// there and hold a cookies database, otherwise the status is 'missing' and
+// yt-dlp falls back to its own pick until the user chooses again (the
+// renderer shows a warning, never silent).
+//
+// The decided profile goes to storeActiveProfile (browser-profiles.ts),
+// which ytdlpBrowserArg in auth.ts reads on every yt-dlp call. Switching
+// profiles also needs a cookie re-import and an account re-resolve; that
+// pipeline lives in index.ts next to the other auth flows and runs inside
+// withProfileLock, as does every decision made here.
+
+import {
+  clearBrowserProfile,
+  getBrowser,
+  getBrowserProfile,
+  getProfileSource,
+  setBrowserProfile
+} from './auth'
+import {
+  decideProfileStatus,
+  enumerateProfiles,
+  profileLogLabel,
+  sameProfileId,
+  storeActiveProfile,
+  type BrowserProfile,
+  type ProfileDecision,
+  type ProfileState
+} from './browser-profiles'
+
+export type { BrowserProfile, ProfileState, ProfileStatus } from './browser-profiles'
+
+export type ProfileReason = 'startup' | 'connect' | 'refresh' | 'select' | 'disconnect'
+
+// Profile folders compare case-insensitively where the file system does.
+const CASE_INSENSITIVE = process.platform === 'win32' || process.platform === 'darwin'
+
+let state: ProfileState = {
+  status: 'loading',
+  browser: null,
+  profiles: [],
+  selectedId: null,
+  selectedName: null,
+  activeId: null
+}
+const listeners = new Set<(s: ProfileState) => void>()
+
+function snapshot(): ProfileState {
+  return { ...state, profiles: state.profiles.map((p) => ({ ...p })) }
+}
+
+function setState(next: ProfileState): void {
+  state = next
+  const s = snapshot()
+  for (const cb of listeners) {
+    try {
+      cb(s)
+    } catch (err) {
+      console.warn('[profiles] state listener failed:', err)
+    }
+  }
+}
+
+export function getProfileState(): ProfileState {
+  return snapshot()
+}
+
+export function onProfileState(cb: (s: ProfileState) => void): () => void {
+  listeners.add(cb)
+  return () => listeners.delete(cb)
+}
+
+// Every decision and every switch runs here one at a time, so a refresh
+// can't commit an older view over a profile the user has just picked.
+let chain: Promise<unknown> = Promise.resolve()
+export function withProfileLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = chain.then(fn, fn)
+  chain = run.catch(() => undefined)
+  return run
+}
+
+export function sameProfile(a: string | null, b: string | null): boolean {
+  if (a === null || b === null) return a === b
+  return sameProfileId(a, b, CASE_INSENSITIVE)
+}
+
+// Fresh list for one browser. supported=false: the browser has no profiles
+// to pick from (Safari, Opera).
+export function listProfiles(browser: string): { supported: boolean; profiles: BrowserProfile[] } {
+  const source = getProfileSource(browser)
+  if (!source) return { supported: false, profiles: [] }
+  return { supported: true, profiles: enumerateProfiles(source, undefined, CASE_INSENSITIVE) }
+}
+
+// What a decision for `browser` would be, without saving or applying it.
+// Connect uses it to read the right profile before the browser is saved.
+export async function previewProfile(browser: string): Promise<ProfileDecision> {
+  const saved = await getBrowserProfile().catch(() => null)
+  const { supported, profiles } = listProfiles(browser)
+  return decideProfileStatus({
+    supported,
+    profiles,
+    saved: saved && saved.browser === browser ? saved : null,
+    caseInsensitive: CASE_INSENSITIVE
+  })
+}
+
+// Re-reads the browser and the saved choice, lists the profiles, decides,
+// saves an automatic choice and applies the result. Returns whether the
+// profile yt-dlp uses changed. Call inside withProfileLock.
+export async function decideAndApplyProfile(reason: ProfileReason): Promise<{ changed: boolean }> {
+  const browser = await getBrowser()
+  if (!browser) {
+    const changed = storeActiveProfile(null)
+    setState({
+      status: 'not-connected',
+      browser: null,
+      profiles: [],
+      selectedId: null,
+      selectedName: null,
+      activeId: null
+    })
+    return { changed }
+  }
+  const savedRaw = await getBrowserProfile().catch(() => null)
+  let saved = savedRaw && savedRaw.browser === browser ? savedRaw : null
+  if (savedRaw && !saved) {
+    // Left over from another browser: it can never apply here.
+    await clearBrowserProfile().catch((err) => console.warn('[profiles] could not clear the saved profile:', err))
+  }
+  const { supported, profiles } = listProfiles(browser)
+  const d = decideProfileStatus({ supported, profiles, saved, caseInsensitive: CASE_INSENSITIVE })
+  if (d.save) {
+    const next = { browser, id: d.save.id, name: d.save.name }
+    try {
+      await setBrowserProfile(next)
+      saved = next
+    } catch (err) {
+      console.warn('[profiles] could not save the profile:', err)
+    }
+  }
+  const changed = storeActiveProfile(d.activeId ? { browser, id: d.activeId } : null, CASE_INSENSITIVE)
+  console.log(
+    `[profiles] ${reason}: ${browser}, ${profiles.length} profile(s), status=${d.status}, active=${profileLogLabel(d.activeId)}${
+      d.status === 'missing' ? `, saved=${profileLogLabel(saved?.id)} not found` : ''
+    }`
+  )
+  setState({
+    status: d.status,
+    browser,
+    profiles,
+    selectedId: saved?.id ?? null,
+    selectedName: saved?.name || null,
+    activeId: d.activeId
+  })
+  return { changed }
+}
+
+export function resolveProfile(reason: ProfileReason): Promise<{ changed: boolean }> {
+  return withProfileLock(() => decideAndApplyProfile(reason))
+}
+
+// The user's pick, after the switch pipeline has read the new profile's
+// cookies. `profiles` is the fresh list the pick was validated against.
+// Call inside withProfileLock.
+export async function commitProfileChoice(
+  browser: string,
+  profile: BrowserProfile,
+  profiles: BrowserProfile[]
+): Promise<{ changed: boolean }> {
+  await setBrowserProfile({ browser, id: profile.id, name: profile.name })
+  const changed = storeActiveProfile({ browser, id: profile.id }, CASE_INSENSITIVE)
+  console.log(`[profiles] selected ${browser} profile ${profileLogLabel(profile.id)}`)
+  setState({
+    status: profiles.length === 1 ? 'single' : 'chosen',
+    browser,
+    profiles,
+    selectedId: profile.id,
+    selectedName: profile.name || null,
+    activeId: profile.id
+  })
+  return { changed }
+}
+
+// Disconnect. auth.disconnect() has cleared the config already; cleared
+// again here, inside the lock, in case a profile pick that was running
+// wrote its choice after that.
+export function resetProfilesForDisconnect(): Promise<void> {
+  return withProfileLock(async () => {
+    if (!(await getBrowser())) {
+      await clearBrowserProfile().catch((err) => console.warn('[profiles] could not clear the saved profile:', err))
+    }
+    storeActiveProfile(null)
+    setState({
+      status: 'not-connected',
+      browser: null,
+      profiles: [],
+      selectedId: null,
+      selectedName: null,
+      activeId: null
+    })
+  })
+}

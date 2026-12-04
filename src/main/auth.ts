@@ -1,9 +1,10 @@
 import { isAccountKey } from './account-parse'
+import { getActiveProfile, type ProfileSource } from './browser-profiles'
 import { app } from 'electron'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { readFile, writeFile, rename } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { normalizeDefaultTab, type DefaultTab } from './settings-logic'
 import { addAnnounced } from './update-logic'
 
@@ -271,10 +272,74 @@ function resolveFirefoxProfile(profilesDir: string): string | null {
   return best?.path ?? null
 }
 
+// yt-dlp browsers without profiles: Safari has one cookie store, and yt-dlp
+// ignores a profile for Opera (it logs an error and reads the main dir).
+const NO_PROFILES = new Set(['safari', 'opera'])
+function isFirefoxFamily(def: BrowserDef): boolean {
+  return def.id === 'firefox' || def.kind === 'firefox-fork'
+}
+
+// Where the browser's profiles live, for the profile picker; null when the
+// browser has no profiles to choose from.
+export function getProfileSource(id: string): ProfileSource | null {
+  const def = BROWSERS.find((b) => b.id === id)
+  if (!def || !def.profileRoot || NO_PROFILES.has(def.id)) return null
+  if (isFirefoxFamily(def)) {
+    const roots = [{ iniDir: dirname(def.profileRoot), profilesDir: def.profileRoot }]
+    if (isWin && def.id === 'firefox' && LOCALAPPDATA) {
+      // Microsoft Store build: same layout under the package's LocalCache.
+      // yt-dlp searches it too when no profile is given.
+      const store = join(
+        LOCALAPPDATA,
+        'Packages',
+        'Mozilla.Firefox_n80bbvh6b1yt2',
+        'LocalCache',
+        'Roaming',
+        'Mozilla',
+        'Firefox'
+      )
+      roots.push({ iniDir: store, profilesDir: join(store, 'Profiles') })
+    }
+    return { family: 'firefox', roots }
+  }
+  return { family: 'chromium', root: def.profileRoot }
+}
+
+// The --cookies-from-browser spec for one profile:
+//  - Firefox family: firefox:<profile dir> (an absolute path)
+//  - Chromium: <browser>:<user data dir>/<profile dir>. A path rather than
+//    the bare directory name, so yt-dlp reads the same user data dir the
+//    picker listed (its built-in one can differ, e.g. Whale on macOS) and
+//    takes Local State (the cookie key) from the path's parent.
+// null when the id can't belong to this browser.
+function profileSpec(def: BrowserDef, profileId: string): string | null {
+  if (isFirefoxFamily(def)) return isAbsolute(profileId) ? `firefox:${profileId}` : null
+  if (NO_PROFILES.has(def.id) || !def.profileRoot) return null
+  if (/[\\/:\0]/.test(profileId) || profileId === '.' || profileId === '..') return null
+  return `${def.id}:${join(def.profileRoot, profileId)}`
+}
+
 // Maps a stored browser id to the --cookies-from-browser argument for yt-dlp.
-export function ytdlpBrowserArg(id: string): string | null {
+// The single place that builds the spec: every yt-dlp call (daemon, resolve
+// fallback, downloads, login check / cookie dump) goes through it.
+//
+// `profileId`: undefined = the active profile (decided in profiles.ts);
+// null = no profile; a string = that profile (Connect and the profile switch
+// use it before the choice is committed). Without a profile it is the old
+// behaviour: yt-dlp's own pick (the most recently used profile), and for
+// forks the profile whose cookies changed last.
+export function ytdlpBrowserArg(id: string, profileId?: string | null): string | null {
   const def = BROWSERS.find((b) => b.id === id)
   if (!def) return null
+  let pid = profileId
+  if (pid === undefined) {
+    const a = getActiveProfile()
+    pid = a && a.browser === id ? a.id : null
+  }
+  if (pid) {
+    const spec = profileSpec(def, pid)
+    if (spec) return spec
+  }
   if (def.kind === 'native') return def.id
   const profile = resolveFirefoxProfile(def.profileRoot)
   return profile ? `firefox:${profile}` : null
@@ -454,8 +519,18 @@ export interface SelectedAccount {
   lastIndex?: number
 }
 
+// The browser profile picked in Settings → Account (or the only one there
+// is). Belongs to `browser`; ignored and cleared for any other browser.
+// Firefox family: absolute profile dir; Chromium: profile dir name.
+export interface SavedBrowserProfile {
+  browser: string
+  id: string
+  name: string
+}
+
 interface Config {
   browser?: string
+  browserProfile?: SavedBrowserProfile
   selectedAccount?: SelectedAccount
   // Raw stored value; read through normalizeDefaultTab ('search' from
   // older versions becomes 'home').
@@ -548,13 +623,42 @@ export async function getBrowser(): Promise<string | null> {
 }
 
 export async function setBrowser(id: string): Promise<void> {
-  await writeConfig({ ...(await readConfig()), browser: id })
+  const config = { ...(await readConfig()), browser: id }
+  // A profile choice belongs to one browser.
+  if (config.browserProfile && config.browserProfile.browser !== id) delete config.browserProfile
+  await writeConfig(config)
 }
 
 export async function disconnect(): Promise<void> {
   const config = { ...(await readConfig()) }
   delete config.browser
+  delete config.browserProfile
   delete config.selectedAccount
+  await writeConfig(config)
+}
+
+function normalizeBrowserProfile(raw: unknown): SavedBrowserProfile | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  if (typeof r.browser !== 'string' || !r.browser) return null
+  if (typeof r.id !== 'string' || !r.id || r.id.length > 4096) return null
+  return { browser: r.browser, id: r.id, name: typeof r.name === 'string' ? r.name : '' }
+}
+
+export async function getBrowserProfile(): Promise<SavedBrowserProfile | null> {
+  return normalizeBrowserProfile((await readConfig()).browserProfile)
+}
+
+export async function setBrowserProfile(p: SavedBrowserProfile): Promise<void> {
+  const v = normalizeBrowserProfile(p)
+  if (!v) throw new Error('invalid browser profile')
+  await writeConfig({ ...(await readConfig()), browserProfile: v })
+}
+
+export async function clearBrowserProfile(): Promise<void> {
+  const config = { ...(await readConfig()) }
+  if (!('browserProfile' in config)) return
+  delete config.browserProfile
   await writeConfig(config)
 }
 

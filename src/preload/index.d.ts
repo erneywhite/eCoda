@@ -58,6 +58,24 @@ export interface AccountState {
   error: string | null             // ECODA_ERR-coded message on 'error'
 }
 
+// One profile of the connected browser (the cookies eCoda reads).
+export interface BrowserProfile {
+  id: string                // firefox-family: absolute dir path; chromium: dir name
+  name: string              // display label
+  email: string | null      // chromium Google account, if any
+  lastUsed: number | null   // ms epoch (cookie db mtime)
+  isDefault: boolean
+}
+export type ProfileStatus = 'loading' | 'single' | 'chosen' | 'needs-choice' | 'missing' | 'unsupported' | 'not-connected'
+export interface ProfileState {
+  status: ProfileStatus
+  browser: string | null      // browser id (e.g. 'firefox')
+  profiles: BrowserProfile[]
+  selectedId: string | null   // saved choice
+  selectedName: string | null
+  activeId: string | null     // profile yt-dlp currently uses; null = browser default (most recent)
+}
+
 export interface SearchResult {
   id: string
   title: string
@@ -322,6 +340,12 @@ export interface EcodaApi {
     select: (channelId: string) => Promise<{ ok: boolean; error?: string }>
     refresh: () => Promise<AccountState>          // re-discover
     onState: (cb: (s: AccountState) => void) => () => void   // 'account:state' event
+  }
+  profile: {
+    getState: () => Promise<ProfileState>
+    select: (id: string) => Promise<{ ok: boolean; error?: string }>
+    refresh: () => Promise<ProfileState>
+    onState: (cb: (s: ProfileState) => void) => () => void   // 'profile:state' event
   }
   metadata: {
     search: (query: string) => Promise<SearchResult[]>
