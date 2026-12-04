@@ -84,6 +84,33 @@ with tempfile.TemporaryDirectory() as tmp:
     found = [os.path.normcase(os.path.abspath(f)) for f in seen[0]]
     assert found == [os.path.normcase(os.path.join(dirs["aaaa.first"], "cookies.sqlite"))], found
 
+# A profile folder with glob metacharacters in its name (the Firefox profile
+# manager uses the name the user typed): yt-dlp globs the path, so main sends
+# it escaped (globEscapePath in browser-profiles.ts: '[' '*' '?' -> '[x]').
+# The unescaped path finds nothing; the escaped one finds exactly that DB.
+def glob_escape_like_main(path: str) -> str:
+    return "".join(f"[{c}]" if c in "[*?" else c for c in path)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    odd = "eeee.Work [old]" if os.name == "nt" else "eeee.Work [old] *?"
+    d = os.path.join(tmp, "Profiles", odd)
+    os.makedirs(d)
+    open(os.path.join(d, "cookies.sqlite"), "wb").close()
+    # A decoy whose name the unescaped bracket expression would match.
+    decoy = os.path.join(tmp, "Profiles", "eeee.Work o")
+    os.makedirs(decoy)
+    open(os.path.join(decoy, "cookies.sqlite"), "wb").close()
+
+    def dbs_for(spec_path):
+        tup = daemon.parse_browser_spec(f"firefox:{spec_path}")
+        assert tup[1] == spec_path, tup
+        return [os.path.normcase(os.path.abspath(f)) for f in yc._firefox_cookie_dbs([tup[1]])]
+
+    want = [os.path.normcase(os.path.join(d, "cookies.sqlite"))]
+    assert dbs_for(d) != want, "unescaped path unexpectedly matched literally"
+    assert dbs_for(glob_escape_like_main(d)) == want, dbs_for(glob_escape_like_main(d))
+
 # Invalid specs fail cleanly.
 for bad in ("", ":Profile 1", "+KEYRING"):
     try:
@@ -94,7 +121,23 @@ for bad in ("", ":Profile 1", "+KEYRING"):
 
 # Home directory is scrubbed from text bound for the log.
 home = os.path.expanduser("~")
+user = os.path.basename(home.rstrip("\\/"))
 assert home not in daemon.scrub(f"could not find firefox cookies database in '{home}{sep}x'")
+# yt-dlp's own message: ', '.join(map(repr, search_roots)) -> doubled
+# backslashes on Windows.
+p = os.path.join(home, "AppData", "Roaming", "Mozilla", "Firefox", "Profiles", "abcd.default")
+msg = f"could not find firefox cookies database in {p!r}"
+out = daemon.scrub(msg)
+assert user not in out, out
+assert out.startswith("could not find firefox cookies database in '~"), out
+# Forward-slash and quoted forms.
+for form in (home.replace("\\", "/"), '"' + home + '"', repr(home)):
+    assert user not in daemon.scrub(f"x {form} y"), form
+# Synthetic Windows home, independent of the machine running the test.
+pat = daemon._home_pattern("C:\\Users\\Someone")
+assert pat.sub("~", repr("C:\\Users\\Someone\\AppData\\x")) == "'~\\\\AppData\\\\x'"
+assert pat.sub("~", "C:/Users/Someone/x") == "~/x"
+assert daemon._home_pattern("") is None
 assert daemon.scrub("no paths here") == "no paths here"
 
 print("ok")

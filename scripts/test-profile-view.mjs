@@ -71,6 +71,8 @@ function view(s, browser = 'Firefox') {
   assert.equal(vm.selectedId, null)
   assert.equal(vm.list.length, 2)
   assert.deepEqual(vm.notes, [{ key: 'profile.needsChoice', vars: { browser: 'Firefox' } }])
+  assert.equal(vm.showAuto, true)
+  assert.equal(view(st()).showAuto, false)
 }
 {
   // missing: warning naming the lost profile, list to pick from
@@ -80,10 +82,13 @@ function view(s, browser = 'Firefox') {
   assert.equal(vm.selectedId, null)
   assert.equal(vm.list.length, 2)
   assert.deepEqual(vm.notes, [{ key: 'profile.missing', vars: { name: 'Gone', browser: 'Firefox' } }])
-  // never silent, even with nothing left to pick
+  // the note already says where cookies come from: no second auto line
+  assert.equal(vm.showAuto, false)
+  // never silent, even with nothing left to pick (and no "pick from the list")
   const empty = view(st({ status: 'missing', profiles: [], selectedId: 'x', selectedName: null, activeId: null }))
   assert.equal(empty.mode, 'block')
-  assert.equal(empty.notes[0].key, 'profile.missing')
+  assert.equal(empty.notes[0].key, 'profile.missingNone')
+  assert.equal(empty.showAuto, false)
   assert.equal(empty.notes[0].vars.name, '?')
   // one profile left: still shown as a list so it can be picked
   assert.equal(view(st({ status: 'missing', profiles: [P2], selectedId: 'x', activeId: null })).list.length, 1)
@@ -119,6 +124,13 @@ function view(s, browser = 'Firefox') {
   assert.equal(profileChooserTrigger('chosen', miss, true), null)
   assert.equal(profileChooserTrigger('missing', miss, false), null)
   assert.equal(profileChooserTrigger(null, st({ status: 'needs-choice', profiles: [] }), false), null)
+  // missing with no profile left still opens once (text + Later only)
+  const missNone = st({ status: 'missing', profiles: [], selectedId: 'dir-gone', activeId: null })
+  assert.equal(profileChooserTrigger('chosen', missNone, false), 'missing')
+  assert.equal(profileChooserTrigger(null, missNone, false), 'missing')
+  assert.equal(profileChooserTrigger('chosen', missNone, true), null)
+  assert.equal(profileChoiceSettled(missNone), false)
+  assert.equal(profileChoiceSettled(st({ status: 'needs-choice', profiles: [] })), true)
   assert.equal(profileChooserTrigger(null, st(), false), null)
   assert.equal(profileChooserTrigger(null, st({ status: 'single', profiles: [P1] }), false), null)
 
@@ -163,6 +175,7 @@ function view(s, browser = 'Firefox') {
 // ---- i18n ----
 {
   assert.ok(seenKeys.has('profile.missing'))
+  assert.ok(seenKeys.has('profile.missingNone'))
   assert.ok(seenKeys.has('profile.needsChoice'))
   const keys = [
     ...seenKeys,
@@ -179,7 +192,8 @@ function view(s, browser = 'Firefox') {
     'profile.selectRetry',
     'profile.chooser.title',
     'profile.chooser.body',
-    'profile.chooser.missingBody'
+    'profile.chooser.missingBody',
+    'profile.chooser.missingNoneBody'
   ]
   for (const k of keys) {
     assert.notEqual(translate('ru', k), k, `ru missing ${k}`)

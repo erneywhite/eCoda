@@ -522,4 +522,24 @@ function restoreLogs() {
   assert.equal(getActiveAuthUser(), 0)
 }
 
+// The saved profile's folder came back (or the fallback while it is
+// missing): keepSelection leaves the saved account, which is then
+// re-matched by channel id at its index without asking.
+{
+  reset({ accounts: [CH[0], CH[1]], selected: { channelId: CH[1], name: 'B', handle: null, lastIndex: 1 } })
+  await acc.resolveActiveAccount('refresh')
+  assert.equal(getActiveAuthUser(), 1)
+  await acc.clearAccountsForProfileSwitch({ keepSelection: true })
+  assert.equal(h.selected.channelId, CH[1])
+  assert.equal(getActiveAuthUser(), 0)
+  let s = acc.getAccountState()
+  assert.equal(s.status, 'loading')
+  assert.equal(s.selectedChannelId, CH[1])
+  await acc.resolveActiveAccount('profile')
+  s = acc.getAccountState()
+  assert.equal(s.status, 'ok')
+  assert.equal(s.selectedChannelId, CH[1])
+  assert.equal(getActiveAuthUser(), 1)
+}
+
 console.log('accounts-flow: all tests passed')

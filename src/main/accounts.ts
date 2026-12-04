@@ -403,24 +403,35 @@ export async function resolveActiveAccount(
 // clears the choice in the commit queue (so a select already writing
 // finishes first and is then cleared) and goes back to the default index
 // until resolveActiveAccount('profile') runs on the new cookies.
-export async function clearAccountsForProfileSwitch(): Promise<void> {
+//
+// `keepSelection`: the saved PROFILE choice did not change (its folder went
+// missing and came back, or the fallback while it is missing), so the saved
+// account still belongs to it; resolveActiveAccount('profile') re-matches
+// it by channel id instead of asking the user again.
+export async function clearAccountsForProfileSwitch(opts: { keepSelection?: boolean } = {}): Promise<void> {
   generation++
   discoveryInflight = null
   await exclusive(async () => {
-    try {
-      await clearSelectedAccount()
-    } catch (err) {
-      console.warn('[accounts] could not clear the saved account:', err)
+    if (!opts.keepSelection) {
+      try {
+        await clearSelectedAccount()
+      } catch (err) {
+        console.warn('[accounts] could not clear the saved account:', err)
+      }
     }
     partialListFresh = false
     applyIndex(0)
-    setState({
-      status: 'loading',
-      accounts: [],
-      selectedChannelId: null,
-      selectedName: null,
-      error: null
-    })
+    setState(
+      opts.keepSelection
+        ? { status: 'loading', accounts: [], error: null }
+        : {
+            status: 'loading',
+            accounts: [],
+            selectedChannelId: null,
+            selectedName: null,
+            error: null
+          }
+    )
   })
 }
 

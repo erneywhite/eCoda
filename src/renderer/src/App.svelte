@@ -3142,7 +3142,12 @@
   let missingChooserShown = false
   const acctView = $derived(accountView(accountState, browserName(connectedBrowser)))
 
+  // Bumped on every account:state push; selectProfile uses it to tell
+  // whether main reported anything while its call was running.
+  let accountStatePushes = 0
+
   function applyAccountState(s: AccountState): void {
+    accountStatePushes++
     const trigger = chooserTrigger(accountSettled, s, missingChooserShown)
     accountSettled = settledStatus(accountSettled, s)
     accountState = s
@@ -3233,11 +3238,14 @@
     // The profile list is re-read by the same button (a profile created or
     // removed in the browser since launch). Its failure is not worth a
     // toast: the account refresh below reports the real problem, if any.
-    const profiles =
-      profileState && profileState.status !== 'unsupported' && profileState.status !== 'not-connected'
-        ? window.api.profile.refresh().catch((err) => console.warn('[profile] refresh failed:', err))
-        : null
     try {
+      // Profiles first: a refresh that moves the session to another profile
+      // re-reads the cookies and re-discovers the accounts itself, and an
+      // account discovery running alongside would work on the cookies being
+      // replaced. (main also queues account:refresh behind a profile switch.)
+      if (profileState && profileState.status !== 'unsupported' && profileState.status !== 'not-connected') {
+        await window.api.profile.refresh().catch((err) => console.warn('[profile] refresh failed:', err))
+      }
       // The result is not applied here: main pushes every state change on
       // account:state, in order, and a returned snapshot could be older than
       // a push from a select that finished meanwhile.
@@ -3245,7 +3253,6 @@
     } catch (err) {
       showToast(errText(presentError(err, 'account')))
     } finally {
-      await profiles
       accountRefreshing = false
     }
   }
@@ -3334,9 +3341,13 @@
     // The new profile gets its own account discovery. Forget the settled
     // account status, so a needs-choice there opens the account step even
     // when the old profile was already waiting for a choice.
+    const prevSettled = accountSettled
+    const pushesBefore = accountStatePushes
     accountSettled = null
+    let ok = false
     try {
       const res = await window.api.profile.select(p.id)
+      ok = res.ok
       if (res.ok) {
         closeProfileChooser()
       } else {
@@ -3346,6 +3357,11 @@
       showToast(profileSwitchFailText(err))
     } finally {
       profileBusyId = null
+      // Nothing switched: the old profile's account status still holds, so
+      // a routine push later (loading -> needs-choice) is not a new entry
+      // and does not reopen a chooser the user already dismissed. Unless
+      // main reported account state meanwhile: that one is the truth now.
+      if (!ok && accountStatePushes === pushesBefore) accountSettled = prevSettled
     }
   }
 
@@ -3401,6 +3417,11 @@
     accountChooser = null
     profilePending = null
     profileChooser = null
+    // Reset here as well, not only on main's 'not-connected' push: the next
+    // Connect must prompt again for needs-choice / missing.
+    profileState = null
+    profileSettled = null
+    missingProfileShown = false
     homeSections = null
     searchResults = []
     searched = false
@@ -6431,11 +6452,11 @@
                     <div class="acct-notes prof-notes">
                       {#if pv.current}
                         <p class="acct-note">{profileLabel(pv.current)}</p>
-                      {:else}
+                      {:else if pv.showAuto}
                         <p class="acct-note">{t('settings.profile.auto')}</p>
                       {/if}
                       {#each pv.notes as n (n.key)}
-                        <p class="acct-note" class:warn={n.key === 'profile.missing'} role="status">
+                        <p class="acct-note" class:warn={n.key.startsWith('profile.missing')} role="status">
                           {t(n.key, n.vars)}
                         </p>
                       {/each}
@@ -7657,15 +7678,21 @@
           {t('profile.chooser.title', { browser: profBrowser })}
         </h3>
         <div class="confirm-message">
-          {profileChooser === 'missing'
-            ? t('profile.chooser.missingBody', { name: profileState.selectedName ?? '?' })
-            : t('profile.chooser.body', { browser: profBrowser })}
+          {#if profileChooser === 'missing' && profileState.profiles.length === 0}
+            {t('profile.chooser.missingNoneBody', { name: profileState.selectedName ?? '?', browser: profBrowser })}
+          {:else if profileChooser === 'missing'}
+            {t('profile.chooser.missingBody', { name: profileState.selectedName ?? '?' })}
+          {:else}
+            {t('profile.chooser.body', { browser: profBrowser })}
+          {/if}
         </div>
-        <div class="acct-chooser-list">
-          {#each profileState.profiles as p (p.id)}
-            {@render profileRow(p, profView.selectedId)}
-          {/each}
-        </div>
+        {#if profileState.profiles.length > 0}
+          <div class="acct-chooser-list">
+            {#each profileState.profiles as p (p.id)}
+              {@render profileRow(p, profView.selectedId)}
+            {/each}
+          </div>
+        {/if}
         <div class="confirm-actions">
           <button class="confirm-btn cancel" onclick={closeProfileChooser}>
             {t('account.chooser.later')}

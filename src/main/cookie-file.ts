@@ -8,7 +8,8 @@
 // YouTube/Google lines are kept in the real file, and the scratch file is
 // deleted right away.
 
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 
 export const NETSCAPE_HEADER = '# Netscape HTTP Cookie File\n'
 
@@ -118,6 +119,40 @@ export function sanitizeCookieFile(path: string): number {
   const { text, dropped } = filterCookieText(readFileSync(path, 'utf-8'))
   if (dropped > 0) writeCookieFileAtomic(path, text)
   return dropped
+}
+
+// A scratch name for one browser dump. Each read gets its own file: two
+// reads can overlap (a session refresh still running when a profile switch
+// starts), and with one shared name one read's header write or cleanup
+// truncated or deleted the other's dump.
+let dumpCounter = 0
+export function scratchDumpPath(path: string): string {
+  dumpCounter = (dumpCounter + 1) % 1_000_000
+  return `${path}.${process.pid}.${dumpCounter}.dump`
+}
+
+// Dumps left by a crash or a kill mid-read hold the whole browser jar;
+// removed at startup. Also covers the old single `<path>.dump` name.
+export function removeStaleCookieDumps(path: string): number {
+  const dir = dirname(path)
+  const prefix = `${basename(path)}.`
+  let removed = 0
+  let names: string[]
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return 0
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith('.dump')) continue
+    try {
+      rmSync(join(dir, name), { force: true })
+      removed++
+    } catch {
+      // still open somewhere; the next start tries again
+    }
+  }
+  return removed
 }
 
 export function deleteCookieFile(path: string): void {

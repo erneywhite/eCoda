@@ -289,7 +289,9 @@ export function profileLogLabel(id: string | null | undefined): string {
 export function describeBrowserSpec(spec: string): string {
   const colon = spec.indexOf(':')
   if (colon < 0) return spec
-  return `${spec.slice(0, colon)}:${profileLogLabel(spec.slice(colon + 1))}`
+  // Glob-escaped Firefox paths (globEscapePath) shown as the plain name.
+  const profile = spec.slice(colon + 1).replace(/\[([[*?])\]/g, '$1')
+  return `${spec.slice(0, colon)}:${profileLogLabel(profile)}`
 }
 
 // ---------------------------------------------------------------------------
@@ -365,8 +367,24 @@ export function storeActiveProfile(
 
 // Replaces the home directory (it carries the OS user name) with ~ in text
 // bound for the log: yt-dlp names the profile path in its cookie errors.
-export function scrubHome(text: string, home: string): string {
-  if (!home || home.length < 3) return text
-  const esc = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return text.replace(new RegExp(esc, process.platform === 'linux' ? 'g' : 'gi'), '~')
+// Separators match one or more slashes or backslashes, so the other forms
+// yt-dlp prints are covered too: repr() of a Windows path doubles every
+// backslash (its "could not find firefox cookies database in '…'" message),
+// and a path can come with forward slashes.
+export function scrubHome(text: string, home: string, platform: string = process.platform): string {
+  const parts = (home || '').split(/[\\/]+/).filter((p) => p !== '')
+  if (parts.length === 0 || parts.join('').length < 3) return text
+  const esc = parts.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  // A leading separator (POSIX root, UNC) is part of the match as well.
+  const lead = /^[\\/]/.test(home) ? '[\\\\/]+' : ''
+  const re = new RegExp(lead + esc.join('[\\\\/]+'), platform === 'linux' ? 'g' : 'gi')
+  return text.replace(re, '~')
+}
+
+// glob.escape for a Firefox profile path: yt-dlp builds glob patterns from
+// it (cookies.py _firefox_cookie_dbs), so a folder named e.g. 'Work [old]'
+// or 'Test?' matched nothing. A bracketed metacharacter matches itself
+// literally, and the value still looks like a path to yt-dlp's _is_path.
+export function globEscapePath(path: string): string {
+  return path.replace(/[[*?]/g, '[$&]')
 }

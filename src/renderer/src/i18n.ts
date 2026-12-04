@@ -227,6 +227,8 @@ const RU: Strings = {
   'profile.lastUsed.date': 'последний раз: {date}',
   'profile.needsChoice': 'В {browser} несколько профилей. Выбери, из какого eCoda будет брать вход в YouTube.',
   'profile.missing': 'Профиль {name} не найден, eCoda берёт куки из последнего открытого профиля. Выбери профиль из списка.',
+  'profile.missingNone':
+    'Профиль {name} не найден, и других профилей с куки в {browser} нет. Открой {browser}, войди в YouTube и нажми «Обновить список».',
   'profile.switching': 'Переключаю профиль…',
   'profile.selectFailed': 'Не получилось переключить профиль',
   'profile.selectRetry': 'попробуй ещё раз или нажми «Обновить список».',
@@ -235,6 +237,8 @@ const RU: Strings = {
     'В {browser} несколько профилей, и в каждом может быть свой аккаунт YouTube. eCoda будет брать вход из того, который выберешь. Поменять можно потом в настройках, в разделе «Аккаунт».',
   'profile.chooser.missingBody':
     'Профиль {name} не найден, eCoda берёт куки из последнего открытого профиля. Выбери, какой профиль использовать.',
+  'profile.chooser.missingNoneBody':
+    'Профиль {name} не найден, и других профилей с куки в {browser} нет. Открой {browser}, войди в YouTube, потом в настройках, в разделе «Аккаунт», нажми «Обновить список».',
   'settings.lang.title': 'Язык',
   'settings.lang.hint': 'Интерфейс и тексты ошибок. Плейлисты с YouTube приходят на языке YouTube.',
   'settings.startTab.title': 'Вкладка при запуске',
@@ -612,6 +616,8 @@ const EN: Strings = {
   'profile.lastUsed.date': 'last used {date}',
   'profile.needsChoice': '{browser} has several profiles. Pick the one eCoda should take the YouTube sign-in from.',
   'profile.missing': 'Profile {name} was not found, so eCoda takes cookies from the most recently opened profile. Pick a profile from the list.',
+  'profile.missingNone':
+    'Profile {name} was not found, and {browser} has no other profile with cookies. Open {browser}, sign in to YouTube and press "Refresh list".',
   'profile.switching': 'Switching profile…',
   'profile.selectFailed': "Couldn't switch the profile",
   'profile.selectRetry': 'try again or press "Refresh list".',
@@ -620,6 +626,8 @@ const EN: Strings = {
     '{browser} has several profiles, and each can be signed in to its own YouTube account. eCoda will take the sign-in from the one you pick. You can change it later in Settings → Account.',
   'profile.chooser.missingBody':
     'Profile {name} was not found, so eCoda takes cookies from the most recently opened profile. Pick the profile to use.',
+  'profile.chooser.missingNoneBody':
+    'Profile {name} was not found, and {browser} has no other profile with cookies. Open {browser}, sign in to YouTube, then press "Refresh list" in Settings → Account.',
   'settings.lang.title': 'Language',
   'settings.lang.hint': 'Interface and error messages. YouTube lists use YouTube’s language.',
   'settings.startTab.title': 'Start tab',

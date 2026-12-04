@@ -46,6 +46,9 @@ export interface ProfileViewModel {
   list: BrowserProfile[]
   // Row marked aria-pressed: the saved choice, when it is in the list.
   selectedId: string | null
+  // «Cookies come from the most recently opened profile» line: no known
+  // current profile, and no 'missing' note already saying the same.
+  showAuto: boolean
   notes: ProfileNote[]
   // An enumeration or a switch is running in main.
   busy: boolean
@@ -62,6 +65,7 @@ export function profileView(s: ProfileState | null, browser: string): ProfileVie
     current: null,
     list: [],
     selectedId: null,
+    showAuto: false,
     notes: [],
     busy: false
   }
@@ -74,8 +78,12 @@ export function profileView(s: ProfileState | null, browser: string): ProfileVie
 
   if (s.status === 'missing') {
     // Never silent: the warning shows even when no profile is left to pick.
+    // The note already says where the cookies come from (no auto line).
     vm.mode = 'block'
-    vm.notes.push({ key: 'profile.missing', vars: { name: s.selectedName ?? '?', browser } })
+    vm.notes.push({
+      key: profiles.length > 0 ? 'profile.missing' : 'profile.missingNone',
+      vars: { name: s.selectedName ?? '?', browser }
+    })
     vm.list = profiles
     return vm
   }
@@ -87,6 +95,7 @@ export function profileView(s: ProfileState | null, browser: string): ProfileVie
   }
   vm.mode = 'block'
   vm.list = profiles
+  vm.showAuto = vm.current === null
   if (s.status === 'needs-choice') {
     vm.notes.push({ key: 'profile.needsChoice', vars: { browser } })
   }
@@ -100,14 +109,15 @@ export function settledProfileStatus(prev: ProfileStatus | null, s: ProfileState
 }
 
 // Whether the profile step of the chooser should open for this update.
-// needs-choice opens on every entry into it; missing once per app run.
+// needs-choice opens on every entry into it; missing once per app run,
+// also with no profile left to pick (then the dialog only explains it):
+// a missing profile is never silent, and Settings may never be opened.
 export function profileChooserTrigger(
   prevSettled: ProfileStatus | null,
   s: ProfileState,
   missingShown: boolean
 ): 'needs-choice' | 'missing' | null {
-  if (s.profiles.length === 0) return null
-  if (s.status === 'needs-choice' && prevSettled !== 'needs-choice') return 'needs-choice'
+  if (s.status === 'needs-choice' && s.profiles.length > 0 && prevSettled !== 'needs-choice') return 'needs-choice'
   if (s.status === 'missing' && prevSettled !== 'missing' && !missingShown) return 'missing'
   return null
 }
@@ -119,7 +129,7 @@ export function profileChoiceSettled(s: ProfileState): boolean {
     s.status === 'chosen' ||
     s.status === 'unsupported' ||
     s.status === 'not-connected' ||
-    s.profiles.length === 0
+    (s.profiles.length === 0 && s.status !== 'missing')
   )
 }
 

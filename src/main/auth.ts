@@ -1,5 +1,5 @@
 import { isAccountKey } from './account-parse'
-import { getActiveProfile, type ProfileSource } from './browser-profiles'
+import { getActiveProfile, globEscapePath, type ProfileSource } from './browser-profiles'
 import { app } from 'electron'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { readFile, writeFile, rename } from 'node:fs/promises'
@@ -313,7 +313,8 @@ export function getProfileSource(id: string): ProfileSource | null {
 //    takes Local State (the cookie key) from the path's parent.
 // null when the id can't belong to this browser.
 function profileSpec(def: BrowserDef, profileId: string): string | null {
-  if (isFirefoxFamily(def)) return isAbsolute(profileId) ? `firefox:${profileId}` : null
+  // Glob-escaped: yt-dlp turns a Firefox profile path into glob patterns.
+  if (isFirefoxFamily(def)) return isAbsolute(profileId) ? `firefox:${globEscapePath(profileId)}` : null
   if (NO_PROFILES.has(def.id) || !def.profileRoot) return null
   if (/[\\/:\0]/.test(profileId) || profileId === '.' || profileId === '..') return null
   return `${def.id}:${join(def.profileRoot, profileId)}`
@@ -342,7 +343,7 @@ export function ytdlpBrowserArg(id: string, profileId?: string | null): string |
   }
   if (def.kind === 'native') return def.id
   const profile = resolveFirefoxProfile(def.profileRoot)
-  return profile ? `firefox:${profile}` : null
+  return profile ? `firefox:${globEscapePath(profile)}` : null
 }
 
 // Whether eCoda may read the browser's profile directory. macOS-only

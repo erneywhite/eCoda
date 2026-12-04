@@ -6,7 +6,7 @@ import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { describeBrowserSpec, scrubHome } from './browser-profiles'
 import { getCookiesFilePath } from './auth'
-import { NETSCAPE_HEADER, promoteCookieDump } from './cookie-file'
+import { NETSCAPE_HEADER, promoteCookieDump, scratchDumpPath } from './cookie-file'
 import { YtdlpDaemon, YtdlpDaemonPool } from './ytdlp-daemon'
 import { getActiveAuthUser } from './auth-user'
 import {
@@ -435,7 +435,7 @@ export async function checkBrowserLogin(
   // --cookies-from-browser, and stale rotated cookies in it would fail auth.
   // The real file is replaced only on success, so a failed read (browser
   // DB locked, decryption error) keeps the last working session.
-  const dumpFile = `${cookieFile}.dump`
+  const dumpFile = scratchDumpPath(cookieFile)
   try {
     writeFileSync(dumpFile, NETSCAPE_HEADER, { encoding: 'utf-8', mode: 0o600 })
   } catch (err) {

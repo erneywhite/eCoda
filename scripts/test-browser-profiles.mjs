@@ -16,6 +16,7 @@ import {
   enumerateFirefoxProfiles,
   firefoxFolderLabel,
   getActiveProfile,
+  globEscapePath,
   isChromiumProfileDir,
   nodeProfileFs,
   parseIni,
@@ -266,6 +267,20 @@ try {
     assert.equal(describeBrowserSpec(`chrome:${join(tmp, 'User Data', 'Profile 2')}`), 'chrome:Profile 2')
     assert.equal(scrubHome('in C:\\Users\\Someone\\x and c:\\users\\someone\\y', 'C:\\Users\\Someone').includes('omeone'), process.platform === 'linux')
     assert.equal(scrubHome('nothing', ''), 'nothing')
+    // yt-dlp's Firefox error uses repr() of the path: doubled backslashes.
+    const win = 'C:\\Users\\Someone'
+    const reprMsg = "could not find firefox cookies database in 'C:\\\\Users\\\\Someone\\\\AppData\\\\Roaming\\\\x'"
+    assert.equal(scrubHome(reprMsg, win, 'win32'), "could not find firefox cookies database in '~\\\\AppData\\\\Roaming\\\\x'")
+    assert.equal(scrubHome('"C:/Users/someone/AppData" and c:\\users\\SOMEONE', win, 'win32'), '"~/AppData" and ~')
+    assert.equal(scrubHome("in '/home/someone/.mozilla' and //home//someone/x", '/home/someone', 'linux'), "in '~/.mozilla' and ~/x")
+    assert.equal(scrubHome('/Home/Someone/x', '/home/someone', 'linux'), '/Home/Someone/x')
+    assert.equal(scrubHome('/Users/Someone/x', '/Users/someone', 'darwin'), '~/x')
+    assert.equal(scrubHome('x', '\\'), 'x')
+    // Glob-escaped Firefox paths for yt-dlp, shown plain in logs.
+    assert.equal(globEscapePath('C:\\P\\eeee.Work [old]'), 'C:\\P\\eeee.Work [[]old]')
+    assert.equal(globEscapePath('/p/a*b?c'), '/p/a[*]b[?]c')
+    assert.equal(globEscapePath('/p/plain.default'), '/p/plain.default')
+    assert.equal(describeBrowserSpec(`firefox:${globEscapePath(join(tmp, 'eeee.Work [old] *'))}`), 'firefox:eeee.Work [old] *')
   }
 
   // ---- Active profile holder
@@ -332,6 +347,18 @@ try {
     assert.equal(r.changed, true)
     assert.equal(h.saved.id, two.id)
 
+    // The fallback's cookies could not be read: the session keeps the
+    // profile it came from; status and list stay as decided.
+    const prevActive = { browser: 'firefox', id: two.id }
+    await pr.withProfileLock(async () => pr.restoreActiveProfile(prevActive))
+    s = pr.getProfileState()
+    assert.equal(s.status, 'missing')
+    assert.equal(s.activeId, two.id)
+    assert.deepEqual(ap.getActiveProfile(), prevActive)
+    await pr.withProfileLock(async () => pr.restoreActiveProfile(null))
+    assert.equal(pr.getProfileState().activeId, null)
+    assert.equal(ap.getActiveProfile(), null)
+
     // A saved choice for another browser is dropped.
     h.saved = { browser: 'chrome', id: 'Profile 1', name: 'x' }
     await pr.resolveProfile('connect')
@@ -358,6 +385,29 @@ try {
     h.saved = { browser: 'firefox', id: 'late write', name: '' }
     await pr.resetProfilesForDisconnect()
     assert.equal(pr.getProfileState().status, 'not-connected')
+    assert.equal(h.saved, null)
+
+    // Disconnect while a switch holds the lock: the forced reset does not
+    // wait, and the locked reset queued behind the switch clears its late
+    // write.
+    h.browser = 'firefox'
+    await pr.resolveProfile('connect')
+    let releaseSwitch
+    const switchRun = pr.withProfileLock(
+      () =>
+        new Promise((res) => {
+          releaseSwitch = res
+        })
+    )
+    h.browser = null
+    const locked = pr.resetProfilesForDisconnect()
+    await pr.forceProfilesDisconnected()
+    assert.equal(pr.getProfileState().status, 'not-connected')
+    assert.equal(ap.getActiveProfile(), null)
+    h.saved = { browser: 'firefox', id: 'late write', name: '' }
+    releaseSwitch()
+    await switchRun
+    await locked
     assert.equal(h.saved, null)
 
     // Every state push is a copy.

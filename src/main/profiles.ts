@@ -185,22 +185,46 @@ export async function commitProfileChoice(
   return { changed }
 }
 
+// Puts back the profile yt-dlp read before a decision, when the profile the
+// decision picked could not be read: the active profile must always be one
+// whose cookies the session holds. The rest of the state (status, list,
+// saved choice) stays as decided, so a 'missing' warning still shows.
+// Call inside withProfileLock.
+export function restoreActiveProfile(prev: { browser: string; id: string } | null): void {
+  storeActiveProfile(prev, CASE_INSENSITIVE)
+  const activeId = prev && prev.browser === state.browser ? prev.id : null
+  if (!sameProfile(activeId, state.activeId)) {
+    console.log(`[profiles] kept reading ${profileLogLabel(activeId)}`)
+    setState({ ...state, activeId })
+  }
+}
+
+async function applyDisconnected(): Promise<void> {
+  if (!(await getBrowser())) {
+    await clearBrowserProfile().catch((err) => console.warn('[profiles] could not clear the saved profile:', err))
+  }
+  storeActiveProfile(null)
+  setState({
+    status: 'not-connected',
+    browser: null,
+    profiles: [],
+    selectedId: null,
+    selectedName: null,
+    activeId: null
+  })
+}
+
 // Disconnect. auth.disconnect() has cleared the config already; cleared
 // again here, inside the lock, in case a profile pick that was running
 // wrote its choice after that.
 export function resetProfilesForDisconnect(): Promise<void> {
-  return withProfileLock(async () => {
-    if (!(await getBrowser())) {
-      await clearBrowserProfile().catch((err) => console.warn('[profiles] could not clear the saved profile:', err))
-    }
-    storeActiveProfile(null)
-    setState({
-      status: 'not-connected',
-      browser: null,
-      profiles: [],
-      selectedId: null,
-      selectedName: null,
-      activeId: null
-    })
-  })
+  return withProfileLock(applyDisconnected)
+}
+
+// Same reset without waiting for the lock, for a Disconnect that must not
+// hang behind a profile switch (a cookie read plus account discovery). The
+// locked reset queued by resetProfilesForDisconnect still runs after the
+// switch and clears whatever it wrote late.
+export function forceProfilesDisconnected(): Promise<void> {
+  return applyDisconnected()
 }

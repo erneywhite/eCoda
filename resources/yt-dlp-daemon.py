@@ -65,7 +65,20 @@ def _load_patch_and_apply() -> bool:
 PATCH_OK = _load_patch_and_apply()
 
 
-_HOME = os.path.expanduser("~")
+def _home_pattern(home: str):
+    """Regex for the home directory in any form yt-dlp prints it: separators
+    match one or more slashes or backslashes, because its "could not find
+    firefox cookies database in ..." message uses repr() of the path, which
+    doubles every Windows backslash."""
+    parts = [p for p in re.split(r"[\\/]+", home or "") if p]
+    if not parts or len("".join(parts)) < 3:
+        return None
+    lead = r"[\\/]+" if re.match(r"[\\/]", home) else ""
+    flags = re.IGNORECASE if os.name == "nt" or sys.platform == "darwin" else 0
+    return re.compile(lead + r"[\\/]+".join(re.escape(p) for p in parts), flags)
+
+
+_HOME_RE = _home_pattern(os.path.expanduser("~"))
 
 
 def scrub(text) -> str:
@@ -73,9 +86,8 @@ def scrub(text) -> str:
     text that goes to main.log or the renderer: yt-dlp names the profile
     path in its cookie errors."""
     text = str(text)
-    if _HOME and _HOME not in ("~", os.sep):
-        flags = re.IGNORECASE if os.name == "nt" else 0
-        text = re.sub(re.escape(_HOME), "~", text, flags=flags)
+    if _HOME_RE is not None:
+        text = _HOME_RE.sub("~", text)
     return text
 
 

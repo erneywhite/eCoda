@@ -11,7 +11,9 @@ import {
   parseNetscapeLine,
   promoteCookieDump,
   readYouTubeCookies,
-  sanitizeCookieFile
+  removeStaleCookieDumps,
+  sanitizeCookieFile,
+  scratchDumpPath
 } from '../src/main/cookie-file.ts'
 
 // Domain matching: exact host or subdomain only.
@@ -74,6 +76,20 @@ writeFileSync(real, dump)
 assert.equal(sanitizeCookieFile(real), 3)
 assert.ok(!readFileSync(real, 'utf-8').includes('SECRET'))
 assert.equal(sanitizeCookieFile(real), 0)
+
+// Scratch dumps: a distinct name per read, all removable at startup.
+const d1 = scratchDumpPath(real)
+const d2 = scratchDumpPath(real)
+assert.notEqual(d1, d2)
+assert.ok(d1.startsWith(`${real}.`) && d1.endsWith('.dump'))
+writeFileSync(d1, dump)
+writeFileSync(d2, dump)
+writeFileSync(`${real}.dump`, dump) // name used before per-read scratch files
+writeFileSync(join(dir, 'unrelated.dump'), 'x')
+assert.equal(removeStaleCookieDumps(real), 3)
+assert.equal(existsSync(d1) || existsSync(d2) || existsSync(`${real}.dump`), false)
+assert.equal(existsSync(join(dir, 'unrelated.dump')), true)
+assert.equal(existsSync(real), true)
 
 // Deleting.
 deleteCookieFile(real)
