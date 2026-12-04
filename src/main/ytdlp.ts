@@ -223,9 +223,11 @@ function extractVideoId(input: string): string | null {
 // yt-dlp reads the YouTube login cookies from — that authenticated session
 // unlocks Premium quality and gets past YouTube's bot check.
 //
-// extractor-args player_client=web_music,web tells yt-dlp to try the YT
+// extractor-args player_client=web_music,mweb tells yt-dlp to try the YT
 // Music client first (sees Music-specific availability), then fall back
-// to standard web. Some tracks are only resolvable via the music client.
+// to mobile web. Some tracks are only resolvable via the music client; mweb
+// keeps working when YouTube demands a PO token from web_music (see the
+// comment in resources/yt-dlp-daemon.py).
 //
 // A failed resolve is the typical symptom of YouTube breaking yt-dlp, so it
 // also nudges the updater to look for a fresh release.
@@ -281,7 +283,7 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
     '--no-playlist',
     '--no-warnings',
     '--extractor-args',
-    'youtube:player_client=web_music,web',
+    'youtube:player_client=web_music,mweb',
     '--cookies-from-browser',
     browser,
     // yt-dlp 2026.x no longer auto-discovers JS runtimes on PATH on

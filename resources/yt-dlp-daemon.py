@@ -65,11 +65,14 @@ _BASE_OPTS = {
     "quiet": True,
     "no_warnings": True,
     "logger": _QuietLogger(),
-    # YT Music client first, plain web as fallback — matches resolveAudio
+    # YT Music client first, mobile web as fallback — matches resolveAudio
     # in ytdlp.ts. Some Premium / region-fenced tracks come back "Video
     # unavailable" under the default web client but resolve cleanly via
-    # web_music.
-    "extractor_args": {"youtube": {"player_client": ["web_music", "web"]}},
+    # web_music. At times YouTube stops treating the session as Premium for
+    # web_music / web / tv and demands a PO token, so every format is
+    # skipped ("Requested format is not available"); mweb kept returning the
+    # full-quality formats with the same cookies during those windows.
+    "extractor_args": {"youtube": {"player_client": ["web_music", "mweb"]}},
 }
 
 # YoutubeDL instances are expensive to construct (loading 1864 extractors,

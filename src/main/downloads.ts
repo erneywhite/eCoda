@@ -657,13 +657,13 @@ export async function downloadOne(
         // catches every percentage tick. --progress is the default, so no
         // need to add it; we just removed the old --no-progress.
         '--newline',
-        // YT Music client first, plain web as fallback — same reason as
+        // YT Music client first, mobile web as fallback — same reason as
         // resolveAudio in ytdlp.ts. Some Premium / region-fenced tracks
         // come back "Video unavailable" under the default web client but
         // resolve cleanly via web_music. Using the music.youtube.com
         // host also nudges the extractor toward the Music code paths.
         '--extractor-args',
-        'youtube:player_client=web_music,web',
+        'youtube:player_client=web_music,mweb',
         '--cookies-from-browser',
         browser,
         // Explicit JS runtime — yt-dlp 2026.x on macOS no longer
