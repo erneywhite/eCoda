@@ -48,7 +48,10 @@ try {
 }
 
 // tar (bsdtar) ships with Windows 10+ and macOS and extracts .zip archives.
-await run('tar', ['-xf', zipPath, '-C', tmp])
+// On Windows use the system one by full path: Git Bash's GNU tar can come
+// first on PATH, and it reads the `C:` in `-C C:\...` as a remote host.
+const tarExe = isWin ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar'
+await run(tarExe, ['-xf', zipPath, '-C', tmp])
 
 const dest = join(root, 'resources', binName)
 await copyFile(join(tmp, binName), dest)
