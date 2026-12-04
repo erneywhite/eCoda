@@ -15,6 +15,7 @@ import {
 import {
   detectBrowsers,
   getBrowser,
+  getCookiesFilePath,
   setBrowser,
   disconnect,
   ytdlpBrowserArg,
@@ -68,6 +69,7 @@ import {
   type WindowState
 } from './auth'
 import { installLogger, getLogPath } from './logger'
+import { deleteCookieFile, sanitizeCookieFile } from './cookie-file'
 import {
   searchSongs,
   getHomeSections,
@@ -449,6 +451,14 @@ app.whenReady().then(async () => {
   // to the user; without this we'd be flying blind whenever a bug needs
   // diagnosing from a real install.
   installLogger()
+  // Versions before 1.6.4 kept the browser's whole cookie jar in the
+  // cookies file. Strip it down to YouTube/Google before anything reads it.
+  try {
+    const dropped = sanitizeCookieFile(getCookiesFilePath())
+    if (dropped > 0) console.log(`[cookies] removed ${dropped} non-YouTube cookies from the cookies file`)
+  } catch (err) {
+    console.warn('[cookies] could not sanitize the cookies file:', err)
+  }
   // Pick the yt-dlp copy to run (bundled vs. a newer download in userData)
   // and schedule the background update checks. Must precede anything that
   // spawns yt-dlp — the startup reconnect below does.
@@ -617,6 +627,9 @@ app.whenReady().then(async () => {
     // without auth. Drop it so we don't surface a dead link next launch.
     await clearLastSession()
     await clearMusicSessionCookies()
+    // Without this the old account comes back: the proxy window and
+    // youtubei.js re-import whatever the cookies file still holds.
+    deleteCookieFile(getCookiesFilePath())
     return true
   })
   ipcMain.handle('auth:open-youtube', () => {

@@ -2,43 +2,19 @@
 // kept as type-only (erased at compile time), and the module is loaded via
 // dynamic import() at runtime — Node handles the ESM/CJS boundary cleanly.
 import type { Innertube } from 'youtubei.js'
-import { existsSync, readFileSync } from 'node:fs'
 import { getCookiesFilePath, getLocale } from './auth'
+import { readYouTubeCookies } from './cookie-file'
 import { harvestTokens, innertubeFetch } from './token-harvest'
 
 let innertube: Innertube | null = null
 
-// Parses the Netscape cookies file yt-dlp writes at connect time and returns
-// a Cookie header string with only YouTube/Google cookies. Empty string if
-// the file doesn't exist or has nothing usable.
+// Cookie header for youtubei.js from the cookies file (YouTube/Google
+// cookies only). Empty string if the file doesn't exist or can't be read.
 function readCookieHeader(): string {
-  const path = getCookiesFilePath()
-  if (!existsSync(path)) return ''
   try {
-    const cookies: string[] = []
-    // Split on both \r\n and \n so a trailing \r from Windows line endings
-    // doesn't end up inside cookie values and break HTTP header validation.
-    for (const rawLine of readFileSync(path, 'utf-8').split(/\r?\n/)) {
-      // yt-dlp prefixes HttpOnly cookies with "#HttpOnly_" — and the
-      // important auth cookies (__Secure-3PSID, SAPISID, LOGIN_INFO) all
-      // come through that way. A blanket "lines starting with # are
-      // comments" rule drops them all, leaving Innertube anonymous.
-      let line = rawLine
-      if (line.startsWith('#HttpOnly_')) {
-        line = line.slice('#HttpOnly_'.length)
-      } else if (line.trimStart().startsWith('#') || !line.trim()) {
-        continue
-      }
-      const parts = line.split('\t')
-      if (parts.length < 7) continue
-      const [domain, , , , , name, value] = parts
-      if (!domain.includes('youtube.com') && !domain.includes('google.com')) continue
-      // Defensive: skip any cookie whose name or value carries a control
-      // character — those are rejected by HTTP header validation.
-      if (/[\r\n\0]/.test(name) || /[\r\n\0]/.test(value)) continue
-      cookies.push(`${name}=${value}`)
-    }
-    return cookies.join('; ')
+    return readYouTubeCookies(getCookiesFilePath())
+      .map((c) => `${c.name}=${c.value}`)
+      .join('; ')
   } catch {
     return ''
   }

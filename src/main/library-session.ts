@@ -1,6 +1,6 @@
 import { session } from 'electron'
-import { existsSync, readFileSync } from 'node:fs'
 import { getCookiesFilePath } from './auth'
+import { readYouTubeCookies } from './cookie-file'
 
 // Webview <webview partition="persist:music"> shares this partition.
 // Cookies imported here are seen by music.youtube.com when the Library tab
@@ -27,8 +27,8 @@ const CHROME_UA =
 // LSID / GAPS family won't take a domain attribute, so a partial earlier
 // state would survive between imports.
 export async function importCookiesToMusicSession(): Promise<number> {
-  const path = getCookiesFilePath()
-  if (!existsSync(path)) return 0
+  const cookies = readYouTubeCookies(getCookiesFilePath())
+  if (cookies.length === 0) return 0
 
   const ses = session.fromPartition(MUSIC_PARTITION)
   ses.setUserAgent(CHROME_UA)
@@ -36,33 +36,13 @@ export async function importCookiesToMusicSession(): Promise<number> {
   await clearMusicSessionCookies()
 
   let imported = 0
-  for (const rawLine of readFileSync(path, 'utf-8').split(/\r?\n/)) {
-    let line = rawLine
-    // yt-dlp marks HttpOnly cookies by prefixing the domain field with
-    // "#HttpOnly_" — that's exactly where every meaningful YouTube auth
-    // cookie lives (__Secure-3PSID, LOGIN_INFO, SAPISID, etc). A naive
-    // "lines starting with # are comments" filter would drop them all,
-    // which leaves us logged out.
-    let httpOnly = false
-    if (line.startsWith('#HttpOnly_')) {
-      httpOnly = true
-      line = line.slice('#HttpOnly_'.length)
-    } else if (line.trimStart().startsWith('#') || !line.trim()) {
-      continue
-    }
-    const parts = line.split('\t')
-    if (parts.length < 7) continue
-    const [domain, , cookiePath, secureFlag, expirationStr, name, value] = parts
-    if (!domain.includes('youtube.com') && !domain.includes('google.com')) continue
-    if (/[\r\n\0]/.test(name) || /[\r\n\0]/.test(value)) continue
-
+  for (const { domain, httpOnly, path: cookiePath, secure, expires, name, value } of cookies) {
     // Strip the Netscape leading "." from the domain field — Electron's
     // cookies API normalises it via the `domain` property; the URL just
     // needs a host it can resolve.
     const bareDomain = domain.startsWith('.') ? domain.slice(1) : domain
     const url = `https://${bareDomain}${cookiePath || '/'}`
-    const expirationDate = Number(expirationStr)
-    const secure = secureFlag === 'TRUE'
+    const expirationDate = expires
 
     // __Host- prefixed cookies are host-only by spec — they MUST NOT carry
     // a Domain attribute, MUST be Secure, and MUST have Path=/. yt-dlp's

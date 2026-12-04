@@ -343,9 +343,8 @@ export interface RecentPlaylist {
 
 // User overrides applied on top of whatever YT returns for a playlist.
 // Lets the user reshuffle / pin / drag-reorder tracks and have those
-// changes survive a restart. Driven by the streamer-wife use case:
-// pin the intro at position 0, click reshuffle for a random remainder
-// each stream.
+// changes survive a restart. Typical streaming use: pin the intro at
+// position 0, click reshuffle for a random remainder each stream.
 //
 // `order` is the full list of setVideoIds in the user's desired
 // position. On load, we drop ids not in the YT response (track was

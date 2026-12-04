@@ -2,8 +2,9 @@ import { app } from 'electron'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { dirname, delimiter, join } from 'node:path'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { getCookiesFilePath } from './auth'
+import { NETSCAPE_HEADER, promoteCookieDump } from './cookie-file'
 import { YtdlpDaemon, YtdlpDaemonPool } from './ytdlp-daemon'
 import {
   checkYtdlpUpdateAfterFailure,
@@ -283,26 +284,29 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
 
 // Checks whether a browser has a usable YouTube login by trying to reach the
 // user's private "Liked videos" playlist (LL), which requires authentication.
-// Side effect: also dumps the cookies to disk for youtubei.js to use later.
+// Side effect: refreshes the cookies file the library session and
+// youtubei.js read (YouTube/Google cookies only, see cookie-file.ts).
 export async function verifyBrowserLogin(browser: string): Promise<boolean> {
   const cookieFile = getCookiesFilePath()
-  // ALWAYS reset the cookies file before yt-dlp runs. With --cookies <file>
-  // present, yt-dlp merges its contents with --cookies-from-browser; if the
-  // file still holds last session's cookies (which YouTube has since
-  // rotated/invalidated), the merged jar fails auth even though the live
-  // browser cookies on their own would have worked. Truncating gives
-  // yt-dlp a clean slate to dump into.
+  // yt-dlp dumps the browser's WHOLE jar, so it writes to a scratch file
+  // that is filtered and deleted below. The scratch file starts empty: with
+  // --cookies <file> present yt-dlp merges its contents with
+  // --cookies-from-browser, and stale rotated cookies in it would fail auth.
+  // The real file is replaced only on success, so a failed read (browser
+  // DB locked, decryption error) keeps the last working session.
+  const dumpFile = `${cookieFile}.dump`
   try {
-    writeFileSync(cookieFile, '# Netscape HTTP Cookie File\n', 'utf-8')
+    writeFileSync(dumpFile, NETSCAPE_HEADER, { encoding: 'utf-8', mode: 0o600 })
   } catch (err) {
-    console.warn('[verifyBrowserLogin] could not reset cookies file:', err)
+    console.warn('[verifyBrowserLogin] could not create the scratch cookies file:', err)
+    return false
   }
   try {
     const [cmd, args] = ytdlpInvocation([
       '--cookies-from-browser',
       browser,
       '--cookies',
-      cookieFile,
+      dumpFile,
       '--flat-playlist',
       '--playlist-items',
       '1',
@@ -311,6 +315,8 @@ export async function verifyBrowserLogin(browser: string): Promise<boolean> {
       'https://www.youtube.com/playlist?list=LL'
     ])
     await run(cmd, args, { maxBuffer: 10 * 1024 * 1024, env: ytdlpEnv })
+    const { kept, dropped } = promoteCookieDump(dumpFile, cookieFile)
+    console.log(`[verifyBrowserLogin] kept ${kept} YouTube/Google cookies, discarded ${dropped} others`)
     return true
   } catch (err) {
     // Surface the actual yt-dlp stderr so we can tell whether the failure
@@ -326,5 +332,7 @@ export async function verifyBrowserLogin(browser: string): Promise<boolean> {
       .join('\n')
     console.warn(`[verifyBrowserLogin] yt-dlp failed for browser=${browser}:\n${detail}`)
     return false
+  } finally {
+    rmSync(dumpFile, { force: true })
   }
 }
