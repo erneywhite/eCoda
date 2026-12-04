@@ -148,9 +148,11 @@ try {
   }
 
   // Queue time does not count: three 150 ms requests in a row all finish
-  // under a 250 ms timeout, although the last one waits ~450 ms in total.
+  // under a 400 ms timeout, although the last one waits ~450 ms in total
+  // (plus the fixture's start-up). The first request's timer also covers
+  // spawning the fixture, ~110 ms for Node on the Mac, so 250 ms was too tight.
   {
-    const { d } = make('slow', { timeoutMs: 250, backoff: () => 5000 })
+    const { d } = make('slow', { timeoutMs: 400, backoff: () => 5000 })
     const res = await Promise.all([
       d.resolve('aaa', 'f', 'd'),
       d.resolve('bbb', 'f', 'd'),
