@@ -601,7 +601,9 @@ export async function setAutoUpdateMode(on: boolean): Promise<UpdateState> {
 // helper window showed up as a blank black rectangle during the update).
 // The flag normally comes from latest.yml, which is shared with per-user
 // installs, so it is set here, for this install only.
-// shortcut: writes electron-updater's internal downloadedFileInfo (6.8.x); revisit on an electron-updater upgrade.
+// shortcut: writes electron-updater's internal downloadedFileInfo. Verified
+// against 6.8.12 (protected downloadedUpdateHelper, its downloadedFileInfo
+// getter, BaseUpdater.install reading isAdminRightsRequired); re-check on 7.x.
 // The NSIS installer itself decides "per machine" from HKLM\SOFTWARE\<app
 // GUID>\InstallLocation; an all-users install in a custom folder (not under
 // Program Files) is caught here. Read once, asynchronously, at start.

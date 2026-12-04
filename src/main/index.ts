@@ -207,6 +207,12 @@ let needsAccessBrowser: string | null = null
 // URLs from a non-file:// page. Must be registered before app.ready —
 // once whenReady() fires we then `protocol.handle('media', ...)` to wire
 // up the actual file serving.
+// corsEnabled: since Electron 45 (Chromium 156) a fetch() from the file://
+// renderer to a custom scheme is blocked by CORS unless the scheme is
+// CORS-enabled ("Cross origin requests are only supported for protocol
+// schemes: ..."). That fetch is how the cover palette reads offline covers,
+// and <audio crossorigin> with the EQ on needs the same for offline tracks.
+// The handler already answers with Access-Control-Allow-Origin: *.
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'media',
@@ -214,6 +220,7 @@ protocol.registerSchemesAsPrivileged([
       standard: true,
       secure: true,
       supportFetchAPI: true,
+      corsEnabled: true,
       bypassCSP: true,
       stream: true
     }
@@ -530,10 +537,11 @@ async function createWindow(): Promise<void> {
   mainWindow.on('leave-full-screen', refitIfPending)
   // Renderer warnings and errors go to main.log too: playback recovery
   // (stream errors, re-resolves, skips) is driven from the renderer, and the
-  // packaged app has no DevTools to read them from. Level 2 = warning,
-  // 3 = error (Electron 33 signature).
-  mainWindow.webContents.on('console-message', (_e, level, message) => {
-    if (level >= 2) console.warn('[renderer]', message)
+  // packaged app has no DevTools to read them from. Event-object form: the
+  // positional (event, level, message, ...) arguments are deprecated since
+  // Electron 35 and removed in 47; `level` is a string there.
+  mainWindow.webContents.on('console-message', (e) => {
+    if (e.level === 'warning' || e.level === 'error') console.warn('[renderer]', e.message)
   })
   // Push the maximized flag to the renderer so the custom titlebar's
   // maximize/restore button can swap its icon when the user uses Aero
@@ -1262,10 +1270,18 @@ app.whenReady().then(async () => {
       return true
     }
   })
-  ipcMain.handle('app:copyText', (_event, text: string) => {
+  // clipboard.writeText returns a Promise since Electron 44: await it so a
+  // failed write reports false (and the renderer shows the failure toast)
+  // instead of an unhandled rejection behind a "copied" toast.
+  ipcMain.handle('app:copyText', async (_event, text: string) => {
     if (typeof text !== 'string' || text === '') return false
-    clipboard.writeText(text)
-    return true
+    try {
+      await clipboard.writeText(text)
+      return true
+    } catch (err) {
+      console.warn('[clipboard] write failed:', err)
+      return false
+    }
   })
   // Custom-titlebar window controls — the native chrome is hidden, so
   // the renderer's header buttons drive these via IPC. isMaximized is

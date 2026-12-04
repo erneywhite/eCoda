@@ -14,8 +14,14 @@ export const MUSIC_PARTITION = 'persist:music'
 // browsers. We're not signing the user in inside the webview (cookies
 // already give us a live session), but a plain Chrome UA still helps avoid
 // any client-fingerprinting weirdness.
-const CHROME_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+//
+// The Chrome major comes from the bundled Chromium: Sec-CH-UA reports the real
+// version, and a UA string frozen at an old major disagrees with it, which
+// Google can treat as an outdated browser. Only the major is real; the rest is
+// zeroed like Chrome's own reduced UA. Outside Electron (unit tests under plain
+// Node) process.versions.chrome is absent, hence the fallback.
+const CHROME_MAJOR = (process.versions.chrome ?? '').split('.')[0] || '156'
+const CHROME_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`
 
 // Imports every YouTube/Google cookie from the Netscape file yt-dlp wrote at
 // auth:connect into the persist:music session, so the webview-embedded
