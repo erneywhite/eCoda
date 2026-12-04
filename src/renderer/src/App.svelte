@@ -12,7 +12,13 @@
   import { quintOut } from 'svelte/easing'
   import wordmark from './assets/wordmark.png'
   import { translate, translateCount, pluralRu, LANG_LABELS, type Lang } from './i18n'
-  import { dialogFocus, menuNavIndex, toastDuration } from './lib/dialog-focus'
+  import {
+    dialogFocus,
+    menuNavIndex,
+    rememberFocus,
+    toastDuration,
+    type FocusReturn
+  } from './lib/dialog-focus'
   import {
     cursorFor,
     cursorForAny,
@@ -23,6 +29,8 @@
     pickShuffleIndex,
     rebaseCursor,
     rowKeyOf,
+    shuffleRoundDone,
+    tailComing,
     tailSeed,
     tailUpcoming,
     type ListCursor,
@@ -263,10 +271,18 @@
   // connection comes back, if Home is what's on screen.
   onMount(() => {
     const onOnline = (): void => {
+      online = true
       if (view === 'home' && homeError?.kind === 'offline') void loadHome({ force: true })
     }
+    const onOffline = (): void => {
+      online = false
+    }
     window.addEventListener('online', onOnline)
-    return () => window.removeEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+    }
   })
 
   // ---- search view ----------------------------------------------------------
@@ -628,7 +644,7 @@
     if (isLikedMusicId(openPlaylistId)) return
     await window.api.settings.togglePin({
       id: openPlaylistId,
-      title: playlistView.title || 'Без названия',
+      title: playlistView.title || t('playlist.untitled'),
       thumbnail: playlistView.thumbnail || ''
     })
     await loadPinned()
@@ -993,6 +1009,13 @@
   let autoTail = $state<SearchResult[]>([])
   // The last fetch for this list failed or brought nothing new.
   let tailExhausted = $state(false)
+  // A similar-tracks fetch is running (mirrors tailFetch for the UI).
+  let tailFetching = $state(false)
+  // Seeds already asked for the current tail (no repeat fetch per seed).
+  // Replaced, never mutated, so Up next re-derives when it changes.
+  let tailSeedsTried = $state<ReadonlySet<string>>(new Set())
+  // navigator.onLine as state, for Up next's «similar tracks next» line.
+  let online = $state(typeof navigator === 'undefined' ? true : navigator.onLine)
 
   // ---- shell: "Now playing" column ----------------------------------------
   // Right-hand column with the loaded track (cover, title, artist, like,
@@ -1115,12 +1138,38 @@
     const queued = userQueue
     const inTail = !!p.cursor?.tail
     const similar =
-      repeatMode === 'off' ? tailUpcoming(autoTail, p.cursor, p.id, UP_NEXT_LIMIT) : none
+      repeatMode === 'off' ? tailUpcoming(autoTail, p.cursor, p.id, UP_NEXT_LIMIT, failedKeys) : none
+    // Promised only when a fetch can still happen: not offline, not with
+    // the setting off, not when the seed was already asked.
     const similarSoon =
-      autoContinue && repeatMode === 'off' && !tailExhausted && similar.length === 0
+      similar.length === 0 &&
+      tailComing({
+        list: p.sourceList,
+        cursor: p.cursor,
+        currentId: p.id,
+        shuffle: shuffleMode,
+        repeat: repeatMode,
+        tail: autoTail,
+        skipKeys: failedKeys,
+        played: listPlayed,
+        enabled: autoContinue,
+        online,
+        exhausted: tailExhausted,
+        fetching: tailFetching,
+        tried: tailSeedsTried,
+        isValidId: (id) => VIDEO_ID_RE.test(id)
+      })
     const base = { queued, similar, inTail, similarSoon }
     if (repeatMode === 'one') return { ...base, next: none, similar: none, mode: 'repeatOne' }
-    if (shuffleMode && !inTail) return { ...base, next: none, mode: 'shuffle' }
+    // Shuffle with every row already played (similar tracks follow): no
+    // random pick is left, so the list part shows as ended.
+    const shuffleDone =
+      shuffleMode &&
+      autoContinue &&
+      repeatMode === 'off' &&
+      pickShuffleIndex(p.sourceList, p.id, failedKeys, () => 0, listPlayed) < 0
+    if (shuffleMode && !inTail && !shuffleDone) return { ...base, next: none, mode: 'shuffle' }
+    if (shuffleDone && !inTail) return { ...base, next: none, mode: 'list' }
     const next = listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, UP_NEXT_LIMIT)
     return { ...base, next, mode: 'list' }
   })
@@ -1237,6 +1286,9 @@
     track: SearchResult
     sourceList: SearchResult[]
     source?: { id?: string; title?: string }
+    // Where the failed track sits (list row or autoplay tail), so Retry
+    // keeps the position instead of starting over from the list.
+    cursor: ListCursor | null
   }
   let playFailure = $state<PlayFailure | null>(null)
 
@@ -2004,6 +2056,9 @@
   // playlist header).
   function resumePlayback(): void {
     if (!playing) return
+    // Play while the ended track waits for its similar tracks: the user
+    // wants this track again, the pending switch is dropped.
+    cancelAdvanceWait()
     // Deferred-resume state: playing is hydrated but streamUrl is empty
     // (session restored on launch). Play kicks off the actual resolve +
     // seek + start via playTrack; canplay reads pendingResumeTime and lands
@@ -2276,7 +2331,10 @@
   let ctxMenuEl = $state<HTMLElement | null>(null)
   // The row the menu was opened from: focus goes back there when the menu
   // closes from the keyboard or after picking an item.
-  let ctxReturnFocus: HTMLElement | null = null
+  let ctxReturnFocus: FocusReturn | null = null
+  // Arrow keys drive the menu: hover highlight is off until the pointer
+  // moves again (see the .ctx-menu.kbd CSS).
+  let ctxKbd = $state(false)
 
   // Focus the first enabled item on every open (node reuse included, same
   // reason as the clamp effect below), so arrows and Enter work right away.
@@ -2301,6 +2359,7 @@
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return
     e.preventDefault()
     e.stopPropagation()
+    ctxKbd = true
     const items = Array.from(node.querySelectorAll<HTMLButtonElement>('.ctx-item'))
     const current = items.findIndex((el) => el === document.activeElement)
     const next = menuNavIndex(
@@ -2382,6 +2441,48 @@
   // Editable-playlist cache so re-opening the modal is instant. Dropped on
   // auth refresh / disconnect alongside the other library caches.
   let addablePlaylistsCache: HomeItem[] | null = null
+  // Ids (without the VL prefix) of the playlists the user can edit, once
+  // known: the empty-playlist screen only suggests adding tracks to those.
+  let editablePlaylistIds = $state<ReadonlySet<string> | null>(null)
+  function setAddablePlaylists(list: HomeItem[] | null): void {
+    addablePlaylistsCache = list
+    editablePlaylistIds = list ? new Set(list.map((p) => p.id.replace(/^VL/, ''))) : null
+  }
+  let editableLoadStarted = false
+  // True only for a playlist known to be the user's own (editable). Albums
+  // and saved playlists of other users can't take tracks; until the
+  // editable list is known the answer is false, so the empty screen never
+  // suggests adding where it can't be done.
+  function canAddToPlaylist(id: string | null, view: PlaylistView | null): boolean {
+    if (!id || view?.isAlbum) return false
+    const raw = id.replace(/^VL/, '')
+    if (raw.startsWith('MPREb_') || raw.startsWith('OLAK5uy_')) return false
+    return editablePlaylistIds !== null && editablePlaylistIds.has(raw)
+  }
+  // An empty ordinary playlist on screen: learn whether it is editable.
+  $effect(() => {
+    const id = openPlaylistId
+    if (view !== 'playlist' || !id || playlistLoading || playlistError) return
+    if (!playlistView || playlistView.tracks.length > 0 || playlistView.isAlbum) return
+    if (isDownloadedId(id) || isLikedMusicId(id) || isRadioId(id)) return
+    if (editablePlaylistIds !== null) return
+    untrack(ensureEditableIds)
+  })
+  // Learns the editable list for an empty playlist screen (once per account).
+  function ensureEditableIds(): void {
+    if (addablePlaylistsCache || editableLoadStarted) return
+    editableLoadStarted = true
+    const gen = accountGen
+    window.api.playlist
+      .addable()
+      .then((list) => {
+        if (gen === accountGen) setAddablePlaylists(list)
+      })
+      .catch((err) => console.warn('[playlist] editable list failed:', err))
+      .finally(() => {
+        editableLoadStarted = false
+      })
+  }
   // How many tiles to show before the "Show all" toggle reveals the rest.
   const ADD_MODAL_COLLAPSED_COUNT = 6
 
@@ -2541,7 +2642,7 @@
     accountGen++
     likeOverrides = new Map()
     likedMusicIds = new Set()
-    addablePlaylistsCache = null
+    setAddablePlaylists(null)
   }
 
   async function loadLikedMusicIds(): Promise<void> {
@@ -2646,7 +2747,7 @@
       const gen = accountGen
       try {
         const playlists = await window.api.playlist.addable()
-        if (gen === accountGen) addablePlaylistsCache = playlists
+        if (gen === accountGen) setAddablePlaylists(playlists)
         // Guard against the user having closed/reopened the modal meanwhile.
         if (addModal && addModal.track.id === track.id) {
           addModal = { ...addModal, playlists, loading: false }
@@ -2778,13 +2879,15 @@
     event.stopPropagation()
     // Keep the original return target when the menu is reopened over itself.
     if (!ctxMenu) {
-      ctxReturnFocus =
+      ctxReturnFocus = rememberFocus(
         event.currentTarget instanceof HTMLElement
           ? event.currentTarget
           : document.activeElement instanceof HTMLElement
             ? document.activeElement
             : null
+      )
     }
+    ctxKbd = false
     ctxMenu = {
       x: event.clientX,
       y: event.clientY,
@@ -2798,7 +2901,14 @@
     ctxMenu = null
     const back = ctxReturnFocus
     ctxReturnFocus = null
-    if (restoreFocus && back && back.isConnected) back.focus({ preventScroll: true })
+    if (!restoreFocus || !back) return
+    back.restore()
+    // A picked item may navigate away or remove the row on the next update:
+    // focus then goes to the row in its place or to the view itself.
+    requestAnimationFrame(() => {
+      const now = document.activeElement
+      if (!now || now === document.body) back.restore()
+    })
   }
 
   // onMount stays synchronous so we can return a proper cleanup closure
@@ -3879,7 +3989,10 @@
       try {
         const related = await window.api.metadata.radio(seedId)
         if (!tk.isCurrent()) return false
-        const tracks = [seed, ...related]
+        // Nothing playable besides the seed: an empty view, so the radio
+        // empty state shows (with Retry) instead of a one-row "radio".
+        const hasRelated = related.some((r) => !r.unavailable && r.id !== seed.id)
+        const tracks = hasRelated ? [seed, ...related] : []
         const title = t('radio.title', { title: seed.title || seedId })
         playlistView = {
           title,
@@ -3893,7 +4006,7 @@
         // hit browser-back and we re-entered loadPlaylistData) — yanking
         // playback back to the seed would be jarring.
         const playingThisRadio = playing?.sourceListId === id
-        if (!playingThisRadio && seed.id) {
+        if (hasRelated && !playingThisRadio && seed.id) {
           if (playing && playing.id === seed.id) {
             // Radio started from the track that's already playing (the
             // Now-playing column, or the context menu on the current row):
@@ -3918,7 +4031,11 @@
         }
       } catch (e) {
         if (!tk.isCurrent()) return false
+        // A failed radio shows the same empty state with Retry (the error
+        // text itself is not shown for radio, see the view).
+        console.warn('[radio] related tracks failed for', seedId, e)
         playlistError = presentError(e, 'playlist')
+        if (playlistView) playlistView = { ...playlistView, tracks: [] }
       } finally {
         if (tk.isCurrent()) playlistLoading = false
       }
@@ -4159,6 +4276,9 @@
     let cursor: ListCursor | null
     if (origin === 'queue') cursor = playing?.cursor ?? null
     else if (opts.cursor !== undefined) cursor = opts.cursor
+    // Without an explicit cursor a similar (tail) track keeps a tail
+    // cursor, so its end continues the tail rather than the list start.
+    else if (playing && sourceList === playing.sourceList) cursor = cursorForAny(sourceList, autoTail, track)
     else cursor = cursorFor(sourceList, track)
     try {
       const r = await window.api.resolveAudio(track.id, { fresh })
@@ -4166,7 +4286,7 @@
       if (!isCurrent(gen)) return
       await commitTrack(gen, track, r, { sourceList, context: sourceContext, cursor }, 'hard', origin)
     } catch (e) {
-      onRequestFailed(gen, origin, track, sourceList, sourceContext, e)
+      onRequestFailed(gen, origin, track, sourceList, sourceContext, cursor, e)
     }
   }
 
@@ -4235,7 +4355,11 @@
       !!prevP &&
       (src.sourceList === prevP.sourceList ||
         (!!src.context?.id && src.context.id === prevP.sourceListId))
-    if (!sameList) resetAutoplay()
+    // Replaying the same list (its Play button, a row click, Retry on a list
+    // row) starts it over too: the similar tracks fetched at its last end
+    // and the rows played so far are dropped, so the next end fetches a new
+    // batch. Tracks heard this session stay excluded via sessionPlayed.
+    if (!sameList || (origin === 'user' && !!src.cursor && !src.cursor.tail)) resetAutoplay()
     markPlayed(track, src.cursor, origin, src.sourceList)
     playing = {
       id: track.id,
@@ -4297,6 +4421,7 @@
     track: SearchResult,
     sourceList: SearchResult[],
     context: { id?: string; title?: string } | undefined,
+    cursor: ListCursor | null,
     err: unknown
   ): void {
     // A stale rejection (the user moved on) changes nothing.
@@ -4318,12 +4443,12 @@
         skipToast(track, err)
         void autoAdvance()
       } else {
-        reportPlaybackError('skipLimit', err, track, sourceList, context)
+        reportPlaybackError('skipLimit', err, track, sourceList, context, cursor)
       }
       return
     }
     // A user request: the previous track (if any) keeps playing.
-    reportPlaybackError('resolve', err, track, sourceList, context)
+    reportPlaybackError('resolve', err, track, sourceList, context, cursor)
   }
 
   // The single writer of playFailure.
@@ -4332,9 +4457,10 @@
     e: unknown,
     track: SearchResult,
     sourceList: SearchResult[],
-    source?: { id?: string; title?: string }
+    source: { id?: string; title?: string } | undefined,
+    cursor: ListCursor | null
   ): void {
-    playFailure = { kind, error: presentError(e, 'playback'), track, sourceList, source }
+    playFailure = { kind, error: presentError(e, 'playback'), track, sourceList, source, cursor }
     playStatus = 'error'
   }
 
@@ -4351,7 +4477,11 @@
     }
     playFailure = null
     failedKeys.delete(rowKeyOf(f.track))
-    void playTrack(f.track, f.sourceList, f.source, { origin: 'user', fresh: true })
+    void playTrack(f.track, f.sourceList, f.source, {
+      origin: 'user',
+      fresh: true,
+      cursor: f.cursor
+    })
   }
 
   function dismissPlaybackError(): void {
@@ -4388,10 +4518,17 @@
     if (!shufflePlan || shufflePlan.forGen !== committedGen) {
       shufflePlan = {
         forGen: committedGen,
-        index: pickShuffleIndex(playing.sourceList, playing.id, failedKeys, Math.random, listPlayed)
+        index: pickShuffleIndex(playing.sourceList, playing.id, failedKeys, Math.random, shufflePlayed())
       }
     }
     return shufflePlan.index >= 0 ? shufflePlan.index : undefined
+  }
+
+  // Shuffle draws without repeats only while similar tracks follow the
+  // list (each row once, then the tail). With the setting off it keeps the
+  // old endless random order.
+  function shufflePlayed(): ReadonlySet<string> | undefined {
+    return autoContinue ? listPlayed : undefined
   }
 
   function computeNextPick(): OrderPick<SearchResult> | null {
@@ -4405,7 +4542,7 @@
       repeat: repeatMode,
       skipKeys: failedKeys,
       shuffleHint: ensureShufflePlan(),
-      played: listPlayed,
+      played: shufflePlayed(),
       tail: autoTail
     })
   }
@@ -4443,19 +4580,41 @@
     await playPick(pick, 'next')
   }
 
+  // An autoAdvance waiting for the similar tracks. A second advance (a
+  // give-up during the wait) leaves it alone; a Play press takes over
+  // (bumps the token) so the wait ends without switching tracks.
+  let advanceWaiting = false
+  let advanceToken = 0
+
+  function cancelAdvanceWait(): void {
+    if (!advanceWaiting) return
+    advanceToken++
+    advanceWaiting = false
+    if (playStatus === 'resolving' && !pending) playStatus = playing?.streamUrl ? 'playing' : 'idle'
+  }
+
   // Natural end, or stepping over a failed track.
   async function autoAdvance(): Promise<void> {
     if (!playing) return
     // The user's own click wins.
     if (pending?.kind === 'user') return
+    if (advanceWaiting) return
     let pick = computeNextPick()
     if (!pick && tailCanArrive()) {
       // The list ended before its similar tracks arrived: wait for them.
       const gen = committedGen
+      const token = ++advanceToken
+      advanceWaiting = true
       playStatus = 'resolving'
-      const fetched = await waitForTail()
-      // A click or a recovery during the wait owns the player now.
-      if (!playing || committedGen !== gen || userRequestPending()) return
+      let fetched = false
+      try {
+        fetched = await waitForTail()
+      } finally {
+        if (token === advanceToken) advanceWaiting = false
+      }
+      // A click, a Play press or a recovery during the wait owns the
+      // player now.
+      if (!playing || committedGen !== gen || token !== advanceToken || userRequestPending()) return
       if (fetched) pick = computeNextPick()
     }
     if (!pick) {
@@ -4520,10 +4679,11 @@
         if (!failedKeys.has(rowKeyOf(u.track))) add(u.track.id)
       }
     }
-    // Similar tracks after the list's last rows.
-    if (repeatMode !== 'all') {
-      for (const u of tailUpcoming(autoTail, p.cursor, p.id, PREFETCH_AHEAD + 4)) {
-        if (!failedKeys.has(rowKeyOf(u.track))) add(u.track.id)
+    // Similar tracks after the list's last rows. Repeat 'one' never leaves
+    // the list for them; inside the tail an explicit Next still walks it.
+    if (repeatMode === 'off' || (repeatMode === 'one' && p.cursor?.tail)) {
+      for (const u of tailUpcoming(autoTail, p.cursor, p.id, PREFETCH_AHEAD + 4, failedKeys)) {
+        add(u.track.id)
       }
     }
     if (ids.length > 0) void window.api.prefetchAudio(ids)
@@ -4541,8 +4701,8 @@
   // ignored when it lands.
   let tailGen = 0
   let tailFetch: Promise<void> | null = null
-  // Seeds already asked for the current tail (no repeat fetch per seed).
-  let tailSeedsTried = new Set<string>()
+  // A similar-tracks request that hangs counts as failed after this.
+  const TAIL_FETCH_TIMEOUT_MS = 15_000
   // Keys of list rows played since the list (or the user's last pick in it)
   // started. Shuffle draws without repeats from it.
   let listPlayed = new Set<string>()
@@ -4554,6 +4714,7 @@
   function resetAutoplay(): void {
     tailGen++
     tailFetch = null
+    tailFetching = false
     tailSeedsTried = new Set()
     autoTail = []
     tailExhausted = false
@@ -4578,9 +4739,9 @@
     if (origin === 'user') listPlayed = new Set()
     listPlayed.add(cursor.key)
     // Repeat 'all' in shuffle: a new round once every row has played.
-    if (shuffleMode && repeatMode === 'all') {
-      const left = list.some((r) => !r.unavailable && !listPlayed.has(rowKeyOf(r)))
-      if (!left) listPlayed = new Set([cursor.key])
+    // Failed rows count as done, or the round would never end.
+    if (shuffleMode && repeatMode === 'all' && shuffleRoundDone(list, listPlayed, failedKeys)) {
+      listPlayed = new Set([cursor.key])
     }
   }
 
@@ -4623,11 +4784,16 @@
       played: listPlayed
     })
     if (!seed || !VIDEO_ID_RE.test(seed) || tailSeedsTried.has(seed)) return
-    tailSeedsTried.add(seed)
+    tailSeedsTried = new Set([...tailSeedsTried, seed])
     const gen = tailGen
+    tailFetching = true
     tailFetch = (async () => {
+      let timer: ReturnType<typeof setTimeout> | null = null
       try {
-        const rows = await window.api.metadata.radio(seed)
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('timed out')), TAIL_FETCH_TIMEOUT_MS)
+        })
+        const rows = await Promise.race([window.api.metadata.radio(seed), timeout])
         if (gen !== tailGen) return
         const exclude = new Set<string>(sessionPlayed)
         exclude.add(seed)
@@ -4640,13 +4806,18 @@
           return
         }
         autoTail = [...autoTail, ...fresh]
-        console.info('[autoplay] similar tracks added:', fresh.length, 'seed', seed)
+        // warn level: only warnings and errors are mirrored into main.log.
+        console.warn(`[autoplay] similar tracks added: ${fresh.length} (seed ${seed})`)
       } catch (err) {
         if (gen !== tailGen) return
         tailExhausted = true
         console.warn('[autoplay] similar tracks fetch failed for', seed, err)
       } finally {
-        if (gen === tailGen) tailFetch = null
+        if (timer) clearTimeout(timer)
+        if (gen === tailGen) {
+          tailFetch = null
+          tailFetching = false
+        }
       }
       // Warm the first similar tracks now that they are known.
       if (gen === tailGen) prefetchUpcoming()
@@ -4662,6 +4833,7 @@
       // Already playing a similar track: it finishes, nothing follows.
       tailGen++
       tailFetch = null
+      tailFetching = false
       tailSeedsTried = new Set()
       autoTail = []
       tailExhausted = false
@@ -4838,14 +5010,14 @@
     failStreak++
     const ctx = playingContext()
     if (!playIntent) {
-      reportPlaybackError('media', cause, row, playing.sourceList, ctx)
+      reportPlaybackError('media', cause, row, playing.sourceList, ctx, playing.cursor)
       return
     }
     if (autoSkipDecision(failStreak) === 'skip') {
       skipToast(row, cause)
       void autoAdvance()
     } else {
-      reportPlaybackError('skipLimit', cause, row, playing.sourceList, ctx)
+      reportPlaybackError('skipLimit', cause, row, playing.sourceList, ctx, playing.cursor)
     }
   }
 
@@ -5020,7 +5192,7 @@
     } catch (e) {
       // A queued track that fails is gone from the queue, as in playPick.
       if (pick.source === 'queue' && isCurrent(gen)) consumeQueued(track)
-      onRequestFailed(gen, 'crossfade', track, listAtPick, context, e)
+      onRequestFailed(gen, 'crossfade', track, listAtPick, context, cursorAtPick, e)
     }
   }
 
@@ -5737,128 +5909,117 @@
           {#if !npVisible && !isMac}{@render windowControls()}{/if}
         </div>
 
-      <section class="view-wrap">
+      <section class="view-wrap" tabindex="-1" data-focus-fallback>
         {#if view === 'home'}
-          <!-- Before the first load finishes there is nothing to show yet:
-               the skeleton, not the empty state. -->
+          <!-- Pinned playlists + Downloaded as wide tiles: the places the
+               user actually returns to, one click from the start page.
+               Always shown, also offline and when YouTube sent nothing. -->
+          <section class="section">
+            <h3>{t('nav.pinned')}</h3>
+            <div class="pin-tiles">
+              {#each pinnedPlaylists as p (p.id)}
+                <button
+                  class="pin-tile"
+                  onclick={() =>
+                    openPlaylist(p.id, { fallbackTitle: p.title, fallbackThumbnail: p.thumbnail })}
+                >
+                  <span
+                    class="pin-tile-cover"
+                    class:liked-thumb={!p.thumbnail && isLikedMusicId(p.id)}
+                    style:background-image={p.thumbnail ? `url("${p.thumbnail}")` : 'none'}
+                  >
+                    {#if !p.thumbnail && isLikedMusicId(p.id)}
+                      <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true">
+                        <path d="M12 20s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.5-7 10-7 10z" />
+                      </svg>
+                    {/if}
+                  </span>
+                  <span class="pin-tile-title">{isLikedMusicId(p.id) ? t('liked.music') : p.title}</span>
+                </button>
+              {/each}
+              <button
+                class="pin-tile"
+                onclick={() => navigate({ kind: 'playlist', id: DOWNLOADED_ID })}
+              >
+                <span class="pin-tile-cover downloaded">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14" />
+                  </svg>
+                </span>
+                <span class="pin-tile-text">
+                  <span class="pin-tile-title">{t('nav.downloaded')}</span>
+                  <span class="pin-tile-sub">{t('home.downloadedSub')}</span>
+                </span>
+              </button>
+            </div>
+          </section>
+          <!-- Only the shelves area switches between loading, offline, error
+               and the shelves; the tiles above stay usable throughout. -->
           {#if homeLoading || (homeSections === null && !homeError)}
             <div class="skel-page" role="status" aria-busy="true">
               <span class="sr-only">{t('home.loading')}</span>
-              <section class="section" aria-hidden="true">
-                <span class="skel skel-heading"></span>
-                <div class="pin-tiles">
-                  {#each Array.from({ length: 3 }) as _, i (i)}
-                    <div class="pin-tile skel-pin">
-                      <span class="skel pin-tile-cover"></span>
-                      <span class="skel skel-line" style:width="{45 + i * 12}%"></span>
-                    </div>
-                  {/each}
-                </div>
-              </section>
-              {@render skelShelf()}
-              {@render skelShelf()}
+              <div aria-hidden="true">
+                {@render skelShelf()}
+                {@render skelShelf()}
+              </div>
             </div>
-          {:else}
-            <!-- Pinned playlists + Downloaded as wide tiles: the places the
-                 user actually returns to, one click from the start page.
-                 Always shown, also offline and when YouTube sent nothing. -->
-            <section class="section">
-              <h3>{t('nav.pinned')}</h3>
-              <div class="pin-tiles">
-                {#each pinnedPlaylists as p (p.id)}
+          {:else if homeError?.kind === 'offline'}
+            {@render emptyState(EMPTY_ICONS.offline, t('home.offline'), t('home.offlineText'), [
+              { label: t('empty.openDownloaded'), onClick: openDownloaded, primary: true },
+              { label: t('home.retry'), onClick: () => void loadHome({ force: true }) }
+            ])}
+          {:else if homeError}
+            <p class="status error" role="alert">{errText(homeError)}</p>
+            <div class="status-actions">
+              <button class="empty-btn primary" onclick={() => void loadHome({ force: true })}>
+                {t('home.retry')}
+              </button>
+              <button class="empty-btn" onclick={openDownloaded}>{t('empty.openDownloaded')}</button>
+            </div>
+          {:else if homeSections && homeSections.length > 0}
+          {#each homeSections as section (section.title)}
+            <section class="section shelf">
+              <div class="shelf-head">
+                <h3>{section.title}</h3>
+                <div class="shelf-nav">
                   <button
-                    class="pin-tile"
-                    onclick={() =>
-                      openPlaylist(p.id, { fallbackTitle: p.title, fallbackThumbnail: p.thumbnail })}
+                    class="shelf-arrow prev"
+                    onclick={(e) => scrollShelf(e, -1)}
+                    aria-label={t('shelf.prev')}
+                    title={t('shelf.prev')}
                   >
-                    <span
-                      class="pin-tile-cover"
-                      class:liked-thumb={!p.thumbnail && isLikedMusicId(p.id)}
-                      style:background-image={p.thumbnail ? `url("${p.thumbnail}")` : 'none'}
-                    >
-                      {#if !p.thumbnail && isLikedMusicId(p.id)}
-                        <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true">
-                          <path d="M12 20s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.5-7 10-7 10z" />
-                        </svg>
-                      {/if}
-                    </span>
-                    <span class="pin-tile-title">{isLikedMusicId(p.id) ? t('liked.music') : p.title}</span>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7" /></svg>
+                  </button>
+                  <button
+                    class="shelf-arrow next"
+                    onclick={(e) => scrollShelf(e, 1)}
+                    aria-label={t('shelf.next')}
+                    title={t('shelf.next')}
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5l7 7-7 7" /></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="shelf-row" use:shelfOverflow>
+                {#each section.items as item (item.id)}
+                  <button class="card-tile" onclick={() => openCard(item)} title={item.title}>
+                    <div
+                      class="tile-thumb"
+                      style:background-image={item.thumbnail
+                        ? `url("${item.thumbnail}")`
+                        : 'none'}
+                    ></div>
+                    <div class="tile-title">{item.title}</div>
+                    <div class="tile-subtitle">{item.subtitle}</div>
                   </button>
                 {/each}
-                <button
-                  class="pin-tile"
-                  onclick={() => navigate({ kind: 'playlist', id: DOWNLOADED_ID })}
-                >
-                  <span class="pin-tile-cover downloaded">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14" />
-                    </svg>
-                  </span>
-                  <span class="pin-tile-text">
-                    <span class="pin-tile-title">{t('nav.downloaded')}</span>
-                    <span class="pin-tile-sub">{t('home.downloadedSub')}</span>
-                  </span>
-                </button>
               </div>
             </section>
-            {#if homeError?.kind === 'offline'}
-              {@render emptyState(EMPTY_ICONS.offline, t('home.offline'), t('home.offlineText'), [
-                { label: t('empty.openDownloaded'), onClick: openDownloaded, primary: true },
-                { label: t('home.retry'), onClick: () => void loadHome({ force: true }) }
-              ])}
-            {:else if homeError}
-              <p class="status error" role="alert">{errText(homeError)}</p>
-              <div class="status-actions">
-                <button class="empty-btn primary" onclick={() => void loadHome({ force: true })}>
-                  {t('home.retry')}
-                </button>
-                <button class="empty-btn" onclick={openDownloaded}>{t('empty.openDownloaded')}</button>
-              </div>
-            {:else if homeSections && homeSections.length > 0}
-            {#each homeSections as section (section.title)}
-              <section class="section shelf">
-                <div class="shelf-head">
-                  <h3>{section.title}</h3>
-                  <div class="shelf-nav">
-                    <button
-                      class="shelf-arrow prev"
-                      onclick={(e) => scrollShelf(e, -1)}
-                      aria-label={t('shelf.prev')}
-                      title={t('shelf.prev')}
-                    >
-                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7" /></svg>
-                    </button>
-                    <button
-                      class="shelf-arrow next"
-                      onclick={(e) => scrollShelf(e, 1)}
-                      aria-label={t('shelf.next')}
-                      title={t('shelf.next')}
-                    >
-                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5l7 7-7 7" /></svg>
-                    </button>
-                  </div>
-                </div>
-                <div class="shelf-row" use:shelfOverflow>
-                  {#each section.items as item (item.id)}
-                    <button class="card-tile" onclick={() => openCard(item)} title={item.title}>
-                      <div
-                        class="tile-thumb"
-                        style:background-image={item.thumbnail
-                          ? `url("${item.thumbnail}")`
-                          : 'none'}
-                      ></div>
-                      <div class="tile-title">{item.title}</div>
-                      <div class="tile-subtitle">{item.subtitle}</div>
-                    </button>
-                  {/each}
-                </div>
-              </section>
-            {/each}
-            {:else}
-              {@render emptyState(EMPTY_ICONS.home, t('home.empty'), t('home.emptyText'), [
-                { label: t('common.refresh'), onClick: () => void loadHome({ force: true }), primary: true }
-              ])}
-            {/if}
+          {/each}
+          {:else}
+            {@render emptyState(EMPTY_ICONS.home, t('home.empty'), t('home.emptyText'), [
+              { label: t('common.refresh'), onClick: () => void loadHome({ force: true }), primary: true }
+            ])}
           {/if}
         {:else if view === 'search'}
           {#if !searched && !searching && !searchError}
@@ -6182,14 +6343,16 @@
           {:else if playlistLoading}
             <div class="spinner"></div>
           {/if}
-          {#if playlistError}
+          <!-- A radio that failed to load uses its empty state (with Retry)
+               below instead of the raw error. -->
+          {#if playlistError && !isRadioId(openPlaylistId)}
             <p class="status error" role="alert">{errText(playlistError)}</p>
             {#if openPlaylistId}
               {@const retryId = openPlaylistId}
               <button onclick={() => void loadPlaylistData(retryId)}>{t('err.retry')}</button>
             {/if}
           {/if}
-          {#if !playlistLoading && !playlistError && playlistView && playlistView.tracks.length === 0}
+          {#if !playlistLoading && (!playlistError || isRadioId(openPlaylistId)) && playlistView && playlistView.tracks.length === 0}
             {#if isDownloadedId(openPlaylistId)}
               {@render emptyState(EMPTY_ICONS.download, t('downloaded.empty'), t('downloaded.emptyText'), [
                 { label: t('empty.openLibrary'), onClick: openLibrary, primary: true }
@@ -6203,10 +6366,14 @@
               {@render emptyState(EMPTY_ICONS.radio, t('empty.radio'), t('empty.radioText'), [
                 { label: t('home.retry'), onClick: () => { if (radioId) void loadPlaylistData(radioId) }, primary: true }
               ])}
-            {:else}
+            {:else if canAddToPlaylist(openPlaylistId, playlistView)}
               {@render emptyState(EMPTY_ICONS.playlist, t('empty.playlist'), t('empty.playlistText'), [
                 { label: t('empty.findTracks'), onClick: focusSearch, primary: true }
               ])}
+            {:else}
+              <!-- Albums, playlists the user can't edit (or not known yet):
+                   no add hint, no action. -->
+              {@render emptyState(EMPTY_ICONS.playlist, t('empty.playlistReadOnly'), null, [])}
             {/if}
           {/if}
           {#if playlistView && playlistView.tracks.length > 0}
@@ -6546,12 +6713,10 @@
                 </ul>
               </div>
             {/if}
-            {#if artistView.songs.length === 0 && !artistLoading}
-              {#if artistView.sections.length === 0}
-                {@render emptyState(EMPTY_ICONS.artist, t('artist.empty'), null, [])}
-              {:else}
-                <p class="status">{t('artist.empty')}</p>
-              {/if}
+            <!-- Only a completely empty artist page gets the empty state;
+                 albums/singles below already carry the tracks. -->
+            {#if artistView.songs.length === 0 && artistView.sections.length === 0 && !artistLoading}
+              {@render emptyState(EMPTY_ICONS.artist, t('artist.empty'), null, [])}
             {/if}
             {#each artistView.sections as section (section.title)}
               <div class="section">
@@ -7952,6 +8117,7 @@
   {#if ctxMenu}
     <div
       class="ctx-menu"
+      class:kbd={ctxKbd}
       role="menu"
       tabindex="-1"
       bind:this={ctxMenuEl}
@@ -7966,6 +8132,13 @@
           class:danger={item.danger}
           role="menuitem"
           disabled={item.disabled}
+          onpointermove={(e) => {
+            // The hovered item takes focus, so hover and keyboard share one
+            // highlight and Enter acts on what is highlighted.
+            ctxKbd = false
+            const el = e.currentTarget
+            if (!el.disabled && document.activeElement !== el) el.focus({ preventScroll: true })
+          }}
           onclick={() => {
             item.onSelect()
             closeCtxMenu(true)
@@ -8097,9 +8270,14 @@
   <!-- Toast: bottom-centre, above the player bar (bottom of the card in mini
        mode). The live region stays mounted so screen readers announce each
        new message; only the visible pill comes and goes. -->
+  <!-- Keyed on the timestamp: the same text posted twice is a new node,
+       so it is announced again. In the compact mini pill (108px tall) the
+       pill would cover the title line, so it is only announced there. -->
   <div class="toast-live" role="status" aria-live="polite">
     {#if toast}
-      <div class="toast">{toast.msg}</div>
+      {#key toast.ts}
+        <div class="toast" class:toast-sr={miniMode && miniLayout === 'compact'}>{toast.msg}</div>
+      {/key}
     {/if}
   </div>
 
@@ -10158,6 +10336,11 @@
     flex-direction: column;
     gap: 1.6rem;
   }
+  /* Focus lands on the view itself only as a fallback (the row a menu or
+     dialog came from is gone); a ring around the whole view would be noise. */
+  .view-wrap:focus {
+    outline: none;
+  }
   /* Placed after the shell rules they override (sidebar, top bar, view). */
   /* Small windows (down to the 800×520 minimum: 1080p screens at 150%
      scaling, 1366×768 laptops). Only the shell reacts to the window size
@@ -11721,7 +11904,10 @@
     text-align: left;
     cursor: pointer;
   }
-  .ctx-item:hover:not(:disabled),
+  /* One highlight at a time: hover counts only while the pointer drives the
+     menu (it also moves focus there); after an arrow key the focused item
+     alone is lit until the pointer moves again. */
+  .ctx-menu:not(.kbd) .ctx-item:hover:not(:disabled),
   .ctx-item:focus-visible {
     background: rgba(var(--accent-rgb), 0.18);
     color: #ffffff;
@@ -11736,7 +11922,8 @@
   .ctx-item.danger {
     color: #ff8db5;
   }
-  .ctx-item.danger:hover:not(:disabled) {
+  .ctx-menu:not(.kbd) .ctx-item.danger:hover:not(:disabled),
+  .ctx-item.danger:focus-visible {
     background: rgba(255, 60, 120, 0.18);
     color: #ffffff;
   }
@@ -11749,7 +11936,8 @@
     justify-content: center;
     color: var(--ink-2);
   }
-  .ctx-item:hover:not(:disabled) .ctx-icon {
+  .ctx-menu:not(.kbd) .ctx-item:hover:not(:disabled) .ctx-icon,
+  .ctx-item:focus-visible .ctx-icon {
     color: #ffffff;
   }
   .ctx-label {
@@ -12322,6 +12510,19 @@
     font-size: 0.75rem;
     border-radius: 14px;
   }
+  /* Compact mini pill: read out, not drawn (it would hide the title). */
+  main .toast.toast-sr {
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+    animation: none;
+  }
   @keyframes toast-in {
     from { opacity: 0; transform: translateX(-50%) translateY(8px); }
     to { opacity: 1; transform: translateX(-50%) translateY(0); }
@@ -12594,18 +12795,8 @@
   .skel-card:hover .tile-thumb {
     transform: none;
   }
-  .skel-pin:hover {
-    background: var(--surface-1);
-  }
   .skel-card .skel-line {
     margin-top: 2px;
-  }
-  .skel-pin {
-    cursor: default;
-  }
-  .skel-pin .skel-line {
-    flex: 1;
-    max-width: 60%;
   }
   .skel-artist-info {
     flex: 1;

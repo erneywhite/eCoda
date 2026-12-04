@@ -21,7 +21,7 @@ import {
 } from '../src/renderer/src/lib/hotkeys.ts'
 import { isDownloadable, pendingDownloads } from '../src/renderer/src/lib/track-filters.ts'
 import { pluralForm, pluralRu, translate, translateCount } from '../src/renderer/src/i18n.ts'
-import { menuNavIndex, toastDuration } from '../src/renderer/src/lib/dialog-focus.ts'
+import { fallbackIndex, menuNavIndex, toastDuration } from '../src/renderer/src/lib/dialog-focus.ts'
 
 // ---- latest ----
 {
@@ -259,6 +259,12 @@ const kindOf = (msg, opts) => humanizeError(msg, 'playback', opts).kind
   assert.equal(toastDuration('ok'), 2500)
   assert.equal(toastDuration('x'.repeat(100)), 4000)
   assert.equal(toastDuration('x'.repeat(1000)), 6000)
+  // Focus return when the opener row is gone: the row now in its slot, the
+  // last one when the list got shorter, none when it is empty.
+  assert.equal(fallbackIndex(2, 5), 2)
+  assert.equal(fallbackIndex(4, 4), 3)
+  assert.equal(fallbackIndex(-1, 3), 0)
+  assert.equal(fallbackIndex(0, 0), -1)
 }
 
 // ---- empty-state and a11y copy exists in both locales ----
@@ -266,7 +272,8 @@ const kindOf = (msg, opts) => humanizeError(msg, 'playback', opts).kind
   const keys = [
     'home.empty', 'home.emptyText', 'home.offline', 'home.offlineText', 'home.retry', 'common.refresh',
     'empty.openHome', 'empty.openDownloaded', 'empty.openLibrary', 'empty.liked', 'empty.likedText',
-    'empty.playlist', 'empty.playlistText', 'empty.findTracks', 'empty.radio', 'empty.radioText',
+    'empty.playlist', 'empty.playlistText', 'empty.playlistReadOnly', 'empty.findTracks', 'empty.radio', 'empty.radioText',
+    'playlist.untitled',
     'downloaded.empty', 'downloaded.emptyText', 'library.empty', 'library.emptyText', 'library.openYtm',
     'search.empty', 'search.emptyText', 'search.clear', 'artist.empty',
     'player.seek', 'player.volume', 'player.mute', 'player.unmute',

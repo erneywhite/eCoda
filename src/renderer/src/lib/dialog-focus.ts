@@ -31,6 +31,58 @@ export interface DialogFocusOptions {
   fallback?: 'first' | 'node'
 }
 
+// Where focus goes back to when a dialog or menu closes. Remembers the
+// element plus its place among elements of the same kind in its list, so
+// when the element itself is gone (a removed row, a view that changed) the
+// row that took its place, or the stable container marked with
+// `data-focus-fallback`, gets focus instead of <body>.
+export interface FocusReturn {
+  restore: () => void
+}
+
+// Same tag and first class: the "kind" of a row-like element.
+function kindSelector(el: HTMLElement): string {
+  const cls = el.classList[0]
+  return el.tagName.toLowerCase() + (cls ? '.' + CSS.escape(cls) : '')
+}
+
+// Index of the element to focus among `count` same-kind elements, given
+// the index the original had: the same slot, or the last one when the list
+// got shorter; -1 when the list is empty.
+export function fallbackIndex(oldIndex: number, count: number): number {
+  if (count <= 0) return -1
+  return Math.min(Math.max(oldIndex, 0), count - 1)
+}
+
+export function rememberFocus(el: HTMLElement | null): FocusReturn {
+  if (!el) return { restore: () => undefined }
+  const list = el.parentElement?.closest<HTMLElement>('ul, ol, [role="list"], [role="listbox"]') ?? null
+  const sel = kindSelector(el)
+  const index = list ? Array.from(list.querySelectorAll<HTMLElement>(sel)).indexOf(el) : -1
+  const container = el.closest<HTMLElement>('[data-focus-fallback]')
+  return {
+    restore() {
+      if (el.isConnected) {
+        el.focus({ preventScroll: true })
+        return
+      }
+      if (list && list.isConnected && index >= 0) {
+        const items = Array.from(list.querySelectorAll<HTMLElement>(sel))
+        const i = fallbackIndex(index, items.length)
+        if (i >= 0) {
+          items[i].focus({ preventScroll: true })
+          return
+        }
+      }
+      const target =
+        container && container.isConnected
+          ? container
+          : document.querySelector<HTMLElement>('[data-focus-fallback]')
+      target?.focus({ preventScroll: true })
+    }
+  }
+}
+
 // Open dialogs, topmost last. Only the topmost one traps Tab.
 const stack: HTMLElement[] = []
 
@@ -61,7 +113,11 @@ export function dialogFocus(
   node: HTMLElement,
   opts: DialogFocusOptions = {}
 ): { destroy: () => void } {
-  const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  const previous = rememberFocus(
+    document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+      ? document.activeElement
+      : null
+  )
   if (stack.length === 0) document.addEventListener('keydown', onDocumentKeyDown, true)
   stack.push(node)
   let raf = 0
@@ -85,7 +141,15 @@ export function dialogFocus(
       // top, or a click elsewhere, keeps its own focus.
       const active = document.activeElement
       const lost = !active || active === document.body || node.contains(active)
-      if (lost && previous && previous.isConnected) previous.focus({ preventScroll: true })
+      if (!lost) return
+      previous.restore()
+      // The action that closed the dialog may still remove the opener (an
+      // optimistic row removal lands on the next update): check once more
+      // after it.
+      requestAnimationFrame(() => {
+        const now = document.activeElement
+        if (!now || now === document.body) previous.restore()
+      })
     }
   }
 }

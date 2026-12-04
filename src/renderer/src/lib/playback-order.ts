@@ -298,12 +298,14 @@ export function listUpcoming<T extends OrderRow>(
 }
 
 // Tail rows still to come: after the tail cursor, or the whole tail while
-// the list is playing.
+// the list is playing. Rows in `skipKeys` (failed) are left out: they will
+// not play, so they neither count as upcoming nor get listed.
 export function tailUpcoming<T extends OrderRow>(
   tail: readonly T[],
   cursor: ListCursor | null,
   currentId: string,
-  limit: number
+  limit: number,
+  skipKeys?: ReadonlySet<string>
 ): { track: T; index: number }[] {
   const out: { track: T; index: number }[] = []
   let start = 0
@@ -313,7 +315,7 @@ export function tailUpcoming<T extends OrderRow>(
   }
   for (let i = start; i < tail.length && out.length < limit; i++) {
     const r = tail[i]
-    if (!playable(r) || r.id === currentId) continue
+    if (!playable(r) || r.id === currentId || skipped(r, skipKeys)) continue
     out.push({ track: r, index: i })
   }
   return out
@@ -371,7 +373,7 @@ export function tailSeed<T extends OrderRow>(inp: TailSeedInput<T>): string | nu
   if (inp.repeat !== 'off') return null
   const ok = (r: T | undefined): r is T => !!r && playable(r) && !skipped(r, skipKeys)
   if (cursor?.tail) {
-    if (tailUpcoming(tail, cursor, currentId, 3).length > 2) return null
+    if (tailUpcoming(tail, cursor, currentId, 3, skipKeys).length > 2) return null
     for (let i = tail.length - 1; i >= 0; i--) if (ok(tail[i])) return tail[i].id
     return currentId || null
   }
@@ -398,4 +400,47 @@ export function tailSeed<T extends OrderRow>(inp: TailSeedInput<T>): string | nu
     if (++count > 1) return null
   }
   return last ? last.id : currentId || null
+}
+
+export interface TailComingInput<T extends OrderRow> extends TailSeedInput<T> {
+  // The «continue with similar tracks» setting.
+  enabled: boolean
+  online: boolean
+  // The last fetch for this list failed or brought nothing new.
+  exhausted: boolean
+  // A fetch is running right now.
+  fetching: boolean
+  // Seeds already asked for this list.
+  tried: ReadonlySet<string>
+  isValidId?: (id: string) => boolean
+}
+
+// Whether similar tracks will still arrive for the current list (a fetch
+// is running, due now, or due once the list gets to its last rows). Up next
+// only promises them when this holds; the caller asks it when no tail rows
+// are left to show.
+export function tailComing<T extends OrderRow>(inp: TailComingInput<T>): boolean {
+  if (!inp.enabled || inp.repeat !== 'off' || inp.exhausted) return false
+  if (inp.fetching) return true
+  if (!inp.online) return false
+  const seed = tailSeed(inp)
+  if (seed) return !inp.tried.has(seed) && (inp.isValidId ? inp.isValidId(seed) : true)
+  // Nothing due yet. Inside the tail that means more rows are still ahead;
+  // in the list a batch comes near its end, unless one is already there.
+  if (inp.cursor?.tail) return false
+  return inp.tail.length === 0
+}
+
+// Shuffle rounds with repeat 'all': true once every playable row that is
+// not skipped (failed) has played, so the caller starts a new round.
+export function shuffleRoundDone<T extends OrderRow>(
+  list: readonly T[],
+  played: ReadonlySet<string>,
+  skipKeys?: ReadonlySet<string>
+): boolean {
+  for (const r of list) {
+    if (!playable(r) || skipped(r, skipKeys)) continue
+    if (!played.has(rowKeyOf(r))) return false
+  }
+  return true
 }

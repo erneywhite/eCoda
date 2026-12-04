@@ -12,6 +12,8 @@ import {
   pickShuffleIndex,
   rebaseCursor,
   rowKeyOf,
+  shuffleRoundDone,
+  tailComing,
   tailSeed,
   tailUpcoming
 } from '../src/renderer/src/lib/playback-order.ts'
@@ -372,6 +374,108 @@ const next = (list, cursor, extra = {}) =>
   }
   assert.notEqual(translate('en', 'np.similar'), translate('ru', 'np.similar'))
   assert.equal(translate('ru', 'np.labelFromSimilar', { title: 'X' }), 'Сейчас играет · из «X» · похожие')
+}
+
+// 22. Failed tail rows don't count as upcoming: a new batch is still asked
+// for, and Up next doesn't list them.
+{
+  const S1 = { id: 'S1' }
+  const S2 = { id: 'S2' }
+  const S3 = { id: 'S3' }
+  const S4 = { id: 'S4' }
+  const ids = (xs) => xs.map((x) => x.track.id)
+  const tail = [S1, S2, S3, S4]
+  const atS1 = { key: 'S1', index: 0, tail: true }
+  const failed = new Set(['S2', 'S3', 'S4'])
+  assert.deepEqual(ids(tailUpcoming(tail, atS1, 'S1', 10, failed)), [])
+  assert.deepEqual(ids(tailUpcoming(tail, atS1, 'S1', 10)), ['S2', 'S3', 'S4'])
+  const seedIn = (skipKeys) =>
+    tailSeed({ list: [A], cursor: atS1, currentId: 'S1', shuffle: false, repeat: 'off', tail, skipKeys })
+  assert.equal(seedIn(undefined), null)
+  // Every later row failed: seeded by the last row that can play (S1).
+  assert.equal(seedIn(failed), 'S1')
+  // Two failed, two playable ahead: still due (two or fewer left).
+  assert.equal(seedIn(new Set(['S2', 'S3'])), 'S4')
+}
+
+// 23. Whether similar tracks will still come (Up next's promise).
+{
+  const S1 = { id: 'S1' }
+  const base = {
+    list: [A, B, C, D],
+    cursor: cur('A', 0),
+    currentId: 'A',
+    shuffle: false,
+    repeat: 'off',
+    tail: [],
+    enabled: true,
+    online: true,
+    exhausted: false,
+    fetching: false,
+    tried: new Set()
+  }
+  const coming = (extra) => tailComing({ ...base, ...extra })
+  // Early in the list: a batch will come near the end.
+  assert.equal(coming({}), true)
+  // Off, offline, repeat or a failed fetch: nothing comes.
+  assert.equal(coming({ enabled: false }), false)
+  assert.equal(coming({ online: false }), false)
+  assert.equal(coming({ repeat: 'all' }), false)
+  assert.equal(coming({ exhausted: true }), false)
+  // A running fetch counts even offline.
+  assert.equal(coming({ online: false, fetching: true }), true)
+  // Last row, its seed not asked yet / already asked.
+  const last = { cursor: cur('D', 3), currentId: 'D' }
+  assert.equal(coming(last), true)
+  assert.equal(coming({ ...last, tried: new Set(['D']) }), false)
+  // An invalid seed id can't be fetched.
+  assert.equal(coming({ ...last, isValidId: () => false }), false)
+  // In the list with a batch already there whose rows all failed: no more.
+  assert.equal(coming({ tail: [S1], skipKeys: new Set(['S1']) }), false)
+  // In the tail with nothing playable left and the seed already asked.
+  const inTail = { cursor: { key: 'S1', index: 0, tail: true }, currentId: 'S1', tail: [S1] }
+  assert.equal(coming(inTail), true)
+  assert.equal(coming({ ...inTail, tried: new Set(['S1']) }), false)
+}
+
+// 24. Shuffle rounds with repeat 'all' end once every row that can play
+// (not failed, not unavailable) has played.
+{
+  const U = { id: 'U', unavailable: true }
+  const list = [A, B, C, U]
+  assert.equal(shuffleRoundDone(list, new Set(['A', 'B'])), false)
+  assert.equal(shuffleRoundDone(list, new Set(['A', 'B', 'C'])), true)
+  // C failed: the round is done without it.
+  assert.equal(shuffleRoundDone(list, new Set(['A', 'B']), new Set(['C'])), true)
+}
+
+// 25. Shuffle without a played set (similar tracks off) keeps the old
+// endless random order: it never ends by itself.
+{
+  const list = [A, B, C]
+  const p = pickNext({
+    list,
+    cursor: cur('C', 2),
+    currentId: 'C',
+    queue: [],
+    shuffle: true,
+    repeat: 'off',
+    random: () => 0
+  })
+  assert.equal(p.source, 'list')
+  assert.equal(p.track, A)
+}
+
+// 26. A tail track picked without an explicit cursor (Retry after a failure)
+// gets a tail cursor, so its end continues the tail.
+{
+  const S1 = { id: 'S1' }
+  const S2 = { id: 'S2' }
+  const c = cursorForAny([A, B], [S1, S2], S1)
+  assert.deepEqual(c, { key: 'S1', index: 0, tail: true })
+  const p = pickNext({ list: [A, B], cursor: c, currentId: 'S1', queue: [], shuffle: false, repeat: 'off', tail: [S1, S2] })
+  assert.equal(p.source, 'tail')
+  assert.equal(p.track, S2)
 }
 
 console.log('playback-order: all tests passed')
