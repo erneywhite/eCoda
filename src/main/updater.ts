@@ -6,8 +6,9 @@ import {
   powerMonitor
 } from 'electron'
 import { autoUpdater } from 'electron-updater'
-import { readFileSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { execFile } from 'node:child_process'
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import {
   addAnnouncedRecommended,
   flushPendingConfigWrite,
@@ -21,6 +22,7 @@ import { cancelAllDownloads } from './downloads'
 import { killYtdlpDaemonNow } from './ytdlp'
 import {
   checkFailureOutcome,
+  isPerMachineInstall,
   judgeStartup,
   mayAutoInstall,
   parseRecommendation,
@@ -319,6 +321,11 @@ export async function startUpdater(h: UpdaterHooks): Promise<void> {
   if (started) return
   started = true
   hooks = h
+  // Registered before any await and before electron-updater's own
+  // once('quit') (added when a download finishes), so the install-on-quit
+  // flags are final by the time that handler reads them.
+  app.on('quit', (_e, code) => onQuit(code))
+  detectPerMachineFromRegistry()
   try {
     state.autoUpdate = await getAutoUpdate()
   } catch {
@@ -365,9 +372,6 @@ export async function startUpdater(h: UpdaterHooks): Promise<void> {
       setTimeout(() => void checkForUpdates('background'), RESUME_CHECK_DELAY_MS)
     }
   })
-  // Registered before electron-updater's own once('quit'), so the
-  // autoInstallOnAppQuit flag is final by the time that handler reads it.
-  app.on('quit', (_e, code) => onQuit(code))
 }
 
 export async function checkForUpdates(mode: 'manual' | 'background'): Promise<UpdateState> {
@@ -539,6 +543,7 @@ async function installNow(): Promise<{ ok: boolean }> {
   } catch (err) {
     console.warn('[updater] marker write failed:', err)
   }
+  requireAdminForPerMachine()
   try {
     autoUpdater.quitAndInstall(true, true)
   } catch (err) {
@@ -591,6 +596,52 @@ export async function setAutoUpdateMode(on: boolean): Promise<UpdateState> {
   return snapshot()
 }
 
+// A per-machine install updates through elevate.exe, so the installer starts
+// with admin rights instead of relaunching itself via its UAC plugin (whose
+// helper window showed up as a blank black rectangle during the update).
+// The flag normally comes from latest.yml, which is shared with per-user
+// installs, so it is set here, for this install only.
+// shortcut: writes electron-updater's internal downloadedFileInfo (6.8.x); revisit on an electron-updater upgrade.
+// The NSIS installer itself decides "per machine" from HKLM\SOFTWARE\<app
+// GUID>\InstallLocation; an all-users install in a custom folder (not under
+// Program Files) is caught here. Read once, asynchronously, at start.
+const APP_GUID = 'a86629d4-7681-5e34-8c12-616df683f704'
+let perMachineByRegistry = false
+function detectPerMachineFromRegistry(): void {
+  if (process.platform !== 'win32' || !app.isPackaged) return
+  execFile(
+    'reg',
+    ['query', `HKLM\\SOFTWARE\\${APP_GUID}`, '/v', 'InstallLocation', '/reg:64'],
+    { windowsHide: true, timeout: 5000 },
+    (err, stdout) => {
+      if (err) return
+      const m = /InstallLocation\s+REG_\w+\s+(.+)/i.exec(String(stdout))
+      const loc = m ? m[1].trim().replace(/[\\/]+$/, '').toLowerCase() : ''
+      const here = dirname(process.execPath).replace(/[\\/]+$/, '').toLowerCase()
+      perMachineByRegistry = loc !== '' && loc === here
+    }
+  )
+}
+
+function requireAdminForPerMachine(): void {
+  if (!perMachineByRegistry && !isPerMachineInstall(process.execPath, process.env)) return
+  // Without elevate.exe the flag would make electron-updater fail to start
+  // any installer; the self-elevating path (with its blank window) still works.
+  if (!existsSync(join(process.resourcesPath, 'elevate.exe'))) {
+    console.warn('[updater] per-machine install but elevate.exe is missing; installer elevates itself')
+    return
+  }
+  const helper = (autoUpdater as unknown as { downloadedUpdateHelper?: { downloadedFileInfo?: unknown } })
+    .downloadedUpdateHelper
+  const info = helper?.downloadedFileInfo as { isAdminRightsRequired?: boolean } | null | undefined
+  if (info && typeof info === 'object') {
+    info.isAdminRightsRequired = true
+    console.log('[updater] per-machine install: running the installer elevated')
+  } else {
+    console.warn('[updater] per-machine install: downloaded file info not found, installer elevates itself')
+  }
+}
+
 function onQuit(code: number): void {
   if (state.phase === 'installing') {
     // The explicit quitAndInstall already started the installer.
@@ -609,6 +660,7 @@ function onQuit(code: number): void {
     })
   if (!isMac) autoUpdater.autoInstallOnAppQuit = will
   if (!will) return
+  requireAdminForPerMachine()
   try {
     killYtdlpDaemonNow()
     cancelAllDownloads()

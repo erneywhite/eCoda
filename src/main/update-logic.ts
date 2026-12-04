@@ -249,3 +249,22 @@ export function updateNotificationText(
     body: reason ? `${reason}\n${tail}` : tail
   }
 }
+
+// True when the running exe sits under a Program Files directory, i.e. the
+// app was installed "for all users". A silent update of such an install has
+// to run elevated; started without rights, the NSIS installer relaunches
+// itself through its UAC plugin and leaves a blank helper window on screen.
+export function isPerMachineInstall(
+  execPath: string,
+  env: Record<string, string | undefined>,
+  platform: string = process.platform
+): boolean {
+  if (platform !== 'win32' || !execPath) return false
+  const norm = (p: string): string => p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+  const exe = norm(execPath)
+  for (const key of ['ProgramFiles', 'ProgramW6432', 'ProgramFiles(x86)']) {
+    const dir = env[key]
+    if (dir && exe.startsWith(norm(dir) + '\\')) return true
+  }
+  return false
+}

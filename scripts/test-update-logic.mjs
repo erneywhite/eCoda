@@ -212,3 +212,20 @@ assert.equal(normalizeAutoContinue(undefined), false)
 assert.equal(readAutoContinue(normalizeAutoContinue(false)), false)
 
 console.log('test-update-logic: all passed')
+
+// isPerMachineInstall
+{
+  const { isPerMachineInstall } = await import('../src/main/update-logic.ts')
+  const r = String.raw
+  const env = { ProgramFiles: r`C:\Program Files`, 'ProgramFiles(x86)': r`C:\Program Files (x86)`, ProgramW6432: r`C:\Program Files` }
+  assert.equal(isPerMachineInstall(r`C:\Program Files\eCoda\eCoda.exe`, env, 'win32'), true)
+  assert.equal(isPerMachineInstall('c:/program files/ecoda/ecoda.exe', env, 'win32'), true)
+  assert.equal(isPerMachineInstall(r`C:\Program Files (x86)\eCoda\eCoda.exe`, env, 'win32'), true)
+  assert.equal(isPerMachineInstall(r`C:\Users\someone\AppData\Local\Programs\eCoda\eCoda.exe`, env, 'win32'), false)
+  // A sibling directory whose name merely starts the same is not inside.
+  assert.equal(isPerMachineInstall(r`C:\Program FilesX\eCoda\eCoda.exe`, env, 'win32'), false)
+  assert.equal(isPerMachineInstall(r`C:\Program Files\eCoda\eCoda.exe`, env, 'darwin'), false)
+  assert.equal(isPerMachineInstall('', env, 'win32'), false)
+  assert.equal(isPerMachineInstall(r`C:\Program Files\eCoda\eCoda.exe`, {}, 'win32'), false)
+  console.log('isPerMachineInstall: ok')
+}
