@@ -213,6 +213,9 @@ let needsAccessBrowser: string | null = null
 // schemes: ..."). That fetch is how the cover palette reads offline covers,
 // and <audio crossorigin> with the EQ on needs the same for offline tracks.
 // The handler already answers with Access-Control-Allow-Origin: *.
+// No bypassCSP: the renderer CSP (src/renderer/index.html) lists media:
+// explicitly in img-src, media-src and connect-src, so the scheme gets
+// exactly those three uses instead of skipping the CSP altogether.
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'media',
@@ -221,7 +224,6 @@ protocol.registerSchemesAsPrivileged([
       secure: true,
       supportFetchAPI: true,
       corsEnabled: true,
-      bypassCSP: true,
       stream: true
     }
   }
