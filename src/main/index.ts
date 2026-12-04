@@ -611,7 +611,8 @@ async function createWindow(): Promise<void> {
   // The window only ever shows our own UI. Without this, a link or a file
   // dropped onto the window would navigate it, and the preload API would
   // be handed to whatever page loaded.
-  mainWindow.webContents.on('will-navigate', (event, url) => {
+  mainWindow.webContents.on('will-navigate', (event) => {
+    const url = event.url
     const devUrl = process.env['ELECTRON_RENDERER_URL']
     if (devUrl && url.startsWith(devUrl)) return
     event.preventDefault()
@@ -677,12 +678,16 @@ app.whenReady().then(async () => {
     const kind = u.hostname
     const videoId = u.pathname.replace(/^\//, '').trim()
     let path: string | null = null
-    if (!isVideoId(videoId)) return new Response('not found', { status: 404 })
+    // corsEnabled scheme: error responses need ACAO too, or a missing file
+    // surfaces as a CORS failure instead of a plain !res.ok.
+    const notFound = (): Response =>
+      new Response('not found', { status: 404, headers: { 'Access-Control-Allow-Origin': '*' } })
+    if (!isVideoId(videoId)) return notFound()
     if (kind === 'audio') path = getCachedFilePath(videoId)
     else if (kind === 'thumb') path = getCachedThumbPath(videoId)
     if (!path) {
       console.warn(`[media://] not found ${kind}/${videoId} (url=${request.url})`)
-      return new Response('not found', { status: 404 })
+      return notFound()
     }
 
     let fileSize: number
@@ -690,7 +695,7 @@ app.whenReady().then(async () => {
       fileSize = statSync(path).size
     } catch (err) {
       console.warn(`[media://] stat failed for ${path}:`, err)
-      return new Response('not found', { status: 404 })
+      return notFound()
     }
 
     // Pick a MIME type the <audio>/<img> element will accept. yt-dlp's

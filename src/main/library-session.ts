@@ -21,7 +21,11 @@ export const MUSIC_PARTITION = 'persist:music'
 // zeroed like Chrome's own reduced UA. Outside Electron (unit tests under plain
 // Node) process.versions.chrome is absent, hence the fallback.
 const CHROME_MAJOR = (process.versions.chrome ?? '').split('.')[0] || '156'
-const CHROME_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`
+// The platform token follows the OS for the same reason (Sec-CH-UA-Platform
+// reports the real one); Chrome on Apple silicon also says Intel Mac OS X 10_15_7.
+const UA_PLATFORM =
+  process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'Windows NT 10.0; Win64; x64'
+const CHROME_UA = `Mozilla/5.0 (${UA_PLATFORM}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`
 
 // Imports every YouTube/Google cookie from the Netscape file yt-dlp wrote at
 // auth:connect into the persist:music session, so the webview-embedded

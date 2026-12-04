@@ -192,9 +192,9 @@ const PROXY_FETCH_TIMEOUT_MS = 25_000
 // never open popups or wander to other sites.
 function lockToYouTube(win: BrowserWindow): void {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  win.webContents.on('will-navigate', (event, url) => {
+  win.webContents.on('will-navigate', (event) => {
     try {
-      const u = new URL(url)
+      const u = new URL(event.url)
       if (u.protocol === 'https:' && isYouTubeAuthDomain(u.hostname)) return
     } catch {
       // fall through

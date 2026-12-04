@@ -1781,6 +1781,9 @@
     }
   }
 
+  // blob: URL of the current downloaded track's cover for MediaSession artwork.
+  let mediaArtworkUrl: string | null = null
+
   // Keep navigator.mediaSession in sync with the current track + play
   // state. Chromium forwards this to OS-level media controls (Windows
   // SMTC / macOS Now Playing / Linux MPRIS), so the lockscreen widget
@@ -1794,20 +1797,30 @@
       navigator.mediaSession.playbackState = 'none'
       return
     }
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: playing.title,
-      artist: playing.artist,
-      album: playing.sourceListTitle ?? '',
-      // Pass the raw YT thumbnail URL — Chromium fetches it and hands
-      // the bitmap to the OS. We don't use the media:// cached path
-      // here because SMTC / Now Playing don't speak our protocol.
-      artwork: playing.thumbnail
-        ? [
-            { src: playing.thumbnail, sizes: '256x256', type: 'image/jpeg' },
-            { src: playing.thumbnail, sizes: '512x512', type: 'image/jpeg' }
-          ]
-        : []
-    })
+    const meta = { title: playing.title, artist: playing.artist, album: playing.sourceListTitle ?? '' }
+    const thumb = playing.thumbnail
+    const art = (src: string): MediaImage[] => [
+      { src, sizes: '256x256', type: 'image/jpeg' },
+      { src, sizes: '512x512', type: 'image/jpeg' }
+    ]
+    if (thumb && thumb.startsWith('media:')) {
+      // MediaImage only accepts http(s)/data/blob, so a downloaded track's
+      // cached cover (media://thumb/…) goes to the OS as a blob: URL.
+      navigator.mediaSession.metadata = new MediaMetadata({ ...meta, artwork: [] })
+      const trackId = playing.id
+      void fetch(thumb)
+        .then((r) => (r.ok ? r.blob() : null))
+        .then((b) => {
+          if (!b || playing?.id !== trackId) return
+          if (mediaArtworkUrl) URL.revokeObjectURL(mediaArtworkUrl)
+          mediaArtworkUrl = URL.createObjectURL(b)
+          navigator.mediaSession.metadata = new MediaMetadata({ ...meta, artwork: art(mediaArtworkUrl) })
+        })
+        .catch(() => undefined)
+    } else {
+      // A remote YT thumbnail: Chromium fetches it and hands the bitmap to the OS.
+      navigator.mediaSession.metadata = new MediaMetadata({ ...meta, artwork: thumb ? art(thumb) : [] })
+    }
     navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused'
   })
 

@@ -13,6 +13,11 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const file = join(root, 'out', 'preload', 'index.js')
 
 if (!existsSync(file)) {
+  // After `npm run build` (postbuild passes --require-build) a missing file is a failure.
+  if (process.argv.includes('--require-build')) {
+    console.error('test-preload-bundle: out/preload/index.js missing after build')
+    process.exit(1)
+  }
   console.log('test-preload-bundle: SKIPPED (out/preload/index.js missing, run `npm run build` first)')
   process.exit(0)
 }

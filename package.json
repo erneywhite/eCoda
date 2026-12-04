@@ -17,7 +17,7 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
-    "postinstall": "node scripts/fetch-ytdlp.mjs && node scripts/fetch-deno.mjs && node scripts/fetch-python.mjs",
+    "postinstall": "node scripts/fetch-ytdlp.mjs && node scripts/fetch-deno.mjs && node scripts/fetch-python.mjs && (node node_modules/electron/install.js || echo \"electron binary not fetched: run npx install-electron\")",
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
     "typecheck:web": "svelte-check --tsconfig ./tsconfig.web.json",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
@@ -25,7 +25,8 @@
     "build:mac": "npm run build && electron-builder --mac",
     "release:win": "npm run build && electron-builder --win --publish always",
     "release:mac": "npm run build && electron-builder --mac --publish always",
-    "release": "npm run build && electron-builder --win --publish always"
+    "release": "npm run build && electron-builder --win --publish always",
+    "postbuild": "node scripts/test-preload-bundle.mjs --require-build"
   },
   "engines": {
     "node": ">=22.12"
