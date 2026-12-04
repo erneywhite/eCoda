@@ -11,6 +11,7 @@ import {
   parseAccountMenu,
   parseAccountsListEmail,
   pickIndex,
+  shouldRetryOnDefaultIndex,
   upsizePhoto
 } from '../src/main/account-parse.ts'
 
@@ -217,5 +218,12 @@ assert.deepEqual(decideStatus({ connected: true, accounts: two, selectedChannelI
 
 assert.equal(idTail(CH_A), '…aaaa')
 assert.equal(idTail(''), '(none)')
+
+// Discovery retry from index 0: only for auth-shaped failures on a non-default index.
+assert.equal(shouldRetryOnDefaultIndex('auth', 1), true)
+assert.equal(shouldRetryOnDefaultIndex('auth', 0), false)
+assert.equal(shouldRetryOnDefaultIndex('network', 2), false)
+assert.equal(shouldRetryOnDefaultIndex('timeout', 2), false)
+assert.equal(shouldRetryOnDefaultIndex(null, 3), false)
 
 console.log('ok')

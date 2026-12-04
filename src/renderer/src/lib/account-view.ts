@@ -32,7 +32,8 @@ export interface AccountNote {
 
 export interface AccountViewModel {
   // What the main card shows:
-  //   loading — skeleton; error — humanized state.error + retry;
+  //   loading — skeleton; error — humanized state.error + retry (only when
+  //   there is no account list to show; see `failed`);
   //   empty — discovery found no signed-in account; none — not connected;
   //   account — `current` with its details.
   card: 'loading' | 'error' | 'empty' | 'account' | 'none'
@@ -47,6 +48,9 @@ export interface AccountViewModel {
   notes: AccountNote[]
   // A discovery is running (the refresh button shows it).
   busy: boolean
+  // The last discovery failed. With a list still known, the card keeps
+  // showing it and the error goes under it as a note, with a retry button.
+  failed: boolean
 }
 
 function byChannel(list: AccountInfo[], id: string | null): AccountInfo | null {
@@ -65,15 +69,19 @@ export function accountView(s: AccountState | null, browser: string): AccountVie
     list: [],
     selectedId: null,
     notes: [],
-    busy: true
+    // No state yet (the first getState failed or is still pending): the
+    // refresh button must stay usable, it is the only way to retry.
+    busy: false,
+    failed: false
   }
   if (!s) return vm
   vm.busy = s.status === 'loading'
+  vm.failed = s.status === 'error'
   if (s.status === 'not-connected') {
     vm.card = 'none'
     return vm
   }
-  if (s.status === 'error') {
+  if (s.status === 'error' && s.accounts.length === 0) {
     vm.card = 'error'
     return vm
   }

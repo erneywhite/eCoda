@@ -1288,7 +1288,12 @@ async function silentReconnect(): Promise<void> {
   // On success the reconnect already resolved the account. Otherwise the
   // app keeps running on the cookies it has, so the index must still be
   // checked: a wrong one would silently show another account's library.
-  if (outcome !== 'ok') await resolveAccountBounded('startup', () => epoch === authEpoch)
+  // No auth:refreshed follows on this path, and the auth gate has already
+  // let the renderer load on the primed index: tell it when that was wrong.
+  if (outcome !== 'ok') {
+    const changed = await resolveAccountBounded('startup', () => epoch === authEpoch)
+    if (changed && epoch === authEpoch) notifyAccountSwitch()
+  }
 }
 
 // The active account index changed outside a reconnect (account picked in
@@ -1305,23 +1310,31 @@ function notifyAccountSwitch(): void {
 // through notifyAccountSwitch instead.
 const ACCOUNT_WAIT_MS = 10_000
 
-async function resolveAccountBounded(reason: AccountReason, isCurrent: () => boolean): Promise<void> {
+// Resolves to true when the active index changed within the bound (the
+// caller decides whether its own follow-up already reloads the renderer).
+// A change after the bound is announced here through notifyAccountSwitch.
+async function resolveAccountBounded(reason: AccountReason, isCurrent: () => boolean): Promise<boolean> {
   let settled = false
   const run = resolveActiveAccount(reason, isCurrent).then(
     (changed) => {
       if (changed && settled) notifyAccountSwitch()
+      return changed
     },
-    (err) => console.warn(`[accounts] ${reason}: resolve failed:`, err)
+    (err) => {
+      console.warn(`[accounts] ${reason}: resolve failed:`, err)
+      return false
+    }
   )
   let timer: ReturnType<typeof setTimeout> | undefined
-  await Promise.race([
+  const changed = await Promise.race([
     run,
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, ACCOUNT_WAIT_MS)
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), ACCOUNT_WAIT_MS)
     })
   ])
   clearTimeout(timer)
   settled = true
+  return changed
 }
 
 // Refreshes the cookies file from the currently-installed-and-configured

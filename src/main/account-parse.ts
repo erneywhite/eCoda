@@ -234,3 +234,12 @@ export function decideStatus(o: {
 export function idTail(channelId: string): string {
   return channelId ? `…${channelId.slice(-4)}` : '(none)'
 }
+
+// Discovery failed while requests point at a non-default index (`errCode` is
+// the ECODA_ERR code of the failure, null when uncoded): worth one more try
+// from index 0, because the proxy page loaded for a vanished account may
+// carry no usable ytcfg. Only auth-shaped failures qualify; a network outage
+// would fail on index 0 just the same.
+export function shouldRetryOnDefaultIndex(errCode: string | null, activeIndex: number): boolean {
+  return activeIndex > 0 && errCode === 'auth'
+}

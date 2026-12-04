@@ -52,9 +52,12 @@ function view(s, browser = 'Firefox') {
 
 // ---- accountView ----
 {
+  // No state yet: skeleton, but the refresh button stays usable (retry path
+  // when the first getState failed and nothing was pushed).
   const vm = view(null)
   assert.equal(vm.card, 'loading')
-  assert.equal(vm.busy, true)
+  assert.equal(vm.busy, false)
+  assert.equal(vm.failed, false)
   assert.equal(vm.current, null)
   assert.deepEqual(vm.list, [])
 }
@@ -76,9 +79,26 @@ function view(s, browser = 'Firefox') {
   assert.equal(vm.busy, false)
 }
 {
-  const vm = view(st({ status: 'error', error: 'ECODA_ERR:network: fetch failed' }))
+  // Error with no known list: the error card.
+  const vm = view(st({ status: 'error', accounts: [], error: 'ECODA_ERR:network: fetch failed' }))
   assert.equal(vm.card, 'error')
+  assert.equal(vm.failed, true)
+  assert.equal(vm.busy, false)
   assert.deepEqual(vm.notes, [])
+}
+{
+  // Error after a good discovery: the card and the switcher stay, the error
+  // is flagged for a note + retry.
+  const vm = view(st({ status: 'error', error: 'ECODA_ERR:network: fetch failed', activeIndex: 1, selectedChannelId: B.channelId }))
+  assert.equal(vm.card, 'account')
+  assert.equal(vm.failed, true)
+  assert.equal(vm.current, B)
+  assert.deepEqual(vm.list, [A, B])
+  assert.equal(vm.selectedId, B.channelId)
+}
+{
+  const vm = view(st())
+  assert.equal(vm.failed, false)
 }
 {
   // ok, two accounts, the second selected and active

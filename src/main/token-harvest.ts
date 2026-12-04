@@ -67,18 +67,21 @@ export async function harvestTokens(): Promise<HarvestedTokens | null> {
   if (cache && Date.now() - cache.at < TTL_MS) return cache.tokens
   if (inflight) return inflight
   const authUser = getActiveAuthUser()
-  inflight = doHarvest()
+  const p = doHarvest(authUser)
+  inflight = p
   try {
-    const r = await inflight
+    const r = await p
     // Tokens harvested for an index that is no longer active are not kept.
     if (r && authUser === getActiveAuthUser()) cache = { tokens: r, at: Date.now() }
     return r
   } finally {
-    inflight = null
+    // An account switch may have started a newer harvest meanwhile: leave
+    // that one in place for the callers joining it.
+    if (inflight === p) inflight = null
   }
 }
 
-async function doHarvest(): Promise<HarvestedTokens | null> {
+async function doHarvest(authUser: number): Promise<HarvestedTokens | null> {
   // Make sure cookies are loaded into the partition before we open a
   // window on it. Idempotent and cheap if they're already there.
   await importCookiesToMusicSession().catch(() => undefined)
@@ -100,7 +103,7 @@ async function doHarvest(): Promise<HarvestedTokens | null> {
     const t0 = Date.now()
     // Use a small page that still bootstraps ytcfg — the explore page
     // loads faster than the heavy "Home" feed.
-    await win.loadURL(musicUrl(getActiveAuthUser()), { userAgent: undefined })
+    await win.loadURL(musicUrl(authUser), { userAgent: undefined })
 
     // ytcfg is populated synchronously by an inline <script> in the
     // initial HTML, so by did-finish-load it's there. Read it.
@@ -161,6 +164,11 @@ let proxyGen = 0
 // session refresh used to kill concurrent library loads that way). Counted
 // per window, so one stuck call can pin only its own window.
 const proxyInFlight = new Map<BrowserWindow, number>()
+// Account index each proxy window's page was loaded for. A call without an
+// explicit index sends this one, so the header always names the same
+// account as the page's ytcfg, even if the active index changed between
+// handing out the window and building the request.
+const proxyAuthUser = new WeakMap<BrowserWindow, number>()
 const retiringWindows = new Set<BrowserWindow>()
 let sweepScheduled = false
 // Upper bound for one proxied call. The in-page fetch aborts a bit earlier,
@@ -205,6 +213,7 @@ async function getProxyWindow(): Promise<BrowserWindow> {
     })
     lockToYouTube(win)
     try {
+      proxyAuthUser.set(win, authUser)
       await win.loadURL(musicUrl(authUser))
     } catch (err) {
       win.destroy()
@@ -342,9 +351,8 @@ async function attemptInnertube(
 ): Promise<unknown> {
   let res: { status: number; text: string }
   const win = await getProxyWindow()
-  // Read after the window: the page was loaded for the active index, and the
-  // header must name the same account as the page's ytcfg.
-  const authUser = authUserOverride ?? getActiveAuthUser()
+  // The page's own index (see proxyAuthUser), not the global one.
+  const authUser = authUserOverride ?? proxyAuthUser.get(win) ?? getActiveAuthUser()
   proxyInFlight.set(win, (proxyInFlight.get(win) ?? 0) + 1)
   try {
     const bodyJson = JSON.stringify(body)

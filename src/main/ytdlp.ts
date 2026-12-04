@@ -445,7 +445,10 @@ export async function checkBrowserLogin(
       '--simulate',
       '--no-warnings',
       'https://www.youtube.com/playlist?list=LL'
-    ])
+      // Account 0 on purpose: the check only asks whether the browser is
+      // signed in at all, and the LL page is fetched without the account
+      // patch, so any other index would mix two accounts in one request.
+    ], 0)
     await run(cmd, args, { maxBuffer: 10 * 1024 * 1024, env: { ...ytdlpEnv, ...extraEnv } })
     if (!stillCurrent()) {
       console.warn('[verifyBrowserLogin] superseded by connect/disconnect; cookies not saved')

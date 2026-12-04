@@ -3143,12 +3143,28 @@
     }
   })
 
+  // Move focus into the chooser when it opens, so Tab/Enter stop acting on
+  // the controls behind the backdrop: the selected (or first) account row.
+  let acctChooserEl = $state<HTMLElement | null>(null)
+  $effect(() => {
+    const el = acctChooserEl
+    if (!accountChooser || !el) return
+    const raf = requestAnimationFrame(() => {
+      const target =
+        el.querySelector<HTMLElement>('.acct-row[aria-pressed="true"]:not(:disabled)') ??
+        el.querySelector<HTMLElement>('.acct-row:not(:disabled)') ??
+        el
+      target.focus()
+    })
+    return () => cancelAnimationFrame(raf)
+  })
+
   function closeAccountChooser(): void {
     accountChooser = null
   }
 
   async function selectAccount(a: AccountInfo): Promise<void> {
-    if (accountBusyId) return
+    if (accountBusyId || accountRefreshing || acctView.busy) return
     if (accountState?.status === 'ok' && accountState.selectedChannelId === a.channelId) {
       closeAccountChooser()
       return
@@ -3169,10 +3185,13 @@
   }
 
   async function refreshAccounts(): Promise<void> {
-    if (accountRefreshing) return
+    if (accountRefreshing || accountBusyId) return
     accountRefreshing = true
     try {
-      applyAccountState(await window.api.account.refresh())
+      // The result is not applied here: main pushes every state change on
+      // account:state, in order, and a returned snapshot could be older than
+      // a push from a select that finished meanwhile.
+      await window.api.account.refresh()
     } catch (err) {
       showToast(errText(presentError(err, 'account')))
     } finally {
@@ -4789,7 +4808,7 @@
       class:selected={selectedId === a.channelId}
       aria-pressed={selectedId === a.channelId}
       aria-busy={busy}
-      disabled={accountBusyId != null}
+      disabled={accountBusyId != null || accountRefreshing || acctView.busy}
       title={busy ? t('account.switching') : undefined}
       onclick={() => void selectAccount(a)}
     >
@@ -6199,6 +6218,7 @@
               {:else if settingsSection === 'account'}
                 {@const av = acctView}
                 {@const busyRefresh = accountRefreshing || av.busy}
+                {@const refreshLocked = busyRefresh || accountBusyId != null}
                 <section class="set-group">
                   <div class="set-row acct-main">
                     {#if av.card === 'loading'}
@@ -6244,12 +6264,12 @@
                     <div class="set-row-ctl acct-btns">
                       <button
                         class="settings-btn"
-                        disabled={busyRefresh}
+                        disabled={refreshLocked}
                         onclick={() => void refreshAccounts()}
                       >
                         {#if busyRefresh}
                           {t('settings.account.refreshing')}
-                        {:else if av.card === 'error'}
+                        {:else if av.failed}
                           {t('settings.account.retry')}
                         {:else}
                           {t('settings.account.refresh')}
@@ -6260,8 +6280,12 @@
                       </button>
                     </div>
                   </div>
-                  {#if av.notes.length > 0}
+                  {#if av.notes.length > 0 || (av.failed && av.card === 'account' && accountError)}
                     <div class="acct-notes">
+                      {#if av.failed && av.card === 'account' && accountError}
+                        <!-- The list below is from the last good discovery. -->
+                        <p class="acct-note warn" role="status">{errText(accountError)}</p>
+                      {/if}
                       {#each av.notes as n (n.key)}
                         <p class="acct-note" class:warn={n.key !== 'account.needsChoice'}>
                           {t(n.key, n.vars)}
@@ -7395,6 +7419,7 @@
         aria-modal="true"
         aria-labelledby="acct-chooser-title"
         tabindex="-1"
+        bind:this={acctChooserEl}
       >
         <h3 class="access-title" id="acct-chooser-title">{t('account.chooser.title')}</h3>
         <div class="confirm-message">
@@ -10769,6 +10794,11 @@
   .acct-avatar.big {
     width: 56px;
     height: 56px;
+  }
+  /* .skel is defined later with the same specificity and would make the
+     placeholder a rounded square. */
+  .skel.acct-avatar {
+    border-radius: 50%;
   }
   .acct-avatar img {
     width: 100%;
