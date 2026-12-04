@@ -1,8 +1,24 @@
+// fresh: never return a cached URL (the last one failed to play).
+// skipOffline: bypass the downloaded media:// file (it failed to play).
+export interface ResolveOptions {
+  fresh?: boolean
+  skipOffline?: boolean
+}
+
 export interface ResolvedAudio {
   title: string
   format: string
   streamUrl: string
+  source: 'offline' | 'cache' | 'network'
+  // ms epoch from googlevideo's expire=, null for media:// or unknown.
+  expiresAt: number | null
 }
+
+// Rejections from audio:resolve and metadata:* carry
+// `ECODA_ERR:<code>: <detail>` somewhere in the message (Electron prefixes
+// its own text), so match it with /ECODA_ERR:([a-z-]+):/.
+// audio:resolve codes: auth | network | unavailable | timeout | resolve | invalid.
+// metadata codes: auth | network | http | unknown.
 
 export interface DetectedBrowser {
   id: string
@@ -177,6 +193,9 @@ export interface LastSession {
   sourceListId?: string
   sourceListTitle?: string
   currentTime: number
+  // Index of the playing row in sourceList (stored verbatim; absent in
+  // sessions saved by older versions).
+  cursorIndex?: number
 }
 
 export interface CacheVerifyResult {
@@ -208,7 +227,7 @@ export interface DownloadsPlaylistView {
 }
 
 export interface EcodaApi {
-  resolveAudio: (input: string) => Promise<ResolvedAudio>
+  resolveAudio: (input: string, opts?: ResolveOptions) => Promise<ResolvedAudio>
   prefetchAudio: (ids: string[]) => Promise<boolean>
   auth: {
     browsers: () => Promise<DetectedBrowser[]>
@@ -222,7 +241,8 @@ export interface EcodaApi {
     onNeedsAccess: (cb: (browser: string) => void) => () => void
     openAccessSettings: () => Promise<boolean>
     relaunch: () => Promise<boolean>
-    onRefreshed: (cb: () => void) => () => void
+    onRefreshed: (cb: (info: { reason: 'startup' | 'auth-error' }) => void) => () => void
+    onExpired: (cb: (info: { reason: 'logged-out' | 'rejected' }) => void) => () => void
   }
   metadata: {
     search: (query: string) => Promise<SearchResult[]>
@@ -335,6 +355,9 @@ export interface EcodaApi {
   session: {
     get: () => Promise<LastSession | null>
     set: (s: LastSession) => Promise<void>
+    // Cheap position update for the saved session's track; ignored for any
+    // other track id. Main writes it to disk at most every ~10 s.
+    setPosition: (trackId: string, time: number) => Promise<void>
     clear: () => Promise<void>
   }
   debug: {

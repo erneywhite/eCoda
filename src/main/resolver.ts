@@ -1,87 +1,106 @@
 import { resolveAudio, type ResolvedAudio } from './ytdlp'
-import { extractStreamUrlViaPage } from './metadata'
 import { getCachedFilePath } from './downloads'
+import { StreamUrlCache, parseExpireMs } from './resolver-cache'
 
-// Resolves audio stream URLs with a three-layer strategy:
-//   1. Per-track cache so a re-click is instant.
-//   2. Fast path: page-proxy /player call (~200-400ms, returns direct
-//      URL for logged-in Premium accounts).
-//   3. yt-dlp fallback (~4-5s) when the fast path doesn't return a URL
-//      we can use as-is (only signatureCipher, no streamingData, etc.).
+// Resolves audio stream URLs:
+//   1. Offline file from the download cache (media://), unless skipped.
+//   2. Per-track cache of resolved URLs, valid while the URL's own
+//      `expire=` leaves enough margin (see resolver-cache.ts), so a
+//      prefetched URL still plays when its track starts much later.
+//   3. yt-dlp (daemon pool, per-call spawn as a fallback).
 //
-// URLs expire after ~6h; we use a conservative TTL of a few minutes so
-// the cache can never go stale within a session.
+// The renderer asks for `fresh` after a stream error: the cached URL is
+// dropped and never handed back, so a dead URL can't loop.
 
-interface CacheEntry {
-  result: ResolvedAudio
-  resolvedAt: number
+export interface ResolveOptions {
+  fresh?: boolean
+  skipOffline?: boolean
 }
 
-const CACHE_TTL_MS = 4 * 60 * 1000
-const cache = new Map<string, CacheEntry>()
-const inflight = new Map<string, Promise<ResolvedAudio>>()
+export type ResolvedAudioIpc = ResolvedAudio & {
+  source: 'offline' | 'cache' | 'network'
+  // ms epoch from googlevideo's expire=, null for media:// or unknown.
+  expiresAt: number | null
+}
+
+interface Inflight {
+  promise: Promise<ResolvedAudioIpc>
+  fresh: boolean
+}
+
+const cache = new StreamUrlCache<ResolvedAudio>()
+const inflight = new Map<string, Inflight>()
+// Bumped on disconnect. A resolve that started under the old session must
+// not repopulate the cache with that account's URL when it lands later.
+let generation = 0
 
 let prefetchQueue: { videoId: string; browser: string }[] = []
 let prefetchWorking = false
 
-function fresh(entry: CacheEntry | undefined): boolean {
-  return !!entry && Date.now() - entry.resolvedAt < CACHE_TTL_MS
-}
-
-// Resolves a track, hitting the cache when fresh and deduplicating
+// Resolves a track, hitting the cache when valid and deduplicating
 // concurrent calls for the same id so a double-click doesn't fork yt-dlp.
-export async function resolveCached(videoId: string, browser: string): Promise<ResolvedAudio> {
+export async function resolveCached(
+  videoId: string,
+  browser: string,
+  opts: ResolveOptions = {}
+): Promise<ResolvedAudioIpc> {
   // Highest priority: a file on disk from the user's offline-download
   // cache. Served via our media:// privileged scheme — bare file:// URLs
   // would get blocked by the renderer's webSecurity for cross-origin
-  // loads. Instant playback, works offline, no expiry.
-  const cachedPath = getCachedFilePath(videoId)
-  if (cachedPath) {
-    console.log(`[resolver] OFFLINE ${videoId}`)
-    return {
-      title: '',
-      format: cachedPath.split('.').pop() ?? 'audio',
-      // media://audio/<id> — id is in the path so case is preserved
-      // (URL parsers lowercase the host).
-      streamUrl: `media://audio/${videoId}`
+  // loads. Instant playback, works offline, no expiry. Skipped when the
+  // renderer reports the file itself failed to play.
+  if (!opts.skipOffline) {
+    const cachedPath = getCachedFilePath(videoId)
+    if (cachedPath) {
+      console.log(`[resolver] OFFLINE ${videoId}`)
+      return {
+        title: '',
+        format: cachedPath.split('.').pop() ?? 'audio',
+        // media://audio/<id> — id is in the path so case is preserved
+        // (URL parsers lowercase the host).
+        streamUrl: `media://audio/${videoId}`,
+        source: 'offline',
+        expiresAt: null
+      }
     }
   }
-  const hit = cache.get(videoId)
-  if (fresh(hit)) {
-    console.log(`[resolver] cache hit ${videoId}`)
-    return hit!.result
+
+  if (opts.fresh) {
+    cache.invalidate(videoId)
+  } else {
+    const hit = cache.get(videoId)
+    if (hit) {
+      console.log(`[resolver] cache hit ${videoId}`)
+      return { ...hit.result, source: 'cache', expiresAt: hit.expiresAt }
+    }
   }
-  const inFlight = inflight.get(videoId)
-  if (inFlight) {
+
+  // A fresh request may only join a resolve that was itself fresh: an older
+  // non-fresh one could be about to hand back the very URL that just failed.
+  const running = inflight.get(videoId)
+  if (running && (!opts.fresh || running.fresh)) {
     console.log(`[resolver] join inflight ${videoId}`)
-    return inFlight
+    return running.promise
   }
 
   const t0 = Date.now()
-  const promise = (async () => {
-    // Try the page-proxy fast path first.
-    try {
-      const fast = await extractStreamUrlViaPage(videoId)
-      if (fast) {
-        cache.set(videoId, { result: fast, resolvedAt: Date.now() })
-        console.log(
-          `[resolver] FAST ${videoId} in ${Date.now() - t0}ms (${fast.format})`
-        )
-        return fast
-      }
-      console.log(`[resolver] fast path returned null for ${videoId}, falling back to yt-dlp`)
-    } catch (err) {
-      console.warn(`[resolver] fast path threw for ${videoId}:`, err)
-    }
-    // Fallback: yt-dlp.
+  const gen = generation
+  const promise: Promise<ResolvedAudioIpc> = (async (): Promise<ResolvedAudioIpc> => {
     const result = await resolveAudio(videoId, browser)
-    cache.set(videoId, { result, resolvedAt: Date.now() })
-    console.log(`[resolver] yt-dlp ${videoId} in ${Date.now() - t0}ms`)
-    return result
+    if (gen === generation) {
+      cache.set(videoId, result)
+    } else {
+      console.log(`[resolver] session changed during resolve of ${videoId}, not caching`)
+    }
+    console.log(
+      `[resolver] yt-dlp ${videoId} in ${Date.now() - t0}ms${opts.fresh ? ' (fresh)' : ''}`
+    )
+    return { ...result, source: 'network', expiresAt: parseExpireMs(result.streamUrl) }
   })().finally(() => {
-    inflight.delete(videoId)
+    // Only drop our own entry: a later fresh resolve may have replaced it.
+    if (inflight.get(videoId)?.promise === promise) inflight.delete(videoId)
   })
-  inflight.set(videoId, promise)
+  inflight.set(videoId, { promise, fresh: !!opts.fresh })
   return promise
 }
 
@@ -90,7 +109,7 @@ export async function resolveCached(videoId: string, browser: string): Promise<R
 export function queuePrefetch(videoIds: string[], browser: string): void {
   for (const id of videoIds) {
     if (!id || !/^[\w-]{11}$/.test(id)) continue
-    if (fresh(cache.get(id))) continue
+    if (cache.get(id)) continue
     if (inflight.has(id)) continue
     if (prefetchQueue.some((q) => q.videoId === id)) continue
     prefetchQueue.push({ videoId: id, browser })
@@ -106,7 +125,7 @@ async function drainPrefetch(): Promise<void> {
   try {
     while (prefetchQueue.length > 0) {
       const next = prefetchQueue.shift()!
-      if (fresh(cache.get(next.videoId)) || inflight.has(next.videoId)) continue
+      if (cache.get(next.videoId) || inflight.has(next.videoId)) continue
       try {
         console.log(`[resolver] prefetching ${next.videoId}`)
         await resolveCached(next.videoId, next.browser)
@@ -122,7 +141,18 @@ async function drainPrefetch(): Promise<void> {
 // Drops the cache (used when the user disconnects so a different account
 // can't accidentally play back a previous account's resolved URLs).
 export function clearResolverCache(): void {
+  generation++
   cache.clear()
   inflight.clear()
   prefetchQueue = []
+}
+
+// Drops cached URLs but keeps in-flight resolves (same session). Used after
+// sleep/resume: the IP has likely changed and googlevideo URLs are bound to
+// it via ip=.
+export function dropResolverEntries(): void {
+  const n = cache.size
+  cache.clear()
+  prefetchQueue = []
+  console.log(`[resolver] dropped ${n} cached stream URL(s)`)
 }

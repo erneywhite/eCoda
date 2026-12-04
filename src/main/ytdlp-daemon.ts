@@ -1,8 +1,5 @@
-import { spawn, ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
-
-// Pending-count tracking is exposed so a pool can pick the freest
-// daemon. Used by YtdlpDaemonPool below.
 
 // Persistent yt-dlp worker. One Python process is spawned at startup
 // and reused for every resolve call. See resources/yt-dlp-daemon.py
@@ -16,11 +13,58 @@ import { createInterface, type Interface as ReadlineInterface } from 'node:readl
 // resolve through a given (browser, deno) combo still pays a one-time
 // YoutubeDL-instance build cost ~2s; subsequent resolves through the
 // same combo are pure network).
+//
+// Resilience: a daemon that keeps dying is restarted with exponential
+// backoff and, after maxFailures quick deaths in a row, marked broken for
+// BROKEN_RETRY_MS. While it is restarting or broken, resolve() rejects
+// immediately with a DaemonTransportError so the caller can fall back to a
+// per-call spawn instead of waiting on a dead worker.
+//
+// This file imports only node:* modules and uses explicit class fields (no
+// parameter properties), so scripts/test-ytdlp-daemon-node.mjs can load it
+// directly with Node's type stripping.
 
 export interface DaemonResolveResult {
   title: string
   ext: string
   url: string
+}
+
+// The daemon itself failed (exit before reply, spawn error, write failure,
+// timeout, backoff, broken). Says nothing about the track: retrying through
+// another path is meaningful.
+export class DaemonTransportError extends Error {
+  transport: boolean
+  constructor(message: string) {
+    super(message)
+    this.name = 'DaemonTransportError'
+    this.transport = true
+  }
+}
+
+// yt-dlp answered ok:false. The daemon already retried on fresh cookies, so
+// the error is about the track or the session, not the worker.
+export class DaemonExtractError extends Error {
+  transport: boolean
+  constructor(message: string) {
+    super(message)
+    this.name = 'DaemonExtractError'
+    this.transport = false
+  }
+}
+
+// Delay before the n-th consecutive restart (n >= 1): 0.5 s, 1 s, 2 s, ...
+// capped at 30 s.
+export function restartDelayMs(consecutiveFailures: number): number {
+  const n = Math.max(1, Math.floor(consecutiveFailures))
+  return Math.min(500 * 2 ** (n - 1), 30_000)
+}
+
+export interface YtdlpDaemonOptions {
+  backoff?: (consecutiveFailures: number) => number
+  now?: () => number
+  timeoutMs?: number
+  maxFailures?: number
 }
 
 interface PendingRequest {
@@ -37,31 +81,81 @@ interface DaemonResponse {
   error?: string
 }
 
+// A process that lived longer than this before dying counts as healthy:
+// the failure streak starts over.
+const HEALTHY_UPTIME_MS = 60_000
+// How long a broken daemon stays out of rotation before one more try.
+const BROKEN_RETRY_MS = 10 * 60_000
+
 export class YtdlpDaemon {
+  private readonly pythonPath: string
+  private readonly daemonScriptPath: string
+  private readonly zipappPath: () => string
+  private readonly env: NodeJS.ProcessEnv
+  private readonly backoff: (consecutiveFailures: number) => number
+  private readonly now: () => number
+  private readonly timeoutMs: number
+  private readonly maxFailures: number
+
   private proc: ChildProcess | null = null
   private stdoutReader: ReadlineInterface | null = null
   private nextId = 1
   private pending = new Map<number, PendingRequest>()
   private stopped = false
+  private consecutiveFailures = 0
+  private restartTimer: ReturnType<typeof setTimeout> | null = null
+  private startedAt = 0
+  private broken = false
+  private brokenAt = 0
 
   constructor(
-    private readonly pythonPath: string,
-    private readonly daemonScriptPath: string,
-    private readonly zipappPath: string,
-    private readonly env: NodeJS.ProcessEnv
-  ) {}
+    pythonPath: string,
+    daemonScriptPath: string,
+    zipappPath: () => string,
+    env: NodeJS.ProcessEnv,
+    opts: YtdlpDaemonOptions = {}
+  ) {
+    this.pythonPath = pythonPath
+    this.daemonScriptPath = daemonScriptPath
+    // A getter, read on every spawn: after a yt-dlp update the restarted
+    // worker picks up the new zipapp instead of a path captured at creation.
+    this.zipappPath = zipappPath
+    this.env = env
+    this.backoff = opts.backoff ?? restartDelayMs
+    this.now = opts.now ?? Date.now
+    this.timeoutMs = opts.timeoutMs ?? 45_000
+    this.maxFailures = opts.maxFailures ?? 6
+  }
 
   start(): void {
     if (this.proc) return
     this.stopped = false
-    const proc = spawn(this.pythonPath, [this.daemonScriptPath, this.zipappPath], {
-      env: this.env,
-      stdio: ['pipe', 'pipe', 'pipe']
-    })
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    this.startedAt = this.now()
+    let proc: ChildProcess
+    try {
+      proc = spawn(this.pythonPath, [this.daemonScriptPath, this.zipappPath()], {
+        env: this.env,
+        stdio: ['pipe', 'pipe', 'pipe']
+      })
+    } catch (err) {
+      console.warn('[yt-dlp-daemon] spawn failed:', err)
+      this.onProcessGone(null, `spawn failed: ${(err as Error)?.message ?? err}`)
+      return
+    }
     this.proc = proc
 
     this.stdoutReader = createInterface({ input: proc.stdout! })
     this.stdoutReader.on('line', (line) => this.onLine(line))
+
+    // A write into a dying process surfaces as an async EPIPE on stdin;
+    // without a listener it would be an uncaught exception in main.
+    proc.stdin?.on('error', (err) => {
+      console.warn('[yt-dlp-daemon] stdin error:', err.message)
+    })
 
     proc.stderr?.on('data', (chunk: Buffer) => {
       // Daemon writes diagnostic info to stderr. Forward to the main
@@ -70,76 +164,133 @@ export class YtdlpDaemon {
       if (text) console.warn(`[yt-dlp-daemon] ${text}`)
     })
 
+    // Spawn failures (ENOENT, EACCES) emit 'error', sometimes without a
+    // following 'exit'. Both paths go through onProcessGone, which handles
+    // each process once.
+    proc.on('error', (err) => {
+      console.warn('[yt-dlp-daemon] process error:', err.message)
+      this.onProcessGone(proc, `process error: ${err.message}`)
+    })
     proc.on('exit', (code, signal) => {
       console.warn(`[yt-dlp-daemon] exited code=${code} signal=${signal}`)
-      this.proc = null
-      this.stdoutReader = null
-      // Reject all pending requests so callers don't hang.
-      for (const [id, req] of this.pending) {
-        req.reject(new Error(`yt-dlp daemon exited before responding (id=${id})`))
-      }
-      this.pending.clear()
-      // Auto-restart unless the app is shutting down. Crashed daemons
-      // are typically recovery-by-restart (yt-dlp picks up new YT
-      // extractor changes too).
-      if (!this.stopped) {
-        setTimeout(() => {
-          if (!this.stopped) this.start()
-        }, 500)
-      }
+      this.onProcessGone(proc, `exited code=${code} signal=${signal}`)
     })
+  }
+
+  private onProcessGone(proc: ChildProcess | null, why: string): void {
+    // Each process is handled once ('error' and 'exit' can both fire), and a
+    // stale event from an old process must not touch a newer one.
+    if (proc !== null && this.proc !== proc) return
+    this.proc = null
+    this.stdoutReader?.close()
+    this.stdoutReader = null
+    // Reject all pending requests so callers don't hang.
+    for (const [id, req] of this.pending) {
+      req.reject(new DaemonTransportError(`yt-dlp daemon exited before responding (id=${id}, ${why})`))
+    }
+    this.pending.clear()
+    if (this.stopped) return
+
+    const t = this.now()
+    if (this.startedAt && t - this.startedAt > HEALTHY_UPTIME_MS) this.consecutiveFailures = 0
+    this.consecutiveFailures++
+    if (this.consecutiveFailures >= this.maxFailures) {
+      if (!this.broken) {
+        console.warn(
+          `[yt-dlp-daemon] broken after ${this.consecutiveFailures} failures in a row; out of rotation for ${BROKEN_RETRY_MS / 60_000} min`
+        )
+      }
+      this.broken = true
+      this.brokenAt = t
+      return
+    }
+    const delay = this.backoff(this.consecutiveFailures)
+    console.warn(`[yt-dlp-daemon] restarting in ${delay}ms (failure ${this.consecutiveFailures})`)
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null
+      if (!this.stopped) this.start()
+    }, delay)
   }
 
   stop(): void {
     this.stopped = true
-    if (!this.proc) return
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    const proc = this.proc
+    if (!proc) return
     try {
-      this.proc.stdin?.write(JSON.stringify({ id: this.nextId++, cmd: 'exit' }) + '\n')
-      this.proc.stdin?.end()
+      proc.stdin?.write(JSON.stringify({ id: this.nextId++, cmd: 'exit' }) + '\n')
+      proc.stdin?.end()
     } catch {
       // Worker may already be dead — fall through to kill.
     }
     setTimeout(() => {
       try {
-        this.proc?.kill()
+        proc.kill()
       } catch {
         // already gone
       }
     }, 200)
   }
 
-  // Issues a resolve request. Returns title/ext/url for the bestaudio
-  // format. Rejects if the daemon errors out, exits before answering,
-  // or doesn't respond within RESOLVE_TIMEOUT_MS (defensive — covers
-  // the case where the daemon hangs on a stuck network call OR where
-  // a malformed stdout line slips past our JSON parser and we never
-  // match the response back to the request).
   pendingCount(): number {
     return this.pending.size
   }
 
+  private brokenNow(): boolean {
+    return this.broken && this.now() - this.brokenAt < BROKEN_RETRY_MS
+  }
+
+  // Whether a resolve sent here right now has a chance: not restarting and
+  // not (recently) broken. A broken daemon becomes available again after
+  // BROKEN_RETRY_MS so the pool gives it one more try.
+  available(): boolean {
+    return !this.brokenNow() && !this.restartTimer
+  }
+
+  // Issues a resolve request. Returns title/ext/url for the bestaudio
+  // format. Rejects with DaemonExtractError on an ok:false reply, and with
+  // DaemonTransportError if the daemon is unavailable, exits before
+  // answering, or doesn't respond within timeoutMs (covers a hang on a
+  // stuck network call and a reply line our parser never matched).
   resolve(videoId: string, browser: string, denoPath: string): Promise<DaemonResolveResult> {
-    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
-      // Lazily start if first call lands before explicit start().
+    if (this.broken) {
+      if (this.brokenNow()) {
+        return Promise.reject(new DaemonTransportError('daemon unavailable'))
+      }
+      console.log('[yt-dlp-daemon] retrying a broken daemon')
+      this.broken = false
+      this.consecutiveFailures = 0
+    }
+    if (!this.proc) {
+      // In backoff: don't jump the queue with an early start.
+      if (this.restartTimer) return Promise.reject(new DaemonTransportError('daemon restarting'))
       this.start()
+    }
+    const proc = this.proc as ChildProcess | null
+    if (!proc || !proc.stdin || proc.stdin.destroyed) {
+      return Promise.reject(new DaemonTransportError('daemon not running'))
     }
     const id = this.nextId++
     return new Promise<DaemonResolveResult>((resolve, reject) => {
-      // 60s timeout: typical resolve is 3-7s, anything over a minute
-      // means the daemon is hung. We reject the promise so the caller
-      // can fall back, and force-restart the daemon on the way out
-      // so the rest of the pool doesn't inherit the wedged process.
+      // A typical resolve is 3-7 s. Past timeoutMs the daemon is treated as
+      // hung: it is killed (the exit counts as a failure and restarts with
+      // backoff) so the rest of the pool doesn't inherit the wedged process.
       const timer = setTimeout(() => {
         if (!this.pending.has(id)) return
         this.pending.delete(id)
-        console.warn(`[yt-dlp-daemon] resolve id=${id} timed out after 60s — restarting`)
+        console.warn(
+          `[yt-dlp-daemon] resolve id=${id} timed out after ${this.timeoutMs}ms — restarting`
+        )
         try {
-          this.proc?.kill()
+          proc.kill()
         } catch {
           /* already dead */
         }
-        reject(new Error('yt-dlp daemon resolve timed out'))
-      }, 60_000)
+        reject(new DaemonTransportError('yt-dlp daemon resolve timed out'))
+      }, this.timeoutMs)
       this.pending.set(id, {
         resolve: (v) => {
           clearTimeout(timer)
@@ -151,12 +302,20 @@ export class YtdlpDaemon {
         }
       })
       const payload = { id, cmd: 'resolve', videoId, browser, denoPath }
-      try {
-        this.proc!.stdin!.write(JSON.stringify(payload) + '\n')
-      } catch (err) {
-        clearTimeout(timer)
+      const fail = (err: unknown): void => {
+        const req = this.pending.get(id)
+        if (!req) return
         this.pending.delete(id)
-        reject(err as Error)
+        req.reject(
+          new DaemonTransportError(`yt-dlp daemon write failed: ${(err as Error)?.message ?? err}`)
+        )
+      }
+      try {
+        proc.stdin!.write(JSON.stringify(payload) + '\n', (err) => {
+          if (err) fail(err)
+        })
+      } catch (err) {
+        fail(err)
       }
     })
   }
@@ -166,10 +325,12 @@ export class YtdlpDaemon {
     let resp: DaemonResponse
     try {
       resp = JSON.parse(line) as DaemonResponse
-    } catch (err) {
+    } catch {
       console.warn('[yt-dlp-daemon] unparseable stdout line:', line.slice(0, 200))
       return
     }
+    // The worker is alive and talking: the failure streak is over.
+    this.consecutiveFailures = 0
     const req = this.pending.get(resp.id)
     if (!req) {
       console.warn(`[yt-dlp-daemon] response for unknown id=${resp.id}`)
@@ -183,7 +344,7 @@ export class YtdlpDaemon {
         url: resp.url ?? ''
       })
     } else {
-      req.reject(new Error(resp.error ?? 'yt-dlp daemon returned ok=false'))
+      req.reject(new DaemonExtractError(resp.error ?? 'yt-dlp daemon returned ok=false'))
     }
   }
 }
@@ -199,12 +360,14 @@ export class YtdlpDaemon {
 // for the music-app traffic pattern (one foreground stream + one
 // prefetch lane); growing beyond that mostly burns memory.
 export class YtdlpDaemonPool {
+  private readonly size: number
+  private readonly factory: () => YtdlpDaemon
   private daemons: YtdlpDaemon[] = []
 
-  constructor(
-    private readonly size: number,
-    private readonly factory: () => YtdlpDaemon
-  ) {}
+  constructor(size: number, factory: () => YtdlpDaemon) {
+    this.size = size
+    this.factory = factory
+  }
 
   start(): void {
     if (this.daemons.length > 0) return
@@ -226,13 +389,17 @@ export class YtdlpDaemonPool {
 
   resolve(videoId: string, browser: string, denoPath: string): Promise<DaemonResolveResult> {
     if (this.daemons.length === 0) this.start()
-    return this.pickFreest().resolve(videoId, browser, denoPath)
+    const d = this.pickFreest()
+    if (!d) return Promise.reject(new DaemonTransportError('no daemon available'))
+    return d.resolve(videoId, browser, denoPath)
   }
 
-  private pickFreest(): YtdlpDaemon {
-    let best = this.daemons[0]
+  // Least-loaded daemon among those that can take a request now.
+  private pickFreest(): YtdlpDaemon | null {
+    let best: YtdlpDaemon | null = null
     for (const d of this.daemons) {
-      if (d.pendingCount() < best.pendingCount()) best = d
+      if (!d.available()) continue
+      if (!best || d.pendingCount() < best.pendingCount()) best = d
     }
     return best
   }

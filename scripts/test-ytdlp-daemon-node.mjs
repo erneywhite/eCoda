@@ -1,0 +1,176 @@
+// Tests for the Node side of the yt-dlp daemon (src/main/ytdlp-daemon.ts):
+// backoff, broken state, timeouts and the pool, against a fake daemon
+// (scripts/fixtures/fake-ytdlp-daemon.mjs) run by this same Node binary.
+// Node 23.6+ loads the .ts file directly.
+// Run: node scripts/test-ytdlp-daemon-node.mjs
+import assert from 'node:assert/strict'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  DaemonExtractError,
+  DaemonTransportError,
+  YtdlpDaemon,
+  YtdlpDaemonPool,
+  restartDelayMs
+} from '../src/main/ytdlp-daemon.ts'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const fixture = join(here, 'fixtures', 'fake-ytdlp-daemon.mjs')
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// The daemon logs every exit and restart; keep the test output readable.
+const realWarn = console.warn
+const realLog = console.log
+console.warn = () => {}
+console.log = () => {}
+
+function make(mode, opts = {}) {
+  const counter = { calls: 0 }
+  const d = new YtdlpDaemon(
+    process.execPath,
+    fixture,
+    () => {
+      counter.calls++
+      return mode
+    },
+    process.env,
+    opts
+  )
+  return { d, counter }
+}
+
+try {
+  // Backoff schedule.
+  assert.equal(restartDelayMs(1), 500)
+  assert.equal(restartDelayMs(2), 1000)
+  assert.equal(restartDelayMs(3), 2000)
+  assert.equal(restartDelayMs(6), 16000)
+  assert.equal(restartDelayMs(7), 30000)
+  assert.equal(restartDelayMs(20), 30000)
+
+  // ok: a normal reply; the zipapp getter is read once per spawn.
+  {
+    const { d, counter } = make('ok')
+    const r = await d.resolve('abc', 'firefox', 'deno')
+    assert.deepEqual(r, { title: 't-abc', ext: 'webm', url: 'u-abc' })
+    const r2 = await d.resolve('def', 'firefox', 'deno')
+    assert.equal(r2.url, 'u-def')
+    assert.equal(counter.calls, 1)
+    assert.equal(d.available(), true)
+    d.stop()
+  }
+
+  // fail: ok:false is an extraction error, not a transport one.
+  {
+    const { d } = make('fail')
+    const err = await d.resolve('abc', 'firefox', 'deno').then(
+      () => null,
+      (e) => e
+    )
+    assert.ok(err instanceof DaemonExtractError)
+    assert.equal(err.transport, false)
+    assert.match(err.message, /Video unavailable/)
+    assert.equal(d.available(), true)
+    d.stop()
+  }
+
+  // crash: restarts with backoff, then goes broken.
+  {
+    const { d, counter } = make('crash', { backoff: () => 20, maxFailures: 3 })
+    const err = await d.resolve('abc', 'firefox', 'deno').then(
+      () => null,
+      (e) => e
+    )
+    assert.ok(err, 'first resolve rejects')
+    assert.equal(err.transport, true)
+    // While in backoff, a resolve rejects at once instead of spawning early.
+    if (!d.available()) {
+      const e2 = await d.resolve('x', 'f', 'd').then(
+        () => null,
+        (e) => e
+      )
+      assert.equal(e2?.transport, true)
+    }
+    await sleep(400)
+    assert.equal(d.available(), false, 'broken after maxFailures')
+    const t0 = Date.now()
+    const e3 = await d.resolve('abc', 'firefox', 'deno').then(
+      () => null,
+      (e) => e
+    )
+    assert.ok(Date.now() - t0 < 50, 'rejects immediately')
+    assert.ok(e3 instanceof DaemonTransportError)
+    assert.equal(e3.message, 'daemon unavailable')
+    assert.equal(counter.calls, 3)
+    d.stop()
+  }
+
+  // A broken daemon gets one more try after 10 minutes.
+  {
+    let now = 1_000_000
+    const { d, counter } = make('crash', { backoff: () => 10, maxFailures: 2, now: () => now })
+    await d.resolve('a', 'f', 'd').catch(() => {})
+    await sleep(300)
+    assert.equal(d.available(), false)
+    assert.equal(counter.calls, 2)
+    now += 10 * 60_000 + 1
+    assert.equal(d.available(), true)
+    await d.resolve('a', 'f', 'd').catch(() => {})
+    assert.equal(counter.calls, 3, 'retried after the broken window')
+    d.stop()
+  }
+
+  // hang: a timeout is a transport error.
+  {
+    const { d } = make('hang', { timeoutMs: 200, backoff: () => 5000 })
+    const err = await d.resolve('abc', 'firefox', 'deno').then(
+      () => null,
+      (e) => e
+    )
+    assert.ok(err instanceof DaemonTransportError)
+    assert.match(err.message, /timed out/)
+    d.stop()
+  }
+
+  // Pool: works with healthy daemons, rejects when all are broken.
+  {
+    const pool = new YtdlpDaemonPool(2, () => make('ok').d)
+    const [a, b] = await Promise.all([
+      pool.resolve('aaa', 'f', 'd'),
+      pool.resolve('bbb', 'f', 'd')
+    ])
+    assert.equal(a.url, 'u-aaa')
+    assert.equal(b.url, 'u-bbb')
+    pool.stop()
+  }
+  {
+    const pool = new YtdlpDaemonPool(2, () => make('crash', { backoff: () => 10, maxFailures: 2 }).d)
+    pool.start()
+    await sleep(400)
+    const err = await pool.resolve('abc', 'f', 'd').then(
+      () => null,
+      (e) => e
+    )
+    assert.ok(err instanceof DaemonTransportError)
+    assert.equal(err.message, 'no daemon available')
+    pool.stop()
+  }
+
+  // A missing interpreter is handled as an exit, not an uncaught error.
+  {
+    const d = new YtdlpDaemon(join(here, 'no-such-python.exe'), fixture, () => 'ok', process.env, {
+      backoff: () => 5000
+    })
+    const err = await d.resolve('abc', 'f', 'd').then(
+      () => null,
+      (e) => e
+    )
+    assert.equal(err?.transport, true)
+    d.stop()
+  }
+} finally {
+  console.warn = realWarn
+  console.log = realLog
+}
+
+console.log('test-ytdlp-daemon-node: all passed')

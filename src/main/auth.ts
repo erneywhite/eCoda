@@ -389,6 +389,9 @@ export interface LastSession {
   sourceListId?: string
   sourceListTitle?: string
   currentTime: number
+  // Index of the playing row in sourceList, stored as given. Disambiguates
+  // a track that appears in the list more than once. Absent in old configs.
+  cursorIndex?: number
 }
 
 // What clicking the window close button does:
@@ -811,10 +814,53 @@ export async function getLastSession(): Promise<LastSession | null> {
 }
 
 export async function setLastSession(session: LastSession): Promise<void> {
+  // This full write carries the latest position too, so a pending trailing
+  // position write is redundant.
+  cancelPositionWrite()
   await writeConfig({ ...(await readConfig()), lastSession: session })
 }
 
+// Playback position, pushed by the renderer while a track plays. Only the
+// in-memory config is updated right away; the disk write trails by up to
+// POSITION_WRITE_DELAY_MS so a playing track doesn't rewrite config.json
+// every few seconds. Ignored when it isn't about the saved session's track
+// (a late update from the previous track must not move the new one).
+const POSITION_WRITE_DELAY_MS = 10_000
+let positionTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelPositionWrite(): void {
+  if (positionTimer) {
+    clearTimeout(positionTimer)
+    positionTimer = null
+  }
+}
+
+export function updateLastSessionPosition(trackId: string, time: number): void {
+  const ls = cachedConfig?.lastSession
+  if (!cachedConfig || !ls || ls.track?.id !== trackId) return
+  if (!Number.isFinite(time) || time < 0) return
+  cachedConfig = { ...cachedConfig, lastSession: { ...ls, currentTime: time } }
+  if (!positionTimer) {
+    positionTimer = setTimeout(() => {
+      positionTimer = null
+      if (cachedConfig) {
+        void writeConfig(cachedConfig).catch((err) =>
+          console.warn('[config] position write failed:', err)
+        )
+      }
+    }, POSITION_WRITE_DELAY_MS)
+  }
+}
+
+// Best-effort flush of a pending position write, for app quit.
+export async function flushPendingConfigWrite(): Promise<void> {
+  if (!positionTimer) return
+  cancelPositionWrite()
+  if (cachedConfig) await writeConfig(cachedConfig)
+}
+
 export async function clearLastSession(): Promise<void> {
+  cancelPositionWrite()
   const cfg = await readConfig()
   delete cfg.lastSession
   await writeConfig(cfg)

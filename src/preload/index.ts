@@ -1,7 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
 const api = {
-  resolveAudio: (input: string) => ipcRenderer.invoke('audio:resolve', input),
+  resolveAudio: (input: string, opts?: { fresh?: boolean; skipOffline?: boolean }) =>
+    ipcRenderer.invoke('audio:resolve', input, opts),
   prefetchAudio: (ids: string[]) => ipcRenderer.invoke('audio:prefetch', ids),
   auth: {
     browsers: () => ipcRenderer.invoke('auth:browsers'),
@@ -19,13 +20,21 @@ const api = {
     },
     openAccessSettings: () => ipcRenderer.invoke('auth:open-access-settings'),
     relaunch: () => ipcRenderer.invoke('app:relaunch'),
-    // Fires after the main process silently refreshed cookies on launch.
-    // The renderer should drop any auth-bound caches and re-fetch the
-    // current view so an initially-empty Library/Home is repopulated.
-    onRefreshed: (cb: () => void) => {
-      const wrapped = (): void => cb()
+    // Fires after the main process refreshed cookies: on launch
+    // ('startup') or after an auth error ('auth-error'). The renderer
+    // should drop any auth-bound caches and re-fetch what it needs.
+    onRefreshed: (cb: (info: { reason: 'startup' | 'auth-error' }) => void) => {
+      const wrapped = (_e: unknown, info?: { reason: 'startup' | 'auth-error' }): void =>
+        cb(info ?? { reason: 'startup' })
       ipcRenderer.on('auth:refreshed', wrapped)
       return () => ipcRenderer.removeListener('auth:refreshed', wrapped)
+    },
+    // The session is gone: the browser is logged out, or the server keeps
+    // rejecting fresh cookies. Sent once per transition.
+    onExpired: (cb: (info: { reason: 'logged-out' | 'rejected' }) => void) => {
+      const wrapped = (_e: unknown, info: { reason: 'logged-out' | 'rejected' }): void => cb(info)
+      ipcRenderer.on('auth:expired', wrapped)
+      return () => ipcRenderer.removeListener('auth:expired', wrapped)
     }
   },
   metadata: {
@@ -215,6 +224,8 @@ const api = {
   session: {
     get: () => ipcRenderer.invoke('session:get'),
     set: (s: unknown) => ipcRenderer.invoke('session:set', s),
+    setPosition: (trackId: string, time: number) =>
+      ipcRenderer.invoke('session:setPosition', trackId, time),
     clear: () => ipcRenderer.invoke('session:clear')
   },
   debug: {

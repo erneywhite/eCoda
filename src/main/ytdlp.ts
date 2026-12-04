@@ -6,6 +6,7 @@ import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { getCookiesFilePath } from './auth'
 import { NETSCAPE_HEADER, promoteCookieDump } from './cookie-file'
 import { YtdlpDaemon, YtdlpDaemonPool } from './ytdlp-daemon'
+import { CodedError, classifyYtdlpError, isCoded } from './errors'
 import {
   checkYtdlpUpdateAfterFailure,
   getActiveYtdlpPath,
@@ -116,7 +117,9 @@ function getYtdlpDaemonPool(): YtdlpDaemonPool | null {
   }
   daemonPool = new YtdlpDaemonPool(
     POOL_SIZE,
-    () => new YtdlpDaemon(python, daemonScript, getActiveYtdlpPath(), ytdlpEnv)
+    // The zipapp getter itself, not its current value: a daemon restarted
+    // after a yt-dlp update must spawn on the new file.
+    () => new YtdlpDaemon(python, daemonScript, getActiveYtdlpPath, ytdlpEnv)
   )
   daemonPool.start()
   return daemonPool
@@ -224,23 +227,41 @@ export async function resolveAudio(input: string, browser: string): Promise<Reso
   try {
     return await resolveAudioInner(input, browser)
   } catch (err) {
-    checkYtdlpUpdateAfterFailure()
+    // Only failures that can mean "yt-dlp is outdated". A dead network, a
+    // removed video or a hung request say nothing about the extractor.
+    const code = isCoded(err) ? err.code : 'resolve'
+    if (code === 'resolve' || code === 'auth') checkYtdlpUpdateAfterFailure()
     throw err
   }
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
 }
 
 async function resolveAudioInner(input: string, browser: string): Promise<ResolvedAudio> {
   // Route through the persistent daemon (saves ~2s of Python+extractor
   // init per call vs a fresh spawn). Per-call spawn stays as a fallback
-  // if the daemon couldn't be started.
+  // if the daemon couldn't be started or is restarting / broken.
   // Only a video id ever reaches yt-dlp, never the raw renderer string
   // (which could be an arbitrary URL or an option like --config-locations).
   const videoId = extractVideoId(input)
-  if (!videoId) throw new Error('Invalid video id')
+  if (!videoId) throw new CodedError('invalid', 'Invalid video id')
   const pool = getYtdlpDaemonPool()
   if (pool) {
-    const result = await pool.resolve(videoId, browser, denoPath)
-    return { title: result.title, format: result.ext, streamUrl: result.url }
+    try {
+      const result = await pool.resolve(videoId, browser, denoPath)
+      return { title: result.title, format: result.ext, streamUrl: result.url }
+    } catch (err) {
+      const msg = errorMessage(err)
+      // ok:false from yt-dlp is a real extraction error. The daemon already
+      // retried it on a fresh instance (fresh cookies), so a spawn would
+      // only repeat the same failure seconds later.
+      if ((err as { transport?: boolean }).transport !== true) {
+        throw new CodedError(classifyYtdlpError(msg), msg)
+      }
+      console.warn('[ytdlp] daemon transport error, falling back to per-call spawn:', msg)
+    }
   }
 
   const [cmd, args] = ytdlpInvocation([
@@ -267,10 +288,29 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
     '--',
     `https://music.youtube.com/watch?v=${videoId}`
   ])
-  const { stdout } = await run(cmd, args, { maxBuffer: 10 * 1024 * 1024, env: ytdlpEnv })
+  let stdout: string
+  try {
+    ;({ stdout } = await run(cmd, args, {
+      maxBuffer: 10 * 1024 * 1024,
+      env: ytdlpEnv,
+      timeout: 60_000,
+      killSignal: 'SIGKILL'
+    }))
+  } catch (err) {
+    const e = err as { stderr?: unknown; message?: string; killed?: boolean; signal?: string | null }
+    const detail = String(e.stderr || e.message || err)
+      .trim()
+      .split(/\r?\n/)
+      .slice(-3)
+      .join(' | ')
+    if (e.killed || e.signal === 'SIGKILL') {
+      throw new CodedError('timeout', `yt-dlp spawn timed out: ${detail}`)
+    }
+    throw new CodedError(classifyYtdlpError(detail), detail)
+  }
   const [title, format, streamUrl] = stdout.trim().split(/\r?\n/)
   if (!streamUrl) {
-    throw new Error('yt-dlp did not return a stream URL')
+    throw new CodedError('resolve', 'yt-dlp did not return a stream URL')
   }
   return { title, format, streamUrl }
 }

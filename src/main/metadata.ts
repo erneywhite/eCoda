@@ -7,6 +7,10 @@ import { readYouTubeCookies } from './cookie-file'
 import { harvestTokens, innertubeFetch } from './token-harvest'
 
 let innertube: Innertube | null = null
+let innertubeCreatedAt = 0
+// eCoda lives in the tray for days. A days-old Innertube keeps the cookie
+// header and visitor data it was built with, so it is rebuilt periodically.
+const INNERTUBE_MAX_AGE_MS = 12 * 60 * 60_000
 
 // Cookie header for youtubei.js from the cookies file (YouTube/Google
 // cookies only). Empty string if the file doesn't exist or can't be read.
@@ -21,6 +25,10 @@ function readCookieHeader(): string {
 }
 
 async function getInnertube(): Promise<Innertube> {
+  if (innertube && Date.now() - innertubeCreatedAt > INNERTUBE_MAX_AGE_MS) {
+    console.log('[metadata] Innertube is older than 12 h, rebuilding')
+    innertube = null
+  }
   if (!innertube) {
     const cookie = readCookieHeader()
     // Phase B: harvest visitor_data + client info from a hidden
@@ -40,6 +48,7 @@ async function getInnertube(): Promise<Innertube> {
       `[metadata] creating Innertube cookie=${!!cookie} visitor_data=${!!tokens?.visitorData} lang=${hl} gl=${gl}`
     )
     innertube = await mod.Innertube.create(opts)
+    innertubeCreatedAt = Date.now()
   }
   return innertube
 }
@@ -389,7 +398,13 @@ function parseTwoRowItem(r: Record<string, unknown>): HomeItem | null {
 // browseId YT Music uses for "My library → Playlists"). Returns a single
 // HomeSection so the renderer can re-use the home grid layout.
 export async function getLibraryPlaylists(): Promise<HomeSection> {
-  const data = await innertubeFetch('/browse', { browseId: 'FEmusic_liked_playlists' })
+  // A logged-out answer here is an empty library, not a real one: treat it
+  // as an auth error so the session gets refreshed.
+  const data = await innertubeFetch(
+    '/browse',
+    { browseId: 'FEmusic_liked_playlists' },
+    { requireAuth: true }
+  )
   const items: HomeItem[] = []
   // The "Liked Music" / Auto-Playlist tile renders as a SECOND copy of an
   // existing playlist in some libraries — and big libraries surface the
@@ -703,7 +718,13 @@ export async function getPlaylistTracks(id: string): Promise<{
   // Library cards already give us VL... for library; albums use MPRE...
   // which works as-is.
   const browseId = id.startsWith('VL') || id.startsWith('MPRE') ? id : `VL${id}`
-  const data = await innertubeFetch('/browse', { browseId })
+  // Liked Music only exists for a logged-in session; other playlists may be
+  // public and legitimately come back logged-out.
+  const data = await innertubeFetch(
+    '/browse',
+    { browseId },
+    { requireAuth: browseId === 'VLLM' }
+  )
 
   // Header may live as musicDetailHeaderRenderer (old) or
   // musicResponsiveHeaderRenderer (newer). Find whichever shows up.
@@ -875,71 +896,12 @@ export async function getPlaylistTracks(id: string): Promise<{
 }
 
 // ===========================================================================
-// STREAMING FAST PATH — /player through the page-proxy
+// STREAM URLS
 // ===========================================================================
 
-export interface ResolvedAudio {
-  title: string
-  format: string
-  streamUrl: string
-}
-
-// Calls /youtubei/v1/player through the authenticated page-proxy with the
-// ANDROID_MUSIC client spliced into the request body. The WEB_REMIX client
-// always returns signatureCipher (Web can run JS to decipher), but
-// ANDROID_MUSIC returns plain `url` strings because Android can't —
-// Google strips the cipher for it.
-//
-// Authentication still comes from the page session (cookies + SAPISIDHASH
-// + visitor_data), so for our Premium account this gets us 256 kbps Opus
-// directly. Resolves in ~200-400ms once the proxy window is warm.
-//
-// Returns null when something doesn't line up (response shape change, no
-// streamingData, no direct url even from ANDROID_MUSIC) — caller falls
-// back to yt-dlp.
-export async function extractStreamUrlViaPage(videoId: string): Promise<ResolvedAudio | null> {
-  const data = (await innertubeFetch(
-    '/player',
-    { videoId },
-    {
-      clientName: 'ANDROID_MUSIC',
-      clientVersion: '7.27.52',
-      androidSdkVersion: 34,
-      osName: 'Android',
-      osVersion: '14'
-    }
-  )) as Record<string, unknown>
-  const streaming = data.streamingData as Record<string, unknown> | undefined
-  const details = data.videoDetails as Record<string, unknown> | undefined
-  if (!streaming) return null
-
-  type Fmt = {
-    itag?: number
-    mimeType?: string
-    bitrate?: number
-    audioQuality?: string
-    url?: string
-    signatureCipher?: string
-    cipher?: string
-  }
-  const adaptive = Array.isArray(streaming.adaptiveFormats)
-    ? (streaming.adaptiveFormats as Fmt[])
-    : []
-  const audio = adaptive.filter((f) => typeof f.mimeType === 'string' && f.mimeType.startsWith('audio/'))
-  if (audio.length === 0) return null
-
-  // Highest bitrate wins. Premium opens up the 256 kbps Opus tier (itag
-  // 251 / audioQuality AUDIO_QUALITY_HIGH); for non-Premium accounts the
-  // best is usually itag 140 (128 kbps AAC).
-  audio.sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0))
-  const best = audio[0]
-  if (!best.url) return null
-
-  const mime = best.mimeType ?? ''
-  const ext = mime.split(';')[0].split('/')[1] || 'audio'
-  const title = typeof details?.title === 'string' ? details.title : ''
-  return { title, format: ext, streamUrl: best.url }
-}
+// An ANDROID_MUSIC /player "fast path" through the page proxy used to sit
+// here. It was removed: in practice it never returned a usable URL, and
+// every first click after launch waited on the proxy window for nothing.
 
 // NOTE: extracting playable stream URLs via youtubei.js does NOT work for
 // YouTube Music tracks in the current YouTube backend. Music tracks return
@@ -965,9 +927,11 @@ export async function extractStreamUrlViaPage(videoId: string): Promise<Resolved
 export async function likeTrack(videoId: string, like: boolean): Promise<boolean> {
   if (!videoId || !/^[\w-]{11}$/.test(videoId)) return false
   try {
-    await innertubeFetch(like ? '/like/like' : '/like/removelike', {
-      target: { videoId }
-    })
+    await innertubeFetch(
+      like ? '/like/like' : '/like/removelike',
+      { target: { videoId } },
+      { requireAuth: true }
+    )
     return true
   } catch (err) {
     console.warn(`[like] ${like ? 'like' : 'removelike'} failed for ${videoId}:`, err)
@@ -1014,12 +978,16 @@ export async function addTrackToPlaylist(
     // DEDUPE_OPTION_SKIP makes a repeat add a safe no-op instead of inserting
     // a second copy — easy to trigger by accident from the right-click menu,
     // and YT still reports STATUS_SUCCEEDED when the track was already there.
-    const res = (await innertubeFetch('/browse/edit_playlist', {
-      playlistId: rawId,
-      actions: [
-        { action: 'ACTION_ADD_VIDEO', addedVideoId: videoId, dedupeOption: 'DEDUPE_OPTION_SKIP' }
-      ]
-    })) as Record<string, unknown>
+    const res = (await innertubeFetch(
+      '/browse/edit_playlist',
+      {
+        playlistId: rawId,
+        actions: [
+          { action: 'ACTION_ADD_VIDEO', addedVideoId: videoId, dedupeOption: 'DEDUPE_OPTION_SKIP' }
+        ]
+      },
+      { requireAuth: true }
+    )) as Record<string, unknown>
     // A successful edit echoes status STATUS_SUCCEEDED (+ a playlistEditResults
     // array). Treat anything else as a failure so the UI can warn the user.
     if (res?.status === 'STATUS_SUCCEEDED') return true
@@ -1046,10 +1014,14 @@ export async function removeTrackFromPlaylist(
   if (!/^[\w-]{11}$/.test(videoId)) return false
   const rawId = playlistId.startsWith('VL') ? playlistId.slice(2) : playlistId
   try {
-    const res = (await innertubeFetch('/browse/edit_playlist', {
-      playlistId: rawId,
-      actions: [{ action: 'ACTION_REMOVE_VIDEO', setVideoId, removedVideoId: videoId }]
-    })) as Record<string, unknown>
+    const res = (await innertubeFetch(
+      '/browse/edit_playlist',
+      {
+        playlistId: rawId,
+        actions: [{ action: 'ACTION_REMOVE_VIDEO', setVideoId, removedVideoId: videoId }]
+      },
+      { requireAuth: true }
+    )) as Record<string, unknown>
     if (res?.status === 'STATUS_SUCCEEDED') return true
     console.warn(`[remove-from-playlist] unexpected response for ${videoId} <- ${rawId}:`, res?.status)
     return false

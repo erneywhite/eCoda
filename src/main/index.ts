@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain, protocol, screen, Tray, Menu, nativeImage, session, globalShortcut, systemPreferences, clipboard } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, protocol, screen, Tray, Menu, nativeImage, session, globalShortcut, systemPreferences, clipboard, powerMonitor } from 'electron'
 import { join } from 'path'
 import { createReadStream, readFileSync, statSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -54,6 +54,8 @@ import {
   getLastSession,
   setLastSession,
   clearLastSession,
+  updateLastSessionPosition,
+  flushPendingConfigWrite,
   type AudioOutputDevice,
   type AudioQuality,
   type CloseAction,
@@ -84,7 +86,19 @@ import {
   getRadioForTrack,
   getArtistView
 } from './metadata'
-import { resolveCached, queuePrefetch, clearResolverCache } from './resolver'
+import {
+  resolveCached,
+  queuePrefetch,
+  clearResolverCache,
+  dropResolverEntries,
+  type ResolveOptions
+} from './resolver'
+import { CodedError, codeFromUnknown, toCoded } from './errors'
+import {
+  configureSessionRefresh,
+  markSessionHealthy,
+  type RefreshOutcome
+} from './session-refresh'
 import {
   downloadOne,
   downloadMany,
@@ -389,6 +403,13 @@ async function createWindow(): Promise<void> {
   mainWindow.on('move', scheduleSaveWindowState)
   mainWindow.on('maximize', scheduleSaveWindowState)
   mainWindow.on('unmaximize', scheduleSaveWindowState)
+  // Renderer warnings and errors go to main.log too: playback recovery
+  // (stream errors, re-resolves, skips) is driven from the renderer, and the
+  // packaged app has no DevTools to read them from. Level 2 = warning,
+  // 3 = error (Electron 33 signature).
+  mainWindow.webContents.on('console-message', (_e, level, message) => {
+    if (level >= 2) console.warn('[renderer]', message)
+  })
   // Push the maximized flag to the renderer so the custom titlebar's
   // maximize/restore button can swap its icon when the user uses Aero
   // snap, the system menu, or a double-click on the drag region —
@@ -633,6 +654,7 @@ app.whenReady().then(async () => {
     const ok = await verifyBrowserLogin(arg)
     if (ok) {
       needsAccessBrowser = null
+      markSessionHealthy()
       await setBrowser(browser)
       // The cookies file was just refreshed by verifyBrowserLogin; force
       // youtubei.js to pick them up on the next request.
@@ -649,6 +671,8 @@ app.whenReady().then(async () => {
   })
   ipcMain.handle('auth:disconnect', async () => {
     await disconnect()
+    // No session, so nothing is "expired" any more: no stale banner.
+    markSessionHealthy()
     resetInnertube()
     resetHarvest()
     clearResolverCache()
@@ -686,12 +710,19 @@ app.whenReady().then(async () => {
     app.exit(0)
     return true
   })
-  ipcMain.handle('metadata:search', (_event, query: string) => searchSongs(query))
-  ipcMain.handle('metadata:home', () => getHomeSections())
-  ipcMain.handle('metadata:playlist', (_event, id: string) => getPlaylistTracks(id))
+  // Metadata rejections carry an ECODA_ERR code (auth / network / http /
+  // unknown) in the message, so the renderer can tell "offline" from
+  // "session gone" from "YouTube said no". Return shapes are unchanged.
+  ipcMain.handle('metadata:search', (_event, query: string) =>
+    searchSongs(query).catch(rethrowCoded)
+  )
+  ipcMain.handle('metadata:home', () => getHomeSections().catch(rethrowCoded))
+  ipcMain.handle('metadata:playlist', (_event, id: string) =>
+    getPlaylistTracks(id).catch(rethrowCoded)
+  )
   // Native library (Phase B) — single section of the user's playlists,
   // fetched via the page-proxy so the server treats us as logged-in.
-  ipcMain.handle('metadata:library-playlists', () => getLibraryPlaylists())
+  ipcMain.handle('metadata:library-playlists', () => getLibraryPlaylists().catch(rethrowCoded))
   // Like / remove like (POST /like/like + /like/removelike via page-proxy).
   // Renderer sends boolean for the desired state; backend returns true if
   // YT accepted the action.
@@ -723,10 +754,14 @@ app.whenReady().then(async () => {
   )
   // Radio for a track — yt.music.getUpNext(videoId). Returns the related
   // tracks as a fresh sourceList for the player.
-  ipcMain.handle('metadata:radio', (_event, videoId: string) => getRadioForTrack(videoId))
+  ipcMain.handle('metadata:radio', (_event, videoId: string) =>
+    getRadioForTrack(videoId).catch(rethrowCoded)
+  )
   // Artist page — /browse on a channelId. Returns header + top songs +
   // album/single/related carousels for the new artist view.
-  ipcMain.handle('metadata:artist', (_event, channelId: string) => getArtistView(channelId))
+  ipcMain.handle('metadata:artist', (_event, channelId: string) =>
+    getArtistView(channelId).catch(rethrowCoded)
+  )
   // Ensures the persist:music partition has fresh YouTube cookies before
   // the renderer mounts the Library <webview>. Idempotent.
   ipcMain.handle('library:prepare', async () => {
@@ -793,16 +828,32 @@ app.whenReady().then(async () => {
   // youtubei.js can't get music streams without po_token (see metadata.ts).
   // Resolves go through resolver.ts so re-clicks and prefetched tracks come
   // back from the in-memory cache instantly.
-  ipcMain.handle('audio:resolve', async (_event, input: string) => {
+  //
+  // opts.fresh: the renderer's <audio> failed on the URL it got, so never
+  // hand a cached one back. opts.skipOffline: the downloaded file itself
+  // failed, stream it instead. Rejections carry an ECODA_ERR code.
+  ipcMain.handle('audio:resolve', async (_event, input: string, rawOpts?: unknown) => {
+    const opts = parseResolveOptions(rawOpts)
     const browser = await getBrowser()
     if (!browser) {
-      throw new Error('No browser connected — connect a browser first.')
+      throw new CodedError('auth', 'no browser connected')
     }
     const arg = ytdlpBrowserArg(browser)
     if (!arg) {
-      throw new Error('Could not resolve cookies for the connected browser.')
+      throw new CodedError('auth', 'cookies path unresolved')
     }
-    return resolveCached(input, arg)
+    // Dev-only failure injection for testing the renderer's recovery:
+    // ECODA_DEBUG_FAIL_IDS=id1,id2 npm run dev
+    if (
+      !app.isPackaged &&
+      typeof input === 'string' &&
+      process.env.ECODA_DEBUG_FAIL_IDS?.split(',').map((s) => s.trim()).includes(input)
+    ) {
+      throw new CodedError('resolve', 'debug fail')
+    }
+    return resolveCached(input, arg, opts).catch((err) => {
+      throw toCoded(err, 'resolve')
+    })
   })
   // Fire-and-forget — renderer hands off "next N tracks" once playback
   // starts, so by the time the user clicks the next one its URL is ready.
@@ -1017,11 +1068,16 @@ app.whenReady().then(async () => {
       setPlaylistOverride(id, override)
   )
 
-  // Last-playing track + queue + position. Renderer pushes a snapshot on
-  // every track change / pause / throttled timeupdate; we restore it on
-  // launch as a paused track ready to resume.
+  // Last-playing track + queue + position. Renderer pushes a full snapshot
+  // when the track or the list changes, and the position separately
+  // (session:setPosition, cheap: in-memory with a trailing disk write); we
+  // restore it on launch as a paused track ready to resume.
   ipcMain.handle('session:get', () => getLastSession())
   ipcMain.handle('session:set', (_event, s: LastSession) => setLastSession(s))
+  ipcMain.handle('session:setPosition', (_event, trackId: unknown, time: unknown) => {
+    if (typeof trackId !== 'string' || typeof time !== 'number') return
+    updateLastSessionPosition(trackId, time)
+  })
   ipcMain.handle('session:clear', () => clearLastSession())
 
   // Auto-update IPC. `update:event` flows back via webContents.send from
@@ -1116,6 +1172,26 @@ app.whenReady().then(async () => {
   // the cookie import and flashes "No SAPISID cookie in page context" until
   // auth:refreshed heals the view. Raced against a 15s timeout so a hung
   // reconnect (or a first run with no browser) can never wedge the app.
+  //
+  // The same reconnect runs later on demand, when an authenticated call
+  // comes back 401 / logged-out (session-refresh.ts: shared, throttled, one
+  // retry). If the browser turns out to be logged out, or the server still
+  // rejects the fresh cookies, the renderer gets one `auth:expired`.
+  configureSessionRefresh({
+    refresher: () => reconnectSession('auth-error'),
+    onExpired: (reason) => {
+      console.warn(`[session] expired: ${reason}`)
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('auth:expired', { reason })
+      }
+    }
+  })
+  // URLs are bound to the client IP (ip=), and after sleep the network has
+  // often changed: drop cached stream URLs so the next play re-resolves.
+  powerMonitor.on('resume', () => {
+    console.log('[power] resume: dropping cached stream URLs')
+    dropResolverEntries()
+  })
   const reconnect = silentReconnect()
   setAuthReadyGate(
     Promise.race([
@@ -1125,19 +1201,58 @@ app.whenReady().then(async () => {
   )
 })
 
+// Rethrows any metadata failure as a CodedError, so the renderer finds an
+// ECODA_ERR code in the IPC rejection message.
+function rethrowCoded(err: unknown): never {
+  throw toCoded(err, codeFromUnknown(err))
+}
+
+// audio:resolve options from the renderer: a plain object with boolean
+// flags. Anything else is ignored rather than trusted.
+function parseResolveOptions(raw: unknown): ResolveOptions {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const proto = Object.getPrototypeOf(raw)
+  if (proto !== Object.prototype && proto !== null) return {}
+  const o = raw as Record<string, unknown>
+  return { fresh: o.fresh === true, skipOffline: o.skipOffline === true }
+}
+
+// Launch-time refresh. Failures stay silent here (no auth:expired): a
+// browser cookie DB locked at launch is not proof of a logout.
+async function silentReconnect(): Promise<void> {
+  await reconnectSession('startup')
+}
+
 // Refreshes the cookies file from the currently-installed-and-configured
 // browser, then pushes them into persist:music and tears down any cached
 // page-proxy state so the next InnerTube call uses the new session. Emits
-// `auth:refreshed` so the renderer can drop any logged-in-required caches
-// (Library, Home, current playlist) and re-fetch them with the new auth.
-async function silentReconnect(): Promise<void> {
+// `auth:refreshed` with the reason so the renderer can drop any
+// logged-in-required caches (Library, Home, current playlist) and re-fetch
+// them with the new auth.
+//
+// Single-flight: an auth error during the startup refresh joins it instead
+// of running a second verifyBrowserLogin. Must never call innertubeFetch or
+// harvestTokens: those wait on the auth gate and the session refresh, which
+// in turn wait on this.
+let reconnectInflight: Promise<RefreshOutcome> | null = null
+function reconnectSession(reason: 'startup' | 'auth-error'): Promise<RefreshOutcome> {
+  if (reconnectInflight) return reconnectInflight
+  const p = doReconnectSession(reason).finally(() => {
+    reconnectInflight = null
+  })
+  reconnectInflight = p
+  return p
+}
+
+async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<RefreshOutcome> {
+  const tag = reason === 'startup' ? '[startup-reconnect]' : '[session-refresh]'
   const browser = await getBrowser()
-  if (!browser) return
+  if (!browser) return 'no-browser'
   // macOS: no Full Disk Access → the cookie read can't succeed. Say so
   // explicitly and ask the renderer to prompt, instead of logging
   // "cookies may have expired" and leaving the Library silently empty.
   if (checkBrowserAccess(browser) === 'denied') {
-    console.warn(`[startup-reconnect] no access to ${browser} data — Full Disk Access needed`)
+    console.warn(`${tag} no access to ${browser} data — Full Disk Access needed`)
     needsAccessBrowser = browser
     const notify = (): void => {
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1150,45 +1265,50 @@ async function silentReconnect(): Promise<void> {
     } else {
       notify()
     }
-    return
+    return 'needs-access'
   }
   const arg = ytdlpBrowserArg(browser)
   if (!arg) {
-    console.warn('[startup-reconnect] cookies path could not be resolved:', browser)
-    return
+    console.warn(`${tag} cookies path could not be resolved:`, browser)
+    return 'error'
   }
-  console.log('[startup-reconnect] refreshing cookies for', browser)
+  console.log(`${tag} refreshing cookies for`, browser)
   const t0 = Date.now()
   try {
     const ok = await verifyBrowserLogin(arg)
     if (!ok) {
       console.warn(
-        `[startup-reconnect] verifyBrowserLogin failed in ${Date.now() - t0}ms — cookies may have expired in the browser; user will need to Disconnect+Connect`
+        `${tag} verifyBrowserLogin failed in ${Date.now() - t0}ms — cookies may have expired in the browser; user will need to Disconnect+Connect`
       )
-      return
+      return 'logged-out'
     }
     resetInnertube()
     resetHarvest()
     try {
       await importCookiesToMusicSession()
     } catch (err) {
-      console.warn('[startup-reconnect] importCookiesToMusicSession failed:', err)
+      console.warn(`${tag} importCookiesToMusicSession failed:`, err)
     }
-    console.log(`[startup-reconnect] done in ${Date.now() - t0}ms`)
+    markSessionHealthy()
+    console.log(`${tag} done in ${Date.now() - t0}ms`)
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('auth:refreshed')
+      mainWindow.webContents.send('auth:refreshed', { reason })
     }
-    // Spin up the yt-dlp daemon pool. No warmup — it just queues
-    // ahead of user clicks. The first click pays YoutubeDL construction
-    // cost (~5-7s) on one daemon; subsequent clicks land on the warm
-    // daemon at ~3s. No-op on Windows/Linux.
-    try {
-      startYtdlpDaemon()
-    } catch (err) {
-      console.warn('[startup-reconnect] daemon start failed:', err)
+    // Spin up the yt-dlp daemon pool, at launch only. No warmup — it just
+    // queues ahead of user clicks. The first click pays YoutubeDL
+    // construction cost (~5-7s) on one daemon; subsequent clicks land on
+    // the warm daemon at ~3s.
+    if (reason === 'startup') {
+      try {
+        startYtdlpDaemon()
+      } catch (err) {
+        console.warn(`${tag} daemon start failed:`, err)
+      }
     }
+    return 'ok'
   } catch (err) {
-    console.warn('[startup-reconnect] failed:', err)
+    console.warn(`${tag} failed:`, err)
+    return 'error'
   }
 }
 
@@ -1206,6 +1326,8 @@ app.on('before-quit', () => {
   // Tell the persistent yt-dlp daemon to exit cleanly so it gets a
   // chance to flush its caches; falls through to SIGTERM if it doesn't.
   stopYtdlpDaemon()
+  // Best effort: a trailing playback-position write may still be pending.
+  void flushPendingConfigWrite().catch(() => undefined)
 })
 
 // Release the OS-global media-key shortcuts ('global' mode) so other apps

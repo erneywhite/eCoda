@@ -2,6 +2,9 @@ import { BrowserWindow } from 'electron'
 import { MUSIC_PARTITION, importCookiesToMusicSession } from './library-session'
 import { isYouTubeAuthDomain } from './cookie-file'
 import { getLocale } from './auth'
+import { CodedError, codeFromUnknown } from './errors'
+import { classifyInnertubeResponse } from './innertube-response'
+import { withAuthRetry } from './session-refresh'
 
 // In-page client config that the real YT Music web app uses for every
 // InnerTube call. Once we have these we can mint our own InnerTube
@@ -112,19 +115,29 @@ async function doHarvest(): Promise<HarvestedTokens | null> {
 }
 
 // Force a fresh harvest on the next call. Called from auth flows when
-// the underlying session might have changed. Also tears down the
-// long-lived proxy window so the next request gets a fresh page.
+// the underlying session might have changed. Also retires the long-lived
+// proxy window so the next request gets a fresh page; calls already
+// running on the old page finish first (see retireProxyWindow).
 export function resetHarvest(): void {
   cache = null
-  destroyProxyWindow()
+  retireProxyWindow()
 }
 
 // Long-lived hidden music.youtube.com page reused for every InnerTube call.
 // loadURL is expensive (~2-3s) but once the page is up subsequent requests
-// are just a single executeJavaScript round trip (~50-150ms). We tear the
-// window down on auth:disconnect via resetHarvest.
+// are just a single executeJavaScript round trip (~50-150ms). It is retired
+// on auth changes via resetHarvest.
 let proxyWindow: BrowserWindow | null = null
 let proxyReady: Promise<BrowserWindow> | null = null
+// Bumped on every retire, so a window still loading when the session
+// changed is never adopted as the current proxy.
+let proxyGen = 0
+// InnerTube calls currently using a proxy window. A retired window is
+// destroyed only once this drops to 0: destroying it under a running call
+// failed that call with "Object has been destroyed" (a background session
+// refresh used to kill concurrent library loads that way).
+let proxyInFlight = 0
+const retiringWindows: BrowserWindow[] = []
 
 // The hidden windows exist only to run YouTube Music's own page. They may
 // follow redirects within youtube.com / google.com (consent, accounts) but
@@ -145,7 +158,8 @@ function lockToYouTube(win: BrowserWindow): void {
 async function getProxyWindow(): Promise<BrowserWindow> {
   if (proxyWindow && !proxyWindow.isDestroyed()) return proxyWindow
   if (proxyReady) return proxyReady
-  proxyReady = (async () => {
+  const gen = proxyGen
+  const ready = (async () => {
     await importCookiesToMusicSession().catch(() => undefined)
     const win = new BrowserWindow({
       show: false,
@@ -160,21 +174,59 @@ async function getProxyWindow(): Promise<BrowserWindow> {
     lockToYouTube(win)
     try {
       await win.loadURL('https://music.youtube.com/')
-      proxyWindow = win
-      return win
     } catch (err) {
       win.destroy()
-      proxyReady = null
-      throw err
+      // Same generation: proxyReady is still this attempt, drop it so the
+      // next call tries again.
+      if (gen === proxyGen) proxyReady = null
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new CodedError(codeFromUnknown(err), `proxy page failed to load: ${msg}`)
     }
+    if (gen !== proxyGen) {
+      // Retired while loading: serve the calls already waiting on it, then
+      // let the retire path destroy it.
+      retiringWindows.push(win)
+      return win
+    }
+    proxyWindow = win
+    return win
   })()
-  return proxyReady
+  proxyReady = ready
+  return ready
 }
 
-function destroyProxyWindow(): void {
-  if (proxyWindow && !proxyWindow.isDestroyed()) proxyWindow.destroy()
+function retireProxyWindow(): void {
+  proxyGen++
+  const old = proxyWindow
   proxyWindow = null
   proxyReady = null
+  if (old && !old.isDestroyed()) {
+    if (proxyInFlight > 0) retiringWindows.push(old)
+    else old.destroy()
+  }
+  drainRetiringWindows()
+}
+
+function drainRetiringWindows(): void {
+  if (proxyInFlight > 0) return
+  while (retiringWindows.length > 0) {
+    const w = retiringWindows.pop()!
+    if (!w.isDestroyed()) w.destroy()
+  }
+}
+
+export interface InnertubeFetchOptions {
+  // The call only makes sense for a logged-in session (library, likes,
+  // playlist edits): a response flagged logged_in=0 counts as an auth error.
+  requireAuth?: boolean
+}
+
+// Page-side error: the proxy loaded something without a usable ytcfg (a
+// consent or sign-in interstitial). Rebuilding the page usually helps.
+class BrokenProxyError extends Error {}
+
+function isBrokenProxyMessage(msg: string): boolean {
+  return msg.includes('ytcfg') || msg.includes('Cannot read properties of undefined')
 }
 
 // Runs an authenticated InnerTube call by routing it through the live page
@@ -182,100 +234,137 @@ function destroyProxyWindow(): void {
 // all the X-Goog-* / X-YouTube-* headers Google expects; Chrome adds the
 // cookies for free. Server treats the call as logged_in.
 //
-// clientOverride lets the caller swap context.client for the request — used
-// by the streaming fast path to ask /player on the ANDROID_MUSIC client,
-// which returns direct stream URLs without signatureCipher (Android can't
-// run JS decipher anyway).
-export interface ClientOverride {
-  clientName: string
-  clientVersion: string
-  clientNameId?: number
-  androidSdkVersion?: number
-  osName?: string
-  osVersion?: string
-}
-
+// Failures reject with a CodedError (auth / network / http). An auth
+// failure triggers one shared, throttled session refresh and one retry
+// (withAuthRetry), so callers see at most one retry.
 export async function innertubeFetch(
   endpoint: string,
   body: object,
-  clientOverride?: ClientOverride
+  opts: InnertubeFetchOptions = {}
 ): Promise<unknown> {
   // Hold authenticated calls until the launch-time cookie refresh lands —
   // see setAuthReadyGate above. Resolved (or timed out) within seconds.
   await authReadyGate
-  const win = await getProxyWindow()
-  const bodyJson = JSON.stringify(body)
-  const overrideJson = JSON.stringify(clientOverride ?? null)
-  const locale = await getLocale()
-  const localeJson = JSON.stringify(locale)
-  // SAPISIDHASH-signed POST runs in the page context, so cookies are
-  // attached natively and we synthesise the auth header from
-  // document.cookie + crypto.subtle. clientBody is merged with the page's
-  // own ytcfg context so we don't have to maintain client_name /
-  // client_version separately.
-  const json = await win.webContents.executeJavaScript(
-    `(async (endpoint, bodyJson, overrideJson, localeJson) => {
-      const cfg = (window).ytcfg.data_;
-      const ctx = cfg.INNERTUBE_CONTEXT;
-      const override = JSON.parse(overrideJson);
-      // When called for the streaming fast path with an ANDROID_MUSIC
-      // override, we splice that client into context.client. Visitor data
-      // / experiments still come from the page's own ctx.client so the
-      // request looks like a normal authenticated session.
-      const clientForBody = override
-        ? Object.assign({}, ctx.client, override)
-        : ctx.client;
-      const contextForBody = Object.assign({}, ctx, { client: clientForBody });
-      // Header values use ctx.client (web), not the override — Google
-      // tolerates the body claiming a different client than the request
-      // headers, and matching headers to override breaks SAPISIDHASH.
-      const visitorData = cfg.VISITOR_DATA || (ctx.client && ctx.client.visitorData);
-      const clientName = cfg.INNERTUBE_CONTEXT_CLIENT_NAME || '67';
-      const clientVersion = cfg.INNERTUBE_CONTEXT_CLIENT_VERSION || (ctx.client && ctx.client.clientVersion);
-      const cookies = Object.fromEntries(
-        document.cookie.split('; ').map(c => {
-          const eq = c.indexOf('=');
-          return [c.slice(0, eq), c.slice(eq + 1)];
-        })
-      );
-      const sapisid = cookies['__Secure-3PAPISID'] || cookies['SAPISID'];
-      if (!sapisid) throw new Error('No SAPISID cookie in page context');
-      const ts = Math.floor(Date.now() / 1000);
-      const origin = 'https://music.youtube.com';
-      const data = new TextEncoder().encode(ts + ' ' + sapisid + ' ' + origin);
-      const hashBuf = await crypto.subtle.digest('SHA-1', data);
-      const hashHex = Array.from(new Uint8Array(hashBuf))
-        .map(b => b.toString(16).padStart(2, '0')).join('');
-      const auth =
-        'SAPISIDHASH ' + ts + '_' + hashHex +
-        ' SAPISID1PHASH ' + ts + '_' + hashHex +
-        ' SAPISID3PHASH ' + ts + '_' + hashHex;
-      // Force the locale the user picked in Settings so InnerTube text
-      // (section titles, playlist metadata, auto-playlist names, "N
-      // tracks") comes back in the language they expect, instead of
-      // whatever the embedded music.youtube.com page loaded with.
-      const locale = JSON.parse(localeJson);
-      contextForBody.client = Object.assign({}, contextForBody.client, locale);
-      const callerBody = JSON.parse(bodyJson);
-      const finalBody = Object.assign({}, callerBody, { context: contextForBody });
-      const r = await fetch('/youtubei/v1' + endpoint + '?prettyPrint=false', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'content-type': 'application/json',
-          'Authorization': auth,
-          'X-Origin': origin,
-          'X-Goog-AuthUser': '0',
-          'X-Goog-Visitor-Id': visitorData || '',
-          'X-YouTube-Client-Name': String(clientName),
-          'X-YouTube-Client-Version': String(clientVersion || '')
-        },
-        body: JSON.stringify(finalBody)
-      });
-      return await r.text();
-    })(${JSON.stringify(endpoint)}, ${JSON.stringify(bodyJson)}, ${JSON.stringify(overrideJson)}, ${JSON.stringify(localeJson)})`
-  )
-  return JSON.parse(json)
+  const requireAuth = opts.requireAuth === true
+  return withAuthRetry(() => fetchWithProxyRecovery(endpoint, body, requireAuth))
+}
+
+async function fetchWithProxyRecovery(
+  endpoint: string,
+  body: object,
+  requireAuth: boolean
+): Promise<unknown> {
+  try {
+    return await attemptInnertube(endpoint, body, requireAuth)
+  } catch (err) {
+    if (!(err instanceof BrokenProxyError)) throw err
+    console.warn(`[innertube] ${endpoint}: proxy page has no usable ytcfg, rebuilding it`)
+    retireProxyWindow()
+    try {
+      return await attemptInnertube(endpoint, body, requireAuth)
+    } catch (err2) {
+      if (err2 instanceof BrokenProxyError) {
+        throw new CodedError('auth', 'proxy-not-logged-in')
+      }
+      throw err2
+    }
+  }
+}
+
+async function attemptInnertube(
+  endpoint: string,
+  body: object,
+  requireAuth: boolean
+): Promise<unknown> {
+  proxyInFlight++
+  let res: { status: number; text: string }
+  try {
+    const win = await getProxyWindow()
+    const bodyJson = JSON.stringify(body)
+    const locale = await getLocale()
+    const localeJson = JSON.stringify(locale)
+    // SAPISIDHASH-signed POST runs in the page context, so cookies are
+    // attached natively and we synthesise the auth header from
+    // document.cookie + crypto.subtle. The caller's body is merged with the
+    // page's own ytcfg context so we don't have to maintain client_name /
+    // client_version separately.
+    try {
+      res = await win.webContents.executeJavaScript(
+        `(async (endpoint, bodyJson, localeJson) => {
+          const cfg = (window).ytcfg.data_;
+          const ctx = cfg.INNERTUBE_CONTEXT;
+          const visitorData = cfg.VISITOR_DATA || (ctx.client && ctx.client.visitorData);
+          const clientName = cfg.INNERTUBE_CONTEXT_CLIENT_NAME || '67';
+          const clientVersion = cfg.INNERTUBE_CONTEXT_CLIENT_VERSION || (ctx.client && ctx.client.clientVersion);
+          const cookies = Object.fromEntries(
+            document.cookie.split('; ').map(c => {
+              const eq = c.indexOf('=');
+              return [c.slice(0, eq), c.slice(eq + 1)];
+            })
+          );
+          const sapisid = cookies['__Secure-3PAPISID'] || cookies['SAPISID'];
+          if (!sapisid) throw new Error('No SAPISID cookie in page context');
+          const ts = Math.floor(Date.now() / 1000);
+          const origin = 'https://music.youtube.com';
+          const data = new TextEncoder().encode(ts + ' ' + sapisid + ' ' + origin);
+          const hashBuf = await crypto.subtle.digest('SHA-1', data);
+          const hashHex = Array.from(new Uint8Array(hashBuf))
+            .map(b => b.toString(16).padStart(2, '0')).join('');
+          const auth =
+            'SAPISIDHASH ' + ts + '_' + hashHex +
+            ' SAPISID1PHASH ' + ts + '_' + hashHex +
+            ' SAPISID3PHASH ' + ts + '_' + hashHex;
+          // Force the locale picked in Settings so InnerTube text (section
+          // titles, playlist metadata, auto-playlist names, "N tracks")
+          // comes back in the expected language, instead of whatever the
+          // embedded music.youtube.com page loaded with.
+          const locale = JSON.parse(localeJson);
+          const contextForBody = Object.assign({}, ctx, {
+            client: Object.assign({}, ctx.client, locale)
+          });
+          const callerBody = JSON.parse(bodyJson);
+          const finalBody = Object.assign({}, callerBody, { context: contextForBody });
+          const r = await fetch('/youtubei/v1' + endpoint + '?prettyPrint=false', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'content-type': 'application/json',
+              'Authorization': auth,
+              'X-Origin': origin,
+              'X-Goog-AuthUser': '0',
+              'X-Goog-Visitor-Id': visitorData || '',
+              'X-YouTube-Client-Name': String(clientName),
+              'X-YouTube-Client-Version': String(clientVersion || '')
+            },
+            body: JSON.stringify(finalBody)
+          });
+          return { status: r.status, text: await r.text() };
+        })(${JSON.stringify(endpoint)}, ${JSON.stringify(bodyJson)}, ${JSON.stringify(localeJson)})`
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('No SAPISID cookie')) throw new CodedError('auth', 'no-sapisid')
+      if (msg.includes('Failed to fetch')) throw new CodedError('network', `${endpoint}: ${msg}`)
+      if (isBrokenProxyMessage(msg)) throw new BrokenProxyError(msg)
+      throw new CodedError(codeFromUnknown(err), `${endpoint}: ${msg}`)
+    }
+  } finally {
+    proxyInFlight--
+    drainRetiringWindows()
+  }
+
+  const c = classifyInnertubeResponse(res.status, res.text, requireAuth)
+  switch (c.kind) {
+    case 'ok':
+      return c.json
+    case 'auth':
+      console.warn(`[innertube] ${endpoint}: auth error (${c.reason})`)
+      throw new CodedError('auth', `${endpoint}: ${c.reason}`)
+    case 'http':
+      throw new CodedError('http', `${endpoint}: HTTP ${c.status} ${c.message}`)
+    case 'bad-json':
+      throw new CodedError('http', `${endpoint}: non-JSON response (HTTP ${c.status})`)
+  }
 }
 
 // Convenience wrapper for the /browse endpoint. Old name kept for the
