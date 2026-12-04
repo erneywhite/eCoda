@@ -2097,8 +2097,18 @@
     const el = audioEl
     if (!el) return
     // Play on a track that ended restarts it from 0:00: a new play for
-    // history (all branches below start it).
-    if (el.ended) beginPlay(playCount, playing.id)
+    // history. The position goes back to 0 before any branch, so the
+    // expiry re-resolve below (which resumes at the current position)
+    // replays from the start too instead of landing on the end again.
+    if (el.ended) {
+      beginPlay(playCount, playing.id)
+      try {
+        el.currentTime = 0
+      } catch {
+        // Not seekable yet: the play below starts from 0 anyway.
+      }
+      currentTime = 0
+    }
     // An explicit Play may retry a track that was given up on while paused.
     gaveUpForGen = 0
     // A URL about to expire (a long pause in the tray) is re-resolved up
@@ -2152,6 +2162,10 @@
   function onSeekCommit(e: Event): void {
     const v = Number((e.currentTarget as HTMLInputElement).value)
     if (audioEl && Number.isFinite(v)) {
+      // Back to the very start of a track that ended or already counted:
+      // listening again is a new play for history. A seek back within a
+      // play that hasn't counted yet keeps that play.
+      if (v <= 1 && (audioEl.ended || playCount.counted)) beginPlay(playCount, playing?.id ?? null)
       audioEl.currentTime = v
       currentTime = v
     }
@@ -4976,12 +4990,17 @@
     })
   }
 
+  // Bumped by every toggle: only the latest one may revert the switch.
+  let reportHistoryToken = 0
   async function changeReportHistory(on: boolean): Promise<void> {
+    const token = ++reportHistoryToken
     reportHistory = on
     try {
       await window.api.settings.setReportHistory(on)
     } catch (e) {
       console.warn('[settings] setReportHistory failed:', e)
+      // A newer toggle owns the switch now; an older failure leaves it be.
+      if (token !== reportHistoryToken) return
       // The switch shows what is saved, not what was clicked.
       reportHistory = !on
       showToast(t('settings.saveFailed'))

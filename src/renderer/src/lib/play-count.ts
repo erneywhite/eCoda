@@ -6,8 +6,9 @@
 // the ACTIVE <audio> element: small forward steps while playing add up,
 // jumps (seeks either way, a reload) and paused time add nothing. A play
 // counts once; beginPlay starts a new one (a new track, a replay from the
-// start, a repeat-one loop, Play on a track that ended). A seek back within
-// the same play does not.
+// start, a repeat-one loop, Play on a track that ended, a seek back to the
+// start of a track that ended or already counted). Any other seek back
+// within the same play does not.
 //
 // The tracker runs even with the history setting off: a play that passed
 // the threshold while it was off stays counted (not reported) when the
@@ -20,6 +21,9 @@ export const SHORT_TRACK_SECONDS = 60
 export const CROSSFADE_SHARE = 0.9
 // timeupdate fires every ~250 ms; a larger forward step is a seek.
 const MAX_STEP_SECONDS = 2
+// One typical timeupdate step. The first step of a play is never counted
+// (there is no previous position yet), so settleOutgoing allows for it.
+export const TIMEUPDATE_SLACK_SECONDS = 0.3
 
 const VIDEO_ID_RE = /^[\w-]{11}$/
 const PLAY_ID_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
@@ -112,7 +116,12 @@ export function notePlayProgress(
   if (d <= 0 || d >= MAX_STEP_SECONDS) return null
   s.played += d
   // Not settled yet: progress adds up, the report waits for the duration.
-  if (s.resumedFrom > 0) return null
+  // Played time at COUNT_SECONDS settles it anyway: no threshold is
+  // higher, so a source whose duration never becomes finite still counts.
+  if (s.resumedFrom > 0) {
+    if (s.played + 1e-9 < COUNT_SECONDS) return null
+    s.resumedFrom = 0
+  }
   if (s.played + 1e-9 < countThreshold(duration)) return null
   return counted(s)
 }
@@ -121,13 +130,16 @@ export function notePlayProgress(
 // tracker moves on to the incoming one). A short track with a long fade
 // never reaches its threshold before the fade starts, though it played
 // through: it counts once it played min(threshold, CROSSFADE_SHARE of the
-// span before the fade).
+// span before the fade), less one timeupdate step for the first step that
+// is never counted (never below 0).
 export function settleOutgoing(s: PlayCount, duration: number, crossfadeSeconds: number): CountedPlay | null {
   if (!s.videoId || s.counted || s.resumedFrom > 0) return null
   if (!Number.isFinite(duration) || duration <= 0) return null
   const fade = Number.isFinite(crossfadeSeconds) && crossfadeSeconds > 0 ? crossfadeSeconds : 0
   const span = Math.max(0, duration - fade)
-  const need = Math.min(countThreshold(duration), CROSSFADE_SHARE * span)
-  if (need <= 0 || s.played + 1e-9 < need) return null
+  const share = Math.min(countThreshold(duration), CROSSFADE_SHARE * span)
+  if (share <= 0) return null
+  const need = Math.max(0, share - TIMEUPDATE_SLACK_SECONDS)
+  if (s.played + 1e-9 < need) return null
   return counted(s)
 }

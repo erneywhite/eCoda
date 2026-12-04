@@ -105,8 +105,9 @@ export function isPlayId(raw: unknown): raw is string {
 // What to do with a play whose report failed, by error code. Retryable
 // failures stay queued: no network, a timeout, a session that a refresh
 // will heal, YouTube throttling, a server error, or the account index
-// changing between /player and the ping. Anything that says the video
-// itself is wrong drops the entry.
+// changing between /player and the ping, or a session refresh that retired
+// the page the report ran on. Anything that says the video itself is wrong
+// drops the entry.
 export function failureAction(code: string): 'keep' | 'drop' {
   switch (code) {
     case 'network':
@@ -115,6 +116,7 @@ export function failureAction(code: string): 'keep' | 'drop' {
     case 'rate-limited':
     case 'http':
     case 'account-changed':
+    case 'session-refreshed':
       return 'keep'
     default:
       return 'drop'
@@ -124,7 +126,10 @@ export function failureAction(code: string): 'keep' | 'drop' {
 // Failures that say nothing about the entry itself: the entries behind it
 // would fail the same way, so the flush stops and the entry is not charged
 // an attempt.
-const GLOBAL_FAILURES = new Set(['network', 'timeout', 'rate-limited', 'account-changed'])
+const GLOBAL_FAILURES = new Set(['network', 'timeout', 'rate-limited', 'account-changed', 'session-refreshed'])
+// Failures that may be tied to the entry or to the session. They are
+// charged only once the session is proven to work (see flushFailure).
+const ENTRY_OR_SESSION_FAILURES = new Set(['auth', 'http'])
 
 export interface FlushFailure {
   // 'keep' (with `attempts` as the new count) or 'drop'.
@@ -137,12 +142,30 @@ export interface FlushFailure {
 }
 
 // One queued entry failed during a flush. `consecutive`: charged failures
-// right before it in this flush. A failure that may be tied to the entry
-// (auth, http) costs it an attempt and the flush goes on with the next
-// entries, so one entry that never works can't hold up the rest; after
-// MAX_ATTEMPTS it is dropped.
-export function flushFailure(code: string, attempts: number, consecutive: number): FlushFailure {
+// right before it in this flush. `sessionProven`: another entry was sent
+// earlier in this same flush (or, for the flush started right after a live
+// report went out, that report), so the session works.
+//
+// auth and http may be tied to the entry or to the whole session (stale
+// cookies whose refresh failed, a locked browser cookie store, a long
+// server outage). Before the session is proven they say nothing about the
+// entry: the flush stops and nothing is charged, so plays are not dropped
+// while the session is broken. Once proven, the failure costs the entry an
+// attempt and the flush goes on with the next entries, so one entry that
+// never works can't hold up the rest; after MAX_ATTEMPTS it is dropped.
+// An entry that always fails with auth/http and sits first in the queue
+// is therefore charged only by the after-report flushes; without live
+// reports going out it waits for the 7-day prune.
+export function flushFailure(
+  code: string,
+  attempts: number,
+  consecutive: number,
+  sessionProven: boolean
+): FlushFailure {
   if (GLOBAL_FAILURES.has(code)) return { entry: 'keep', attempts, stop: true, charged: false }
+  if (ENTRY_OR_SESSION_FAILURES.has(code) && !sessionProven) {
+    return { entry: 'keep', attempts, stop: true, charged: false }
+  }
   if (failureAction(code) === 'drop') return { entry: 'drop', attempts, stop: false, charged: false }
   const next = attempts + 1
   return {
@@ -150,6 +173,44 @@ export function flushFailure(code: string, attempts: number, consecutive: number
     attempts: next,
     stop: consecutive + 1 >= FLUSH_MAX_CONSECUTIVE_FAILURES,
     charged: true
+  }
+}
+
+// Why a report on a pinned page failed, as far as starting over goes:
+// 'broken': the pinned page had no usable ytcfg (it was retired);
+// 'refreshed': a session refresh retired it mid-call; 'other': anything else.
+export type PinnedFailure = 'broken' | 'refreshed' | 'other'
+
+// Runs one report on a pinned page and starts it over on a fresh pin, at
+// most once per reason: a broken page (the rerun is told so via
+// `brokenRetried`: a second broken page is an auth error) and a session
+// refresh. Never retries in place: every run gets its own pin, released
+// when the run ends.
+export async function runOnFreshPin<P extends { release(): void }, T>(
+  pin: () => Promise<P>,
+  run: (p: P, brokenRetried: boolean) => Promise<T>,
+  classify: (err: unknown) => PinnedFailure
+): Promise<T> {
+  let brokenRetried = false
+  let refreshRetried = false
+  for (;;) {
+    const p = await pin()
+    try {
+      return await run(p, brokenRetried)
+    } catch (err) {
+      const kind = classify(err)
+      if (kind === 'broken' && !brokenRetried) {
+        brokenRetried = true
+        continue
+      }
+      if (kind === 'refreshed' && !refreshRetried) {
+        refreshRetried = true
+        continue
+      }
+      throw err
+    } finally {
+      p.release()
+    }
   }
 }
 

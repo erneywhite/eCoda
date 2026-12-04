@@ -6,6 +6,7 @@ import {
   REFRESH_MIN_INTERVAL_MS,
   configureSessionRefresh,
   expiredReason,
+  isSessionRefreshed,
   markSessionHealthy,
   refreshSession,
   withAuthRetry
@@ -181,6 +182,47 @@ const authErr = () => Object.assign(new Error('ECODA_ERR:auth: x'), { code: 'aut
   )
   assert.equal(s.refreshes, 0)
   assert.deepEqual(s.expired, [])
+}
+
+// retryInPlace: false (a pinned page): after an ok refresh the call is not
+// run again; it fails with a session-refreshed error and nothing is
+// reported as expired.
+{
+  const s = setup(['ok'])
+  let calls = 0
+  const fn = async () => {
+    calls++
+    throw authErr()
+  }
+  const err = await withAuthRetry(fn, { retryInPlace: false }).catch((e) => e)
+  assert.equal(isSessionRefreshed(err), true)
+  assert.notEqual(err.code, 'auth')
+  assert.equal(calls, 1)
+  assert.equal(s.refreshes, 1)
+  assert.deepEqual(s.expired, [])
+  assert.equal(expiredReason(), null)
+  // A plain auth error is not a refresh signal.
+  assert.equal(isSessionRefreshed(authErr()), false)
+  assert.equal(isSessionRefreshed(null), false)
+  // A success needs no retry.
+  assert.equal(await withAuthRetry(async () => 7, { retryInPlace: false }), 7)
+}
+// retryInPlace: false with a failed refresh: the original auth error, as before.
+{
+  const s = setup(['error'])
+  const err = await withAuthRetry(async () => {
+    throw authErr()
+  }, { retryInPlace: false }).catch((e) => e)
+  assert.equal(err.code, 'auth')
+  assert.equal(isSessionRefreshed(err), false)
+  assert.deepEqual(s.expired, [])
+  // Logged out: expired as usual.
+  const t = setup(['logged-out'])
+  const err2 = await withAuthRetry(async () => {
+    throw authErr()
+  }, { retryInPlace: false }).catch((e) => e)
+  assert.equal(err2.code, 'auth')
+  assert.deepEqual(t.expired, ['logged-out'])
 }
 
 console.log('test-session-refresh: all passed')

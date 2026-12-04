@@ -236,33 +236,61 @@ assert.equal(isReportableId('abc'), false)
 
 // ---- restored below 30 s with the duration unknown: waits for it ----
 {
-  // A long track: counts at 30 s once the duration is known.
+  // A long track: nothing before 30 s played, counts once the duration is
+  // known.
   const s = createPlayCount()
   beginPlay(s, ID, 25)
-  assert.equal(play(s, 25, 32, { duration: NaN }).length, 0)
-  const hits = play(s, 32.25, 33, { duration: 200 })
+  assert.equal(play(s, 25, 29.5, { duration: NaN }).length, 0)
+  const hits = play(s, 29.75, 33, { duration: 200 })
   assert.equal(hits.length, 1)
   // A 40 s track: 25 s was past its 20 s threshold, already counted.
   const t = createPlayCount()
   beginPlay(t, ID, 25)
-  assert.equal(play(t, 25, 32, { duration: NaN }).length, 0)
-  assert.equal(play(t, 32.25, 40, { duration: 40 }).length, 0)
+  assert.equal(play(t, 25, 27, { duration: NaN }).length, 0)
+  assert.equal(play(t, 27.25, 40, { duration: 40 }).length, 0)
+}
+
+// ---- restored below 30 s, the duration never becomes finite ----
+for (const duration of [NaN, Infinity]) {
+  // 30 s played settles the play anyway (no threshold is higher).
+  const s = createPlayCount()
+  beginPlay(s, ID, 25)
+  const hits = play(s, 25, 40, { duration })
+  assert.equal(hits.length, 1, `duration ${duration}`)
+  assert.ok(Math.abs(hits[0].t - 30.25) < 0.3, `counted at ${hits[0].t}`)
+  assert.equal(s.resumedFrom, 0)
+  assert.equal(play(s, 40.25, 80, { duration }).length, 0)
 }
 
 // ---- crossfade: short track settles by the span before the fade ----
 {
   // 24 s track, 12 s fade: the fade starts at 12 s, threshold 12 s, needed
-  // min(12, 0.9 * 12) = 10.8 s.
+  // min(12, 0.9 * 12) = 10.8 s, less one 0.3 s step of slack = 10.5 s.
   const s = createPlayCount()
   beginPlay(s, ID)
-  assert.equal(play(s, 0, 10.5, { duration: 24 }).length, 0)
+  assert.equal(play(s, 0, 10.25, { duration: 24 }).length, 0)
   assert.equal(settleOutgoing(s, 24, 12), null)
-  play(s, 10.75, 11, { duration: 24 })
+  play(s, 10.5, 11, { duration: 24 })
   const done = settleOutgoing(s, 24, 12)
   assert.deepEqual(done, { videoId: ID, playId: s.playId })
   // Once only.
   assert.equal(settleOutgoing(s, 24, 12), null)
   assert.equal(play(s, 11.25, 24, { duration: 24 }).length, 0)
+}
+{
+  // A very short span: 14 s track, 12 s fade, span 2 s, share 1.8 s. The
+  // first timeupdate step is never counted, so ~1.75 s played at the fade
+  // still counts (one step of slack).
+  const s = createPlayCount()
+  beginPlay(s, ID)
+  play(s, 0.25, 2, { duration: 14 })
+  assert.ok(s.played < 1.8, `played ${s.played}`)
+  assert.deepEqual(settleOutgoing(s, 14, 12), { videoId: ID, playId: s.playId })
+  // Too little played even with the slack.
+  const t = createPlayCount()
+  beginPlay(t, ID)
+  play(t, 0, 1, { duration: 14 })
+  assert.equal(settleOutgoing(t, 14, 12), null)
 }
 {
   // Long track: the normal 30 s threshold applies, the fade changes nothing.

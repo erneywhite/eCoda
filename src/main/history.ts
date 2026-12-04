@@ -26,8 +26,8 @@ import { readFile, rename, writeFile, unlink } from 'node:fs/promises'
 import { getBrowser, getReportHistory } from './auth'
 import { getActiveAuthUser } from './auth-user'
 import { CodedError, codeFromUnknown } from './errors'
-import { expiredReason } from './session-refresh'
-import { innertubeFetch, pinProxyWindow, sendPlaybackPing } from './token-harvest'
+import { expiredReason, isSessionRefreshed } from './session-refresh'
+import { innertubeFetch, isPinnedBroken, pinProxyWindow, sendPlaybackPing, type ProxyPin } from './token-harvest'
 import { isVideoId } from './validate'
 import {
   enqueuePlay,
@@ -39,6 +39,7 @@ import {
   pruneQueue,
   readPlayerTracking,
   removeQueued,
+  runOnFreshPin,
   setAttempts,
   type QueuedPlay
 } from './history-logic'
@@ -73,7 +74,9 @@ async function loadQueue(): Promise<QueuedPlay[]> {
   } catch {
     // Missing or unreadable file: start empty.
   }
-  queue = pruneQueue(loaded, Date.now())
+  // A mutation on the chain may have loaded and written the queue while
+  // this read was in flight: its result wins over the older file contents.
+  if (!queue) queue = pruneQueue(loaded, Date.now())
   return queue
 }
 
@@ -116,31 +119,40 @@ async function reportingAllowed(): Promise<boolean> {
 }
 
 function failureCode(err: unknown): string {
-  return err instanceof AccountChangedError ? 'account-changed' : codeFromUnknown(err)
+  if (err instanceof AccountChangedError) return 'account-changed'
+  if (isSessionRefreshed(err)) return 'session-refreshed'
+  return codeFromUnknown(err)
 }
 
-async function sendPlay(videoId: string): Promise<'music' | 'original'> {
-  const pin = await pinProxyWindow()
-  try {
-    // requireAuth: a logged-out page would send an anonymous ping that
-    // lands in no history; as an auth error it refreshes the session and
-    // stays queued instead.
-    const player = await innertubeFetch('/player', { videoId }, { requireAuth: true, pin })
-    const tracking = readPlayerTracking(player)
-    if (tracking.kind === 'unavailable') throw new CodedError('unavailable', `player status ${tracking.status}`)
-    if (tracking.kind === 'missing') {
-      // LOGIN_REQUIRED without a tracking URL is a session problem; anything
-      // else is a response we can't use.
-      const code = tracking.status === 'LOGIN_REQUIRED' ? 'auth' : 'unknown'
-      throw new CodedError(code, `no playback tracking (status ${tracking.status || 'none'})`)
-    }
-    // A session refresh during /player may have moved requests to another
-    // account; the pinned page still belongs to the old one.
-    if (getActiveAuthUser() !== pin.authUser) throw new AccountChangedError('account changed during the report')
-    return await sendPlaybackPing(tracking.baseUrl, makeCpn(), pin)
-  } finally {
-    pin.release()
+// One report: /player and the ping on one pinned page. The pair is started
+// over on a fresh pin (each at most once) when the pinned page turns out
+// broken (retired by then; a second broken page is an auth error, which
+// refreshes the session) or when a session refresh retired it mid-call.
+function sendPlay(videoId: string): Promise<'music' | 'original'> {
+  return runOnFreshPin(
+    pinProxyWindow,
+    (pin, brokenRetried) => sendPair(videoId, pin, brokenRetried),
+    (err) => (isPinnedBroken(err) ? 'broken' : isSessionRefreshed(err) ? 'refreshed' : 'other')
+  )
+}
+
+async function sendPair(videoId: string, pin: ProxyPin, brokenPinIsAuth: boolean): Promise<'music' | 'original'> {
+  // requireAuth: a logged-out page would send an anonymous ping that
+  // lands in no history; as an auth error it refreshes the session and
+  // stays queued instead.
+  const player = await innertubeFetch('/player', { videoId }, { requireAuth: true, pin, brokenPinIsAuth })
+  const tracking = readPlayerTracking(player)
+  if (tracking.kind === 'unavailable') throw new CodedError('unavailable', `player status ${tracking.status}`)
+  if (tracking.kind === 'missing') {
+    // LOGIN_REQUIRED without a tracking URL is a session problem; anything
+    // else is a response we can't use.
+    const code = tracking.status === 'LOGIN_REQUIRED' ? 'auth' : 'unknown'
+    throw new CodedError(code, `no playback tracking (status ${tracking.status || 'none'})`)
   }
+  // A session refresh during /player may have moved requests to another
+  // account; the pinned page still belongs to the old one.
+  if (getActiveAuthUser() !== pin.authUser) throw new AccountChangedError('account changed during the report')
+  return await sendPlaybackPing(tracking.baseUrl, makeCpn(), pin)
 }
 
 function addToQueue(videoId: string, at: number, playId: string, gen: number): Promise<QueuedPlay[]> {
@@ -170,8 +182,10 @@ export async function reportPlay(raw: unknown, rawPlayId?: unknown): Promise<voi
   try {
     const via = await sendPlay(videoId)
     console.log(`[history] reported ${videoId}${via === 'original' ? ' (tracking host)' : ''}`)
-    // Back online: whatever waited goes out too.
-    if ((await loadQueue()).length > 0) void flushHistoryQueue('after-report')
+    // Back online: whatever waited goes out too. The length is read on
+    // the queue chain, never around it.
+    // This report just proved the session works (see flushFailure).
+    if ((await updateQueue(() => null)).length > 0) void flushHistoryQueue('after-report', true)
   } catch (err) {
     const code = failureCode(err)
     if (failureAction(code) === 'keep') {
@@ -187,9 +201,11 @@ export async function reportPlay(raw: unknown, rawPlayId?: unknown): Promise<voi
 // timeout, throttling) ends the flush; a failure that may be tied to one
 // entry costs that entry an attempt and the flush goes on (see
 // flushFailure in history-logic.ts).
-export function flushHistoryQueue(reason: string): Promise<void> {
+// `sessionProven`: a report has just gone out, so an auth / http failure
+// of the first entry is charged to that entry (see flushFailure).
+export function flushHistoryQueue(reason: string, sessionProven = false): Promise<void> {
   if (flushing) return flushing
-  const run = doFlush(reason).finally(() => {
+  const run = doFlush(reason, sessionProven).finally(() => {
     if (flushing === run) flushing = null
   })
   flushing = run
@@ -201,7 +217,7 @@ function canSend(gen: number): Promise<boolean> | boolean {
   return reportingAllowed()
 }
 
-async function doFlush(reason: string): Promise<void> {
+async function doFlush(reason: string, sessionProven: boolean): Promise<void> {
   const gen = queueGen
   const now = Date.now()
   const pending = await updateQueue((q) => {
@@ -228,7 +244,9 @@ async function doFlush(reason: string): Promise<void> {
       await updateQueue((q) => (gen === queueGen ? removeQueued(q, entry.playId) : null))
     } catch (err) {
       const code = failureCode(err)
-      const f = flushFailure(code, entry.attempts, consecutive)
+      // The session counts as working once an entry went out in this flush
+      // (or a live report just did, for the after-report flush).
+      const f = flushFailure(code, entry.attempts, consecutive, sessionProven || sent > 0)
       if (f.entry === 'drop') {
         const why = f.charged ? `${code}, ${f.attempts} attempts` : code
         console.warn(`[history] queued ${entry.videoId} dropped (${why})`)

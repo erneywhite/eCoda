@@ -18,6 +18,7 @@ import {
   pruneQueue,
   readPlayerTracking,
   removeQueued,
+  runOnFreshPin,
   setAttempts
 } from '../src/main/history-logic.ts'
 
@@ -127,7 +128,7 @@ const ID2 = 'abcdefghijk'
 
 // ---- failure handling ----
 {
-  for (const c of ['network', 'timeout', 'auth', 'rate-limited', 'http', 'account-changed']) {
+  for (const c of ['network', 'timeout', 'auth', 'rate-limited', 'http', 'account-changed', 'session-refreshed']) {
     assert.equal(failureAction(c), 'keep', c)
   }
   for (const c of ['invalid', 'unavailable', 'unknown', 'resolve', 'not-connected']) {
@@ -135,31 +136,53 @@ const ID2 = 'abcdefghijk'
   }
 
   // Network-wide failures: stop, entry kept, no attempt charged.
-  for (const c of ['network', 'timeout', 'rate-limited', 'account-changed']) {
-    assert.deepEqual(flushFailure(c, 2, 0), { entry: 'keep', attempts: 2, stop: true, charged: false }, c)
+  for (const c of ['network', 'timeout', 'rate-limited', 'account-changed', 'session-refreshed']) {
+    for (const proven of [false, true]) {
+      assert.deepEqual(flushFailure(c, 2, 0, proven), { entry: 'keep', attempts: 2, stop: true, charged: false }, c)
+    }
   }
   // The video itself is wrong: dropped, the flush goes on.
-  assert.deepEqual(flushFailure('unavailable', 0, 0), { entry: 'drop', attempts: 0, stop: false, charged: false })
-  // Tied to the entry: one attempt more, the flush goes on.
-  assert.deepEqual(flushFailure('auth', 0, 0), { entry: 'keep', attempts: 1, stop: false, charged: true })
-  assert.deepEqual(flushFailure('http', 3, 0), { entry: 'keep', attempts: 4, stop: false, charged: true })
+  for (const proven of [false, true]) {
+    assert.deepEqual(flushFailure('unavailable', 0, 0, proven), {
+      entry: 'drop',
+      attempts: 0,
+      stop: false,
+      charged: false
+    })
+  }
+  // auth / http before the session is proven in this flush: may be the
+  // session, so the flush stops and nothing is charged.
+  for (const c of ['auth', 'http']) {
+    assert.deepEqual(flushFailure(c, 3, 0, false), { entry: 'keep', attempts: 3, stop: true, charged: false }, c)
+    assert.deepEqual(flushFailure(c, MAX_ATTEMPTS - 1, 0, false), {
+      entry: 'keep',
+      attempts: MAX_ATTEMPTS - 1,
+      stop: true,
+      charged: false
+    })
+  }
+  // Session proven: tied to the entry, one attempt more, the flush goes on.
+  assert.deepEqual(flushFailure('auth', 0, 0, true), { entry: 'keep', attempts: 1, stop: false, charged: true })
+  assert.deepEqual(flushFailure('http', 3, 0, true), { entry: 'keep', attempts: 4, stop: false, charged: true })
   // The last attempt drops it.
-  assert.deepEqual(flushFailure('http', MAX_ATTEMPTS - 1, 0), {
+  assert.deepEqual(flushFailure('http', MAX_ATTEMPTS - 1, 0, true), {
     entry: 'drop',
     attempts: MAX_ATTEMPTS,
     stop: false,
     charged: true
   })
   // Several in a row: the session is the problem, the flush stops.
-  assert.equal(flushFailure('auth', 0, FLUSH_MAX_CONSECUTIVE_FAILURES - 2).stop, false)
-  assert.equal(flushFailure('auth', 0, FLUSH_MAX_CONSECUTIVE_FAILURES - 1).stop, true)
+  assert.equal(flushFailure('auth', 0, FLUSH_MAX_CONSECUTIVE_FAILURES - 2, true).stop, false)
+  assert.equal(flushFailure('auth', 0, FLUSH_MAX_CONSECUTIVE_FAILURES - 1, true).stop, true)
 }
 
 // ---- a flush simulation: an entry that never works doesn't block ----
 {
   const now = 1_800_000_000_000
   // Mirrors history.ts doFlush over the pure helpers.
-  function flushOnce(q, send) {
+  // `proven`: the flush starts with the session already proven (a live
+  // report just went out: the 'after-report' flush).
+  function flushOnce(q, send, proven = false) {
     let consecutive = 0
     const sent = []
     for (const entry of [...q]) {
@@ -170,7 +193,7 @@ const ID2 = 'abcdefghijk'
         q = removeQueued(q, entry.playId)
         continue
       }
-      const f = flushFailure(code, entry.attempts, consecutive)
+      const f = flushFailure(code, entry.attempts, consecutive, proven || sent.length > 0)
       if (f.entry === 'drop') q = removeQueued(q, entry.playId)
       else if (f.attempts !== entry.attempts) q = setAttempts(q, entry.playId, f.attempts)
       consecutive = f.charged ? consecutive + 1 : 0
@@ -179,24 +202,46 @@ const ID2 = 'abcdefghijk'
     return { q, sent }
   }
   const BAD = 'badbadbad00'
-  let q = enqueuePlay([], BAD, now, 'play-bad-1')
-  q = enqueuePlay(q, ID, now + 1, 'play-good-1')
-  q = enqueuePlay(q, ID2, now + 2, 'play-good-2')
-  // BAD always gets LOGIN_REQUIRED (auth); the rest goes out on the first flush.
+  // BAD always gets LOGIN_REQUIRED (auth).
   const send = (e) => (e.videoId === BAD ? 'auth' : 'ok')
+
+  // Behind a sent entry: charged, the flush goes on.
+  let q = enqueuePlay([], ID, now, 'play-good-0')
+  q = enqueuePlay(q, BAD, now + 1, 'play-bad-1')
+  q = enqueuePlay(q, ID2, now + 2, 'play-good-2')
   let r = flushOnce(q, send)
   assert.deepEqual(r.sent, [ID, ID2])
   assert.deepEqual(
     r.q.map((e) => [e.videoId, e.attempts]),
     [[BAD, 1]]
   )
-  // Later flushes keep charging it until it is dropped.
+
+  // First in the queue: a flush with nothing sent yet can't tell it from a
+  // broken session, so it stops uncharged.
+  q = enqueuePlay([], BAD, now, 'play-bad-1')
+  q = enqueuePlay(q, ID, now + 1, 'play-good-1')
+  q = enqueuePlay(q, ID2, now + 2, 'play-good-2')
+  r = flushOnce(q, send)
+  assert.deepEqual(r.sent, [])
+  assert.deepEqual(
+    r.q.map((e) => e.attempts),
+    [0, 0, 0]
+  )
+  // A flush right after a live report (session proven): charged, the rest
+  // goes out.
+  r = flushOnce(q, send, true)
+  assert.deepEqual(r.sent, [ID, ID2])
+  assert.deepEqual(
+    r.q.map((e) => [e.videoId, e.attempts]),
+    [[BAD, 1]]
+  )
+  // Later proven flushes keep charging it until it is dropped.
   for (let i = 2; i < MAX_ATTEMPTS; i++) {
-    r = flushOnce(r.q, send)
+    r = flushOnce(r.q, send, true)
     assert.equal(r.q.length, 1)
     assert.equal(r.q[0].attempts, i)
   }
-  r = flushOnce(r.q, send)
+  r = flushOnce(r.q, send, true)
   assert.deepEqual(r.q, [])
 
   // Offline: nothing is charged, the flush stops at the first entry.
@@ -209,15 +254,98 @@ const ID2 = 'abcdefghijk'
     [0, 0]
   )
 
-  // A broken session (every entry auth): the flush stops after
-  // FLUSH_MAX_CONSECUTIVE_FAILURES, entries behind are not charged.
+  // A broken session the refresh can't heal (every entry auth or http):
+  // the flush stops at the first entry, nothing is charged, so repeated
+  // flushes never drop plays while the session is broken.
+  for (const code of ['auth', 'http']) {
+    q = []
+    for (let i = 0; i < 6; i++) q = enqueuePlay(q, ID, now + i, `play-auth-${i}`)
+    for (let i = 0; i < MAX_ATTEMPTS * 3; i++) {
+      r = flushOnce(q, () => code)
+      q = r.q
+    }
+    assert.deepEqual(
+      q.map((e) => e.attempts),
+      [0, 0, 0, 0, 0, 0],
+      code
+    )
+  }
+
+  // The session breaks after one entry went out: charged failures in a row
+  // stop the flush after FLUSH_MAX_CONSECUTIVE_FAILURES, entries behind are
+  // not charged.
   q = []
-  for (let i = 0; i < 6; i++) q = enqueuePlay(q, ID, now + i, `play-auth-${i}`)
-  r = flushOnce(q, () => 'auth')
+  for (let i = 0; i < 7; i++) q = enqueuePlay(q, ID, now + i, `play-auth-${i}`)
+  let calls = 0
+  r = flushOnce(q, () => (calls++ === 0 ? 'ok' : 'auth'))
+  assert.equal(r.sent.length, 1)
   assert.deepEqual(
     r.q.map((e) => e.attempts),
     [1, 1, 1, 0, 0, 0]
   )
+}
+
+// ---- a report starts over on a fresh pin ----
+{
+  // Pages handed out in order; each run gets its own, every one released.
+  function harness(outcomes) {
+    const st = { pins: 0, released: [], runs: [] }
+    const pin = async () => {
+      const n = ++st.pins
+      return { n, release: () => st.released.push(n) }
+    }
+    const run = async (p, brokenRetried) => {
+      st.runs.push([p.n, brokenRetried])
+      const o = outcomes.shift()
+      if (o === 'ok') return `sent on ${p.n}`
+      throw Object.assign(new Error(o), { kind: o })
+    }
+    const classify = (e) => (e.kind === 'broken' || e.kind === 'refreshed' ? e.kind : 'other')
+    return { st, go: () => runOnFreshPin(pin, run, classify) }
+  }
+
+  // Works the first time: one pin, released.
+  let h = harness(['ok'])
+  assert.equal(await h.go(), 'sent on 1')
+  assert.deepEqual(h.st.released, [1])
+
+  // Broken page: rerun once on a fresh pin, told that a page was broken.
+  h = harness(['broken', 'ok'])
+  assert.equal(await h.go(), 'sent on 2')
+  assert.deepEqual(h.st.runs, [
+    [1, false],
+    [2, true]
+  ])
+  assert.deepEqual(h.st.released, [1, 2])
+
+  // A second broken page is not rerun (in real use it is an auth error).
+  h = harness(['broken', 'broken'])
+  await assert.rejects(h.go(), /broken/)
+  assert.equal(h.st.pins, 2)
+  assert.deepEqual(h.st.released, [1, 2])
+
+  // Session refreshed mid-call: rerun once on a fresh pin, never in place.
+  h = harness(['refreshed', 'ok'])
+  assert.equal(await h.go(), 'sent on 2')
+  h = harness(['refreshed', 'refreshed'])
+  await assert.rejects(h.go(), /refreshed/)
+  assert.equal(h.st.pins, 2)
+  assert.deepEqual(h.st.released, [1, 2])
+
+  // Both, once each: at most three runs.
+  h = harness(['broken', 'refreshed', 'ok'])
+  assert.equal(await h.go(), 'sent on 3')
+  assert.deepEqual(h.st.runs, [
+    [1, false],
+    [2, true],
+    [3, true]
+  ])
+
+  // Anything else fails at once.
+  h = harness(['auth', 'ok'])
+  await assert.rejects(h.go(), /auth/)
+  assert.equal(h.st.pins, 1)
+  assert.deepEqual(h.st.released, [1])
 }
 
 // ---- queue ----

@@ -300,8 +300,15 @@ export interface InnertubeFetchOptions {
   authUser?: number
   // Run on this pinned page instead of the current proxy (see
   // pinProxyWindow). A pinned page that turns out broken is retired and the
-  // call fails; it is never swapped for another page mid-sequence.
+  // call fails with PinnedBrokenError; it is never swapped for another page
+  // mid-sequence. After a session refresh a pinned call is not retried in
+  // place either: it fails with SessionRefreshedError (session-refresh.ts)
+  // and the caller starts over on a fresh pin.
   pin?: ProxyPin
+  // With `pin`: the caller already replaced one broken pinned page, so a
+  // broken page now counts as a logged-out proxy ('auth'), which runs the
+  // usual session refresh, like the second broken page of an unpinned call.
+  brokenPinIsAuth?: boolean
 }
 
 // A proxy page held for a sequence of calls that must go out from the same
@@ -335,6 +342,20 @@ export async function pinProxyWindow(): Promise<ProxyPin> {
 // consent or sign-in interstitial). Rebuilding the page usually helps.
 class BrokenProxyError extends Error {}
 
+// A pinned page turned out broken (see BrokenProxyError). It has been
+// retired, so the next pinProxyWindow builds a fresh page. Coded 'network'
+// for callers that don't look at `pinnedBroken`.
+export class PinnedBrokenError extends CodedError {
+  readonly pinnedBroken = true
+  constructor(endpoint: string) {
+    super('network', `${endpoint}: pinned proxy page has no usable ytcfg`)
+  }
+}
+
+export function isPinnedBroken(e: unknown): boolean {
+  return !!e && typeof e === 'object' && (e as { pinnedBroken?: unknown }).pinnedBroken === true
+}
+
 function isBrokenProxyMessage(msg: string): boolean {
   return msg.includes('ytcfg') || msg.includes('Cannot read properties of undefined')
 }
@@ -354,13 +375,18 @@ export async function innertubeFetch(
 ): Promise<unknown> {
   const requireAuth = opts.requireAuth === true
   const pin = opts.pin ?? null
+  const brokenPinIsAuth = opts.brokenPinIsAuth === true
   if (opts.authUser !== undefined) {
-    return fetchWithProxyRecovery(endpoint, body, requireAuth, normalizeAuthUser(opts.authUser), pin)
+    return fetchWithProxyRecovery(endpoint, body, requireAuth, normalizeAuthUser(opts.authUser), pin, brokenPinIsAuth)
   }
   // Hold authenticated calls until the launch-time cookie refresh lands —
   // see setAuthReadyGate above. Resolved (or timed out) within seconds.
   await authReadyGate
-  return withAuthRetry(() => fetchWithProxyRecovery(endpoint, body, requireAuth, null, pin))
+  return withAuthRetry(
+    () => fetchWithProxyRecovery(endpoint, body, requireAuth, null, pin, brokenPinIsAuth),
+    // A pinned page is retired by the refresh: never retry on it.
+    pin ? { retryInPlace: false } : {}
+  )
 }
 
 async function fetchWithProxyRecovery(
@@ -368,7 +394,8 @@ async function fetchWithProxyRecovery(
   body: object,
   requireAuth: boolean,
   authUserOverride: number | null,
-  pin: ProxyPin | null
+  pin: ProxyPin | null,
+  brokenPinIsAuth = false
 ): Promise<unknown> {
   try {
     return await attemptInnertube(endpoint, body, requireAuth, authUserOverride, pin)
@@ -377,9 +404,11 @@ async function fetchWithProxyRecovery(
     console.warn(`[innertube] ${endpoint}: proxy page has no usable ytcfg, rebuilding it`)
     if (pin) {
       // The pinned page can't be swapped: retire it for later callers and
-      // let the caller retry the whole sequence on a fresh page.
+      // let the caller retry the whole sequence on a fresh page. A second
+      // broken page in a row means the proxy is logged out.
       if (pin.win === proxyWindow) retireProxyWindow()
-      throw new CodedError('network', `${endpoint}: pinned proxy page has no usable ytcfg`)
+      if (brokenPinIsAuth) throw new CodedError('auth', 'proxy-not-logged-in')
+      throw new PinnedBrokenError(endpoint)
     }
     retireProxyWindow()
     try {

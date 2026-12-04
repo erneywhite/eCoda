@@ -1301,8 +1301,14 @@ app.whenReady().then(async () => {
   ipcMain.handle('settings:getReportHistory', () => getReportHistory())
   ipcMain.handle('settings:setReportHistory', async (_event, on: unknown) => {
     await setReportHistory(on)
-    // Off means nothing more is sent, including plays still waiting.
-    if (!(await getReportHistory())) await clearHistoryQueue('setting off')
+    // Off means nothing more is sent, including plays still waiting. The
+    // setting is saved at this point: a failed clear is logged, not
+    // reported as a failed save (the renderer would flip the switch back).
+    if (!(await getReportHistory())) {
+      await clearHistoryQueue('setting off').catch((err) =>
+        console.warn('[history] queue clear failed:', codeFromUnknown(err))
+      )
+    }
   })
   // A counted play (the renderer decides when a track counts). Never
   // rejects for a failed report: main queues or drops it itself.

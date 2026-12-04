@@ -84,9 +84,32 @@ function emitExpired(r: ExpiredReason): void {
   }
 }
 
+// Thrown by withAuthRetry({ retryInPlace: false }) after a successful
+// refresh instead of running fn again. Detected by the duck-typed
+// `sessionRefreshed` flag (other modules never use instanceof).
+export class SessionRefreshedError extends Error {
+  readonly sessionRefreshed = true
+  constructor(detail: string) {
+    super(`session refreshed: ${detail}`)
+  }
+}
+
+export function isSessionRefreshed(e: unknown): boolean {
+  return !!e && typeof e === 'object' && (e as { sessionRefreshed?: unknown }).sessionRefreshed === true
+}
+
+export interface AuthRetryOptions {
+  // false: after a successful refresh, throw SessionRefreshedError instead
+  // of running fn again. For calls bound to one page (a pinned proxy): the
+  // refresh retires that page and may move requests to another account, so
+  // a retry on it would run with the old context. The caller starts over on
+  // a fresh page.
+  retryInPlace?: boolean
+}
+
 // Runs fn; on an auth error refreshes the session (shared, throttled) and
 // runs fn exactly once more. Non-auth errors pass straight through.
-export async function withAuthRetry<T>(fn: () => Promise<T>): Promise<T> {
+export async function withAuthRetry<T>(fn: () => Promise<T>, opts: AuthRetryOptions = {}): Promise<T> {
   try {
     return await fn()
   } catch (e) {
@@ -98,6 +121,7 @@ export async function withAuthRetry<T>(fn: () => Promise<T>): Promise<T> {
     }
     // needs-access has its own event; error / no-browser stay quiet.
     if (out !== 'ok') throw e
+    if (opts.retryInPlace === false) throw new SessionRefreshedError('call not retried in place')
     try {
       return await fn()
     } catch (e2) {
