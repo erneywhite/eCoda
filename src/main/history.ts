@@ -2,15 +2,21 @@
 // add_history_item does it: POST /player for the track through the proxy
 // page (innertubeFetch), take playbackTracking.videostatsPlaybackUrl, and
 // send that playback ping from the same page (sendPlaybackPing), so the
-// page's cookies and the selected account are used.
+// page's cookies and the selected account are used. Both calls run on one
+// pinned page; if the account index changes in between, the attempt is
+// dropped and the play retried later as a whole.
 //
 // The renderer decides when a play counts (lib/play-count.ts) and calls
-// history:report. Plays that could not be sent (offline, timeout, a session
-// being refreshed) wait in <userData>/history-queue.json and are flushed on
-// `online`, after the startup reconnect and every 10 minutes. Queued plays
-// go to the account active at flush time: after an account switch they
-// land in the new account's history. YouTube takes no play time either, so
-// a flushed play shows up in the history at flush time.
+// history:report with the play's id. Plays that could not be sent
+// (offline, timeout, a session being refreshed) wait in
+// <userData>/history-queue.json and are flushed on `online`, after the
+// startup reconnect, after a successful session refresh and every 10
+// minutes. While the session is known expired (auth:expired), nothing is
+// sent: plays go straight to the queue and flushes wait for the refresh.
+//
+// Plays belong to the person who listened: Disconnect, a browser profile
+// switch and an account switch clear the queue. YouTube takes no play time
+// either, so a flushed play shows up in the history at flush time.
 //
 // Full URLs are never logged: they carry session identifiers.
 
@@ -18,16 +24,22 @@ import { app } from 'electron'
 import { join } from 'node:path'
 import { readFile, rename, writeFile, unlink } from 'node:fs/promises'
 import { getBrowser, getReportHistory } from './auth'
+import { getActiveAuthUser } from './auth-user'
 import { CodedError, codeFromUnknown } from './errors'
-import { innertubeFetch, sendPlaybackPing } from './token-harvest'
+import { expiredReason } from './session-refresh'
+import { innertubeFetch, pinProxyWindow, sendPlaybackPing } from './token-harvest'
 import { isVideoId } from './validate'
 import {
   enqueuePlay,
   failureAction,
+  flushFailure,
+  isPlayId,
   makeCpn,
   parseQueue,
   pruneQueue,
   readPlayerTracking,
+  removeQueued,
+  setAttempts,
   type QueuedPlay
 } from './history-logic'
 
@@ -36,8 +48,14 @@ const FLUSH_INTERVAL_MS = 10 * 60 * 1000
 // doesn't fire a burst of requests.
 const FLUSH_GAP_MS = 400
 
+// The account index changed between /player and the ping: the tracking URL
+// belongs to another account than the page that would send it.
+class AccountChangedError extends Error {}
+
 let queue: QueuedPlay[] | null = null
-let writeChain: Promise<void> = Promise.resolve()
+// Every read-modify-write of the queue runs on this chain, one at a time,
+// so no two mutations work from the same snapshot.
+let queueChain: Promise<unknown> = Promise.resolve()
 // Bumped by clearHistoryQueue: a flush or a failed report that started
 // before the clear must not write entries back.
 let queueGen = 0
@@ -55,27 +73,40 @@ async function loadQueue(): Promise<QueuedPlay[]> {
   } catch {
     // Missing or unreadable file: start empty.
   }
-  // Another caller may have loaded it while this one was reading.
-  if (!queue) queue = pruneQueue(loaded, Date.now())
+  queue = pruneQueue(loaded, Date.now())
   return queue
 }
 
-// Atomic (temp file, then rename) and serialized, like writeConfig.
-function saveQueue(entries: QueuedPlay[]): Promise<void> {
+// Atomic: temp file, then rename. Only called from inside updateQueue.
+async function writeQueue(entries: QueuedPlay[]): Promise<void> {
   queue = entries
   const target = queuePath()
-  const tmp = `${target}.tmp`
-  const data = JSON.stringify(entries)
-  const run = writeChain.then(async () => {
+  try {
     if (entries.length === 0) {
       await unlink(target).catch(() => undefined)
       return
     }
-    await writeFile(tmp, data, 'utf8')
+    const tmp = `${target}.tmp`
+    await writeFile(tmp, JSON.stringify(entries), 'utf8')
     await rename(tmp, target)
+  } catch (err) {
+    console.warn('[history] queue write failed:', codeFromUnknown(err))
+  }
+}
+
+// Runs one mutation on the queue chain. `fn` gets the current queue and
+// returns the new one, or null to leave it as is. Resolves with the queue
+// after the step.
+function updateQueue(fn: (q: QueuedPlay[]) => QueuedPlay[] | null): Promise<QueuedPlay[]> {
+  const run = queueChain.then(async () => {
+    const current = await loadQueue()
+    const next = fn(current)
+    if (next === null) return current
+    await writeQueue(next)
+    return next
   })
-  writeChain = run.catch((err) => console.warn('[history] queue write failed:', codeFromUnknown(err)))
-  return writeChain
+  queueChain = run.catch(() => undefined)
+  return run
 }
 
 // Reporting needs the setting on and a connected browser.
@@ -84,53 +115,78 @@ async function reportingAllowed(): Promise<boolean> {
   return (await getBrowser()) !== null
 }
 
+function failureCode(err: unknown): string {
+  return err instanceof AccountChangedError ? 'account-changed' : codeFromUnknown(err)
+}
+
 async function sendPlay(videoId: string): Promise<'music' | 'original'> {
-  // requireAuth: a logged-out page would send an anonymous ping that lands
-  // in no history; as an auth error it refreshes the session and stays
-  // queued instead.
-  const player = await innertubeFetch('/player', { videoId }, { requireAuth: true })
-  const tracking = readPlayerTracking(player)
-  if (tracking.kind === 'unavailable') throw new CodedError('unavailable', `player status ${tracking.status}`)
-  if (tracking.kind === 'missing') {
-    // LOGIN_REQUIRED without a tracking URL is a session problem; anything
-    // else is a response we can't use.
-    const code = tracking.status === 'LOGIN_REQUIRED' ? 'auth' : 'unknown'
-    throw new CodedError(code, `no playback tracking (status ${tracking.status || 'none'})`)
+  const pin = await pinProxyWindow()
+  try {
+    // requireAuth: a logged-out page would send an anonymous ping that
+    // lands in no history; as an auth error it refreshes the session and
+    // stays queued instead.
+    const player = await innertubeFetch('/player', { videoId }, { requireAuth: true, pin })
+    const tracking = readPlayerTracking(player)
+    if (tracking.kind === 'unavailable') throw new CodedError('unavailable', `player status ${tracking.status}`)
+    if (tracking.kind === 'missing') {
+      // LOGIN_REQUIRED without a tracking URL is a session problem; anything
+      // else is a response we can't use.
+      const code = tracking.status === 'LOGIN_REQUIRED' ? 'auth' : 'unknown'
+      throw new CodedError(code, `no playback tracking (status ${tracking.status || 'none'})`)
+    }
+    // A session refresh during /player may have moved requests to another
+    // account; the pinned page still belongs to the old one.
+    if (getActiveAuthUser() !== pin.authUser) throw new AccountChangedError('account changed during the report')
+    return await sendPlaybackPing(tracking.baseUrl, makeCpn(), pin)
+  } finally {
+    pin.release()
   }
-  return sendPlaybackPing(tracking.baseUrl, makeCpn())
 }
 
-async function addToQueue(videoId: string, at: number, gen: number): Promise<void> {
-  const current = await loadQueue()
-  if (gen !== queueGen || !(await getReportHistory())) return
-  await saveQueue(enqueuePlay(current, videoId, at))
+function addToQueue(videoId: string, at: number, playId: string, gen: number): Promise<QueuedPlay[]> {
+  return updateQueue((q) => (gen === queueGen ? enqueuePlay(q, videoId, at, playId) : null))
 }
 
-// One counted play from the renderer.
-export async function reportPlay(raw: unknown): Promise<void> {
+function fallbackPlayId(videoId: string, at: number): string {
+  return `${videoId}-${at}`
+}
+
+// One counted play from the renderer. `rawPlayId` identifies the play, so
+// the same play reported twice is queued once.
+export async function reportPlay(raw: unknown, rawPlayId?: unknown): Promise<void> {
   if (!isVideoId(raw)) throw new CodedError('invalid', 'history: invalid video id')
   const videoId = raw
   if (!(await reportingAllowed())) return
   const at = Date.now()
+  const playId = isPlayId(rawPlayId) ? rawPlayId : fallbackPlayId(videoId, at)
   const gen = queueGen
+  if (expiredReason() !== null) {
+    // No auth traffic while the session is known expired: the play waits
+    // for the refresh (onSessionRestored).
+    console.warn(`[history] ${videoId} queued (session expired)`)
+    await addToQueue(videoId, at, playId, gen)
+    return
+  }
   try {
     const via = await sendPlay(videoId)
     console.log(`[history] reported ${videoId}${via === 'original' ? ' (tracking host)' : ''}`)
     // Back online: whatever waited goes out too.
     if ((await loadQueue()).length > 0) void flushHistoryQueue('after-report')
   } catch (err) {
-    const code = codeFromUnknown(err)
+    const code = failureCode(err)
     if (failureAction(code) === 'keep') {
       console.warn(`[history] ${videoId} not reported (${code}), queued`)
-      await addToQueue(videoId, at, gen)
+      await addToQueue(videoId, at, playId, gen)
     } else {
       console.warn(`[history] ${videoId} not reported (${code}), dropped`)
     }
   }
 }
 
-// Sends queued plays, oldest first. Stops at the first retryable failure
-// (most likely still offline); the rest waits for the next flush.
+// Sends queued plays, oldest first. A network-wide failure (offline,
+// timeout, throttling) ends the flush; a failure that may be tied to one
+// entry costs that entry an attempt and the flush goes on (see
+// flushFailure in history-logic.ts).
 export function flushHistoryQueue(reason: string): Promise<void> {
   if (flushing) return flushing
   const run = doFlush(reason).finally(() => {
@@ -140,51 +196,80 @@ export function flushHistoryQueue(reason: string): Promise<void> {
   return run
 }
 
+function canSend(gen: number): Promise<boolean> | boolean {
+  if (gen !== queueGen || expiredReason() !== null) return false
+  return reportingAllowed()
+}
+
 async function doFlush(reason: string): Promise<void> {
   const gen = queueGen
-  const initial = await loadQueue()
-  const pruned = pruneQueue(initial, Date.now())
-  if (pruned.length !== initial.length) await saveQueue(pruned)
-  if (pruned.length === 0) return
-  if (!(await reportingAllowed())) return
-  console.log(`[history] flushing ${pruned.length} queued (${reason})`)
+  const now = Date.now()
+  const pending = await updateQueue((q) => {
+    const pruned = pruneQueue(q, now)
+    return pruned.length !== q.length ? pruned : null
+  })
+  if (pending.length === 0) return
+  if (expiredReason() !== null) {
+    console.log(`[history] ${pending.length} queued, session expired: flush (${reason}) waits for a refresh`)
+    return
+  }
+  if (!(await canSend(gen))) return
+  console.log(`[history] flushing ${pending.length} queued (${reason})`)
+  // A snapshot: entries added during the flush wait for the next one.
+  const entries = [...pending]
   let sent = 0
-  for (const entry of pruned) {
-    if (gen !== queueGen || !(await reportingAllowed())) return
-    let remove = true
+  let consecutive = 0
+  for (const entry of entries) {
+    if (!(await canSend(gen))) return
     try {
       await sendPlay(entry.videoId)
       sent++
+      consecutive = 0
+      await updateQueue((q) => (gen === queueGen ? removeQueued(q, entry.playId) : null))
     } catch (err) {
-      const code = codeFromUnknown(err)
-      if (failureAction(code) === 'keep') {
+      const code = failureCode(err)
+      const f = flushFailure(code, entry.attempts, consecutive)
+      if (f.entry === 'drop') {
+        const why = f.charged ? `${code}, ${f.attempts} attempts` : code
+        console.warn(`[history] queued ${entry.videoId} dropped (${why})`)
+        await updateQueue((q) => (gen === queueGen ? removeQueued(q, entry.playId) : null))
+      } else if (f.attempts !== entry.attempts) {
+        console.warn(`[history] queued ${entry.videoId} failed (${code}), attempt ${f.attempts}`)
+        await updateQueue((q) => (gen === queueGen ? setAttempts(q, entry.playId, f.attempts) : null))
+      }
+      consecutive = f.charged ? consecutive + 1 : 0
+      if (f.stop) {
         console.warn(`[history] flush stopped (${code}), ${sent} sent`)
-        remove = false
-      } else {
-        console.warn(`[history] queued ${entry.videoId} dropped (${code})`)
+        return
       }
     }
-    if (gen !== queueGen) return
-    if (!remove) return
-    // Entries added during the flush stay; only this one leaves.
-    const current = await loadQueue()
-    await saveQueue(current.filter((e) => e !== entry))
     await new Promise((r) => setTimeout(r, FLUSH_GAP_MS))
   }
   if (sent > 0) console.log(`[history] flush done, ${sent} sent`)
 }
 
-// Setting turned off or the account disconnected: nothing waits any more.
-export async function clearHistoryQueue(): Promise<void> {
+// Setting turned off, the account disconnected or switched, or another
+// browser profile: nothing that waits belongs to the session any more.
+export function clearHistoryQueue(reason: string): Promise<void> {
   queueGen++
-  await loadQueue()
-  await saveQueue([])
+  return updateQueue((q) => {
+    if (q.length > 0) console.log(`[history] ${q.length} queued dropped (${reason})`)
+    return []
+  }).then(() => undefined)
+}
+
+// A session refresh succeeded: plays held while it was expired go out.
+export function onSessionRestored(): void {
+  void flushHistoryQueue('session-refresh').catch((err) =>
+    console.warn('[history] flush after refresh failed:', codeFromUnknown(err))
+  )
 }
 
 let timer: ReturnType<typeof setInterval> | null = null
 
 // Periodic flush for long tray sessions; the startup and `online` flushes
-// are triggered by index.ts and the renderer.
+// are triggered by index.ts and the renderer. Skipped while the session is
+// expired (doFlush checks).
 export function startHistoryScheduler(): void {
   if (timer) return
   timer = setInterval(() => {

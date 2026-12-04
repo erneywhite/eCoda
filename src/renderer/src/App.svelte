@@ -60,7 +60,13 @@
   import { isDownloadable, pendingDownloads } from './lib/track-filters'
   import { normalizeStartTab, startEntry, type StartTab } from './lib/start-tab'
   import { updateDot, updateView, type UpdateAction } from './lib/update-view'
-  import { beginPlay, createPlayCount, notePlayProgress } from './lib/play-count'
+  import {
+    beginPlay,
+    createPlayCount,
+    notePlayProgress,
+    settleOutgoing,
+    type CountedPlay
+  } from './lib/play-count'
   import {
     accountKey,
     accountView,
@@ -2090,6 +2096,9 @@
     }
     const el = audioEl
     if (!el) return
+    // Play on a track that ended restarts it from 0:00: a new play for
+    // history (all branches below start it).
+    if (el.ended) beginPlay(playCount, playing.id)
     // An explicit Play may retry a track that was given up on while paused.
     gaveUpForGen = 0
     // A URL about to expire (a long pause in the tray) is re-resolved up
@@ -4427,9 +4436,16 @@
       if (cursor?.tail) cursor = { key: rowKeyOf(track), index: 0, tail: true }
     }
     markPlayed(track, cursor, origin, liveList)
+    // The outgoing side of a crossfade stops feeding the tracker here: a
+    // short track under a long fade counts by the span it had before it.
+    if (mode === 'fade' && outgoing) {
+      const done = settleOutgoing(playCount, outgoing.duration, crossfadeDuration)
+      if (done) reportPlayToHistory(done)
+    }
     // A new play for history counting. On a crossfade this element is the
     // incoming one and is already the active one, so it counts from here.
-    beginPlay(playCount, track.id)
+    // A restored session continues the play from before the quit.
+    beginPlay(playCount, track.id, resumeAt)
     playing = {
       id: track.id,
       // Prefer the title we already have from InnerTube (full UTF-8 via
@@ -4953,16 +4969,23 @@
 
   // A counted play goes to main, which sends or queues it. Failures are
   // main's business (logged there), never the player's.
-  function reportPlayToHistory(videoId: string): void {
+  function reportPlayToHistory(play: CountedPlay): void {
     if (!reportHistory) return
-    window.api.history.report(videoId).catch((e) => {
+    window.api.history.report(play.videoId, play.playId).catch((e) => {
       console.warn('[history] report failed:', e)
     })
   }
 
   async function changeReportHistory(on: boolean): Promise<void> {
     reportHistory = on
-    await window.api.settings.setReportHistory(on)
+    try {
+      await window.api.settings.setReportHistory(on)
+    } catch (e) {
+      console.warn('[settings] setReportHistory failed:', e)
+      // The switch shows what is saved, not what was clicked.
+      reportHistory = !on
+      showToast(t('settings.saveFailed'))
+    }
   }
 
   async function changeAutoContinue(on: boolean): Promise<void> {

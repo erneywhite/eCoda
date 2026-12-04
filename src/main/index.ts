@@ -143,7 +143,13 @@ import {
 } from './downloads'
 import { importCookiesToMusicSession, clearMusicSessionCookies, MUSIC_PARTITION } from './library-session'
 import { harvestTokens, resetHarvest, browseViaPage, innertubeFetch, setAuthReadyGate } from './token-harvest'
-import { clearHistoryQueue, flushHistoryQueue, reportPlay, startHistoryScheduler } from './history'
+import {
+  clearHistoryQueue,
+  flushHistoryQueue,
+  onSessionRestored,
+  reportPlay,
+  startHistoryScheduler
+} from './history'
 import { historyTopIds } from './history-logic'
 import {
   clearAccountsForProfileSwitch,
@@ -821,6 +827,8 @@ app.whenReady().then(async () => {
       void importCookiesToMusicSession()
         .then(() => harvestTokens())
         .catch((err) => console.warn('[auth:connect] post-import flow failed:', err))
+      // A reconnect after an expired session: plays held meanwhile go out.
+      onSessionRestored()
     }
     return ok
     } finally {
@@ -874,7 +882,9 @@ app.whenReady().then(async () => {
     await clearLastSession()
     // Plays still waiting belong to the account being disconnected; a later
     // Connect may bring another one.
-    await clearHistoryQueue().catch((err) => console.warn('[auth:disconnect] history queue reset failed:', err))
+    await clearHistoryQueue('disconnect').catch((err) =>
+      console.warn('[auth:disconnect] history queue reset failed:', err)
+    )
     await clearMusicSessionCookies()
     // Without this the old account comes back: the proxy window and
     // youtubei.js re-import whatever the cookies file still holds.
@@ -885,7 +895,10 @@ app.whenReady().then(async () => {
   ipcMain.handle('account:getState', () => getAccountState())
   ipcMain.handle('account:select', async (_event, channelId: unknown) => {
     const r = await selectAccount(channelId)
-    if (r.changed) notifyAccountSwitch()
+    if (r.changed) {
+      await clearHistoryForAccountChange()
+      notifyAccountSwitch()
+    }
     return r.ok ? { ok: true } : { ok: false, error: r.error }
   })
   ipcMain.handle('account:refresh', async () => {
@@ -895,7 +908,10 @@ app.whenReady().then(async () => {
     // discovery is not blocked by it.
     await withProfileLock(async () => undefined)
     const r = await refreshAccounts()
-    if (r.changed) notifyAccountSwitch()
+    if (r.changed) {
+      await clearHistoryForAccountChange()
+      notifyAccountSwitch()
+    }
     return r.state
   })
   onAccountState((s) => {
@@ -1286,11 +1302,11 @@ app.whenReady().then(async () => {
   ipcMain.handle('settings:setReportHistory', async (_event, on: unknown) => {
     await setReportHistory(on)
     // Off means nothing more is sent, including plays still waiting.
-    if (!(await getReportHistory())) await clearHistoryQueue()
+    if (!(await getReportHistory())) await clearHistoryQueue('setting off')
   })
   // A counted play (the renderer decides when a track counts). Never
   // rejects for a failed report: main queues or drops it itself.
-  ipcMain.handle('history:report', (_event, videoId: unknown) => reportPlay(videoId))
+  ipcMain.handle('history:report', (_event, videoId: unknown, playId: unknown) => reportPlay(videoId, playId))
   // The renderer saw the network come back.
   ipcMain.handle('history:flush', () => flushHistoryQueue('online'))
   ipcMain.handle('settings:getPinned', () => getPinnedPlaylists())
@@ -1532,6 +1548,17 @@ async function silentReconnect(): Promise<void> {
 // The active account index changed outside a reconnect (account picked in
 // Settings, or a slow discovery that finished late): the renderer drops its
 // auth-bound caches and reloads, as after any session refresh.
+// Plays waiting in the history queue were counted for the person who
+// listened; another account (or another person at the same index) must
+// not get them. shortcut: the same account moving to another index (the
+// browser's accounts reordered) clears them too; tell the two apart by
+// channel id if that ever loses plays in practice.
+function clearHistoryForAccountChange(): Promise<void> {
+  return clearHistoryQueue('account switch').catch((err) =>
+    console.warn('[history] queue reset on account switch failed:', err)
+  )
+}
+
 function notifyAccountSwitch(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('auth:refreshed', { reason: 'account' })
@@ -1552,7 +1579,8 @@ const PROFILE_RESET_WAIT_MS = 3000
 async function resolveAccountBounded(reason: AccountReason, isCurrent: () => boolean): Promise<boolean> {
   let settled = false
   const run = resolveActiveAccount(reason, isCurrent).then(
-    (changed) => {
+    async (changed) => {
+      if (changed) await clearHistoryForAccountChange()
       if (changed && settled) notifyAccountSwitch()
       return changed
     },
@@ -1665,6 +1693,11 @@ async function switchProfileCookies(
     // fallback while it is missing): the saved account still belongs to it.
     const keepSelection =
       sw.kind === 'refresh' && savedBefore !== null && sameProfile(savedBefore, getProfileState().selectedId)
+    // Another browser profile may be another Google login or another
+    // person: plays counted on the old one are not sent from the new one.
+    await clearHistoryQueue('profile switch').catch((err) =>
+      console.warn('[profiles] history queue reset failed:', err)
+    )
     markSessionHealthy()
     resetInnertube()
     clearResolverCache()
@@ -1876,6 +1909,9 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
         reason: accountChanged ? 'account' : reason
       })
     }
+    // Plays held while the session was expired go out now (the startup
+    // flush is chained to the startup reconnect instead).
+    if (reason === 'auth-error') onSessionRestored()
     // Spin up the yt-dlp daemon pool, at launch only. No warmup — it just
     // queues ahead of user clicks. The first click pays YoutubeDL
     // construction cost (~5-7s) on one daemon; subsequent clicks land on

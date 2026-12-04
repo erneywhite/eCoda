@@ -482,7 +482,9 @@ export interface EcodaApi {
   history: {
     // A counted play. Main checks the setting and the connection, sends it
     // or queues it; resolves either way (rejects only for a bad id).
-    report: (videoId: string) => Promise<void>
+    // `playId` identifies this play (lib/play-count): the same play sent
+    // twice is queued once, two plays of one track are two entries.
+    report: (videoId: string, playId: string) => Promise<void>
     flush: () => Promise<void>
   }
   // Dev builds only: the handlers are not registered in the packaged app.

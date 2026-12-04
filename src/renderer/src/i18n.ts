@@ -41,6 +41,7 @@ const RU: Strings = {
   'settings.reportHistory.title': 'Записывать прослушивания в историю YouTube',
   'settings.reportHistory.hint':
     'Треки, которые ты слушаешь в eCoda, попадают в историю YouTube Music и учитываются в рекомендациях.',
+  'settings.saveFailed': 'Не получилось сохранить настройку',
   'player.queue': 'Очередь',
   'downloaded.title': 'Скачанные',
   'downloaded.subtitle': 'Играют без интернета',
@@ -492,6 +493,7 @@ const EN: Strings = {
   'settings.reportHistory.title': 'Add plays to YouTube history',
   'settings.reportHistory.hint':
     'Tracks you play in eCoda show up in your YouTube Music history and count towards recommendations.',
+  'settings.saveFailed': 'Couldn’t save the setting',
   'player.queue': 'Queue',
   'downloaded.title': 'Downloaded',
   'downloaded.subtitle': 'Play without internet',

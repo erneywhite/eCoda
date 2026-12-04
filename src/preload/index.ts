@@ -268,7 +268,7 @@ const api = {
   // YouTube Music history: a counted play, and a flush of the plays that
   // waited for the network.
   history: {
-    report: (videoId: string) => ipcRenderer.invoke('history:report', videoId),
+    report: (videoId: string, playId: string) => ipcRenderer.invoke('history:report', videoId, playId),
     flush: () => ipcRenderer.invoke('history:flush')
   },
   // Handlers exist only in dev builds (main registers debug:* when

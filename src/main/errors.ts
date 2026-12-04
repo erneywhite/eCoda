@@ -156,9 +156,18 @@ const NETWORK_MARKERS = [
   'ECONNRESET',
   'ETIMEDOUT',
   'EAI_AGAIN',
+  // Chromium load failures (BrowserWindow.loadURL of the proxy page rejects
+  // with "net::ERR_…"): Wi-Fi without internet, a captive portal, a dead
+  // proxy. All say "no usable network", the same as the Node codes above.
   'ERR_INTERNET_DISCONNECTED',
   'ERR_NAME_NOT_RESOLVED',
+  'ERR_NAME_RESOLUTION_FAILED',
   'ERR_NETWORK_CHANGED',
+  'ERR_TIMED_OUT',
+  'ERR_CONNECTION_TIMED_OUT',
+  'ERR_CONNECTION_REFUSED',
+  'ERR_ADDRESS_UNREACHABLE',
+  'ERR_PROXY_CONNECTION_FAILED',
   'Failed to fetch',
   'fetch failed'
 ]

@@ -298,6 +298,37 @@ export interface InnertubeFetchOptions {
   // reconnect that the gate and the refresh wait on, and probing an index
   // must never trigger a session refresh.
   authUser?: number
+  // Run on this pinned page instead of the current proxy (see
+  // pinProxyWindow). A pinned page that turns out broken is retired and the
+  // call fails; it is never swapped for another page mid-sequence.
+  pin?: ProxyPin
+}
+
+// A proxy page held for a sequence of calls that must go out from the same
+// page and account (history: /player, then the playback ping). The page
+// stays alive until release(), even if it is retired meanwhile.
+export interface ProxyPin {
+  readonly win: BrowserWindow
+  // Account index the page was loaded for.
+  readonly authUser: number
+  release(): void
+}
+
+export async function pinProxyWindow(): Promise<ProxyPin> {
+  await authReadyGate
+  const win = await getProxyWindow()
+  proxyInFlight.set(win, (proxyInFlight.get(win) ?? 0) + 1)
+  const authUser = proxyAuthUser.get(win) ?? getActiveAuthUser()
+  let released = false
+  return {
+    win,
+    authUser,
+    release(): void {
+      if (released) return
+      released = true
+      releaseProxyWindow(win)
+    }
+  }
 }
 
 // Page-side error: the proxy loaded something without a usable ytcfg (a
@@ -322,29 +353,37 @@ export async function innertubeFetch(
   opts: InnertubeFetchOptions = {}
 ): Promise<unknown> {
   const requireAuth = opts.requireAuth === true
+  const pin = opts.pin ?? null
   if (opts.authUser !== undefined) {
-    return fetchWithProxyRecovery(endpoint, body, requireAuth, normalizeAuthUser(opts.authUser))
+    return fetchWithProxyRecovery(endpoint, body, requireAuth, normalizeAuthUser(opts.authUser), pin)
   }
   // Hold authenticated calls until the launch-time cookie refresh lands —
   // see setAuthReadyGate above. Resolved (or timed out) within seconds.
   await authReadyGate
-  return withAuthRetry(() => fetchWithProxyRecovery(endpoint, body, requireAuth, null))
+  return withAuthRetry(() => fetchWithProxyRecovery(endpoint, body, requireAuth, null, pin))
 }
 
 async function fetchWithProxyRecovery(
   endpoint: string,
   body: object,
   requireAuth: boolean,
-  authUserOverride: number | null
+  authUserOverride: number | null,
+  pin: ProxyPin | null
 ): Promise<unknown> {
   try {
-    return await attemptInnertube(endpoint, body, requireAuth, authUserOverride)
+    return await attemptInnertube(endpoint, body, requireAuth, authUserOverride, pin)
   } catch (err) {
     if (!(err instanceof BrokenProxyError)) throw err
     console.warn(`[innertube] ${endpoint}: proxy page has no usable ytcfg, rebuilding it`)
+    if (pin) {
+      // The pinned page can't be swapped: retire it for later callers and
+      // let the caller retry the whole sequence on a fresh page.
+      if (pin.win === proxyWindow) retireProxyWindow()
+      throw new CodedError('network', `${endpoint}: pinned proxy page has no usable ytcfg`)
+    }
     retireProxyWindow()
     try {
-      return await attemptInnertube(endpoint, body, requireAuth, authUserOverride)
+      return await attemptInnertube(endpoint, body, requireAuth, authUserOverride, null)
     } catch (err2) {
       if (err2 instanceof BrokenProxyError) {
         throw new CodedError('auth', 'proxy-not-logged-in')
@@ -358,10 +397,12 @@ async function attemptInnertube(
   endpoint: string,
   body: object,
   requireAuth: boolean,
-  authUserOverride: number | null
+  authUserOverride: number | null,
+  pin: ProxyPin | null
 ): Promise<unknown> {
   let res: { status: number; text: string }
-  const win = await getProxyWindow()
+  const win = pin ? pin.win : await getProxyWindow()
+  if (win.isDestroyed()) throw new CodedError('network', `${endpoint}: pinned proxy page is gone`)
   // The page's own index (see proxyAuthUser), not the global one.
   const pageAuthUser = proxyAuthUser.get(win) ?? getActiveAuthUser()
   const authUser = authUserOverride ?? pageAuthUser
@@ -509,10 +550,23 @@ export async function browseViaPage(browseId: string): Promise<unknown> {
 // 404 or the request cannot be made, the original tracking host
 // (s.youtube.com) gets it in no-cors mode, where the reply is opaque.
 // Resolves with the route used; rejects with a CodedError.
-export async function sendPlaybackPing(baseUrl: string, cpn: string): Promise<'music' | 'original'> {
-  await authReadyGate
-  const win = await getProxyWindow()
-  const authUser = proxyAuthUser.get(win) ?? getActiveAuthUser()
+//
+// Both fetches share one in-page deadline (PING_BUDGET_MS), shorter than
+// the outer PROXY_CALL_TIMEOUT_MS: a slow first attempt followed by the
+// fallback never runs into the outer timer, which would retire a page that
+// works and leave an opaque fallback request in flight (the play would be
+// queued and sent twice). The fallback is skipped when less than
+// PING_MIN_FALLBACK_MS is left.
+//
+// `pin`: the page /player ran on (history.ts), so the tracking URL and the
+// ping belong to the same page and account.
+const PING_BUDGET_MS = PROXY_CALL_TIMEOUT_MS - 3000
+const PING_MIN_FALLBACK_MS = 5000
+
+export async function sendPlaybackPing(baseUrl: string, cpn: string, pin: ProxyPin): Promise<'music' | 'original'> {
+  const win = pin.win
+  if (win.isDestroyed()) throw new CodedError('network', 'playback ping: pinned proxy page is gone')
+  const authUser = pin.authUser
   const sameOrigin = buildPlaybackPingUrl(baseUrl, cpn, authUser, 'music')
   const original = buildPlaybackPingUrl(baseUrl, cpn, authUser, 'original')
   if (!sameOrigin || !original) throw new CodedError('invalid', 'unexpected playback tracking URL')
@@ -521,25 +575,28 @@ export async function sendPlaybackPing(baseUrl: string, cpn: string): Promise<'m
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const call = win.webContents.executeJavaScript(
-      `(async (sameOrigin, original, authUser, fetchTimeoutMs) => {
+      `(async (sameOrigin, original, authUser, budgetMs, minFallbackMs) => {
+        const deadline = Date.now() + budgetMs;
         const isTimeout = (e) => e && (e.name === 'TimeoutError' || e.name === 'AbortError');
         try {
           const r = await fetch(sameOrigin, {
             credentials: 'include',
             headers: { 'X-Goog-AuthUser': String(authUser) },
-            signal: AbortSignal.timeout(fetchTimeoutMs)
+            signal: AbortSignal.timeout(budgetMs - minFallbackMs)
           });
           if (r.status !== 404) return { via: 'music', status: r.status };
         } catch (e) {
           if (isTimeout(e)) throw e;
         }
+        const left = deadline - Date.now();
+        if (left < minFallbackMs) throw new Error('TimeoutError: no time left for the fallback');
         await fetch(original, {
           mode: 'no-cors',
           credentials: 'include',
-          signal: AbortSignal.timeout(fetchTimeoutMs)
+          signal: AbortSignal.timeout(left)
         });
         return { via: 'original', status: 0 };
-      })(${JSON.stringify(sameOrigin)}, ${JSON.stringify(original)}, ${authUser}, ${PROXY_FETCH_TIMEOUT_MS})`
+      })(${JSON.stringify(sameOrigin)}, ${JSON.stringify(original)}, ${authUser}, ${PING_BUDGET_MS}, ${PING_MIN_FALLBACK_MS})`
     )
     // Keep a late rejection of an abandoned call out of the log.
     call.catch(() => undefined)

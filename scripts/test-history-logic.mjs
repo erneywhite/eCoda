@@ -3,17 +3,22 @@
 // Run: node scripts/test-history-logic.mjs
 import assert from 'node:assert/strict'
 import {
+  FLUSH_MAX_CONSECUTIVE_FAILURES,
+  MAX_ATTEMPTS,
   QUEUE_CAP,
-  QUEUE_DEDUPE_MS,
   QUEUE_MAX_AGE_MS,
   buildPlaybackPingUrl,
   enqueuePlay,
   failureAction,
+  flushFailure,
   historyTopIds,
+  isPlayId,
   makeCpn,
   parseQueue,
   pruneQueue,
-  readPlayerTracking
+  readPlayerTracking,
+  removeQueued,
+  setAttempts
 } from '../src/main/history-logic.ts'
 
 const ID = 'dQw4w9WgXcQ'
@@ -122,74 +127,169 @@ const ID2 = 'abcdefghijk'
 
 // ---- failure handling ----
 {
-  for (const c of ['network', 'timeout', 'auth', 'rate-limited', 'http']) assert.equal(failureAction(c), 'keep', c)
+  for (const c of ['network', 'timeout', 'auth', 'rate-limited', 'http', 'account-changed']) {
+    assert.equal(failureAction(c), 'keep', c)
+  }
   for (const c of ['invalid', 'unavailable', 'unknown', 'resolve', 'not-connected']) {
     assert.equal(failureAction(c), 'drop', c)
   }
+
+  // Network-wide failures: stop, entry kept, no attempt charged.
+  for (const c of ['network', 'timeout', 'rate-limited', 'account-changed']) {
+    assert.deepEqual(flushFailure(c, 2, 0), { entry: 'keep', attempts: 2, stop: true, charged: false }, c)
+  }
+  // The video itself is wrong: dropped, the flush goes on.
+  assert.deepEqual(flushFailure('unavailable', 0, 0), { entry: 'drop', attempts: 0, stop: false, charged: false })
+  // Tied to the entry: one attempt more, the flush goes on.
+  assert.deepEqual(flushFailure('auth', 0, 0), { entry: 'keep', attempts: 1, stop: false, charged: true })
+  assert.deepEqual(flushFailure('http', 3, 0), { entry: 'keep', attempts: 4, stop: false, charged: true })
+  // The last attempt drops it.
+  assert.deepEqual(flushFailure('http', MAX_ATTEMPTS - 1, 0), {
+    entry: 'drop',
+    attempts: MAX_ATTEMPTS,
+    stop: false,
+    charged: true
+  })
+  // Several in a row: the session is the problem, the flush stops.
+  assert.equal(flushFailure('auth', 0, FLUSH_MAX_CONSECUTIVE_FAILURES - 2).stop, false)
+  assert.equal(flushFailure('auth', 0, FLUSH_MAX_CONSECUTIVE_FAILURES - 1).stop, true)
+}
+
+// ---- a flush simulation: an entry that never works doesn't block ----
+{
+  const now = 1_800_000_000_000
+  // Mirrors history.ts doFlush over the pure helpers.
+  function flushOnce(q, send) {
+    let consecutive = 0
+    const sent = []
+    for (const entry of [...q]) {
+      const code = send(entry)
+      if (code === 'ok') {
+        sent.push(entry.videoId)
+        consecutive = 0
+        q = removeQueued(q, entry.playId)
+        continue
+      }
+      const f = flushFailure(code, entry.attempts, consecutive)
+      if (f.entry === 'drop') q = removeQueued(q, entry.playId)
+      else if (f.attempts !== entry.attempts) q = setAttempts(q, entry.playId, f.attempts)
+      consecutive = f.charged ? consecutive + 1 : 0
+      if (f.stop) break
+    }
+    return { q, sent }
+  }
+  const BAD = 'badbadbad00'
+  let q = enqueuePlay([], BAD, now, 'play-bad-1')
+  q = enqueuePlay(q, ID, now + 1, 'play-good-1')
+  q = enqueuePlay(q, ID2, now + 2, 'play-good-2')
+  // BAD always gets LOGIN_REQUIRED (auth); the rest goes out on the first flush.
+  const send = (e) => (e.videoId === BAD ? 'auth' : 'ok')
+  let r = flushOnce(q, send)
+  assert.deepEqual(r.sent, [ID, ID2])
+  assert.deepEqual(
+    r.q.map((e) => [e.videoId, e.attempts]),
+    [[BAD, 1]]
+  )
+  // Later flushes keep charging it until it is dropped.
+  for (let i = 2; i < MAX_ATTEMPTS; i++) {
+    r = flushOnce(r.q, send)
+    assert.equal(r.q.length, 1)
+    assert.equal(r.q[0].attempts, i)
+  }
+  r = flushOnce(r.q, send)
+  assert.deepEqual(r.q, [])
+
+  // Offline: nothing is charged, the flush stops at the first entry.
+  q = enqueuePlay([], ID, now, 'play-a-0001')
+  q = enqueuePlay(q, ID2, now + 1, 'play-b-0001')
+  r = flushOnce(q, () => 'network')
+  assert.deepEqual(r.sent, [])
+  assert.deepEqual(
+    r.q.map((e) => e.attempts),
+    [0, 0]
+  )
+
+  // A broken session (every entry auth): the flush stops after
+  // FLUSH_MAX_CONSECUTIVE_FAILURES, entries behind are not charged.
+  q = []
+  for (let i = 0; i < 6; i++) q = enqueuePlay(q, ID, now + i, `play-auth-${i}`)
+  r = flushOnce(q, () => 'auth')
+  assert.deepEqual(
+    r.q.map((e) => e.attempts),
+    [1, 1, 1, 0, 0, 0]
+  )
 }
 
 // ---- queue ----
 {
   const now = 1_800_000_000_000
+  assert.equal(isPlayId('abcdefgh'), true)
+  assert.equal(isPlayId('A_b-0123456789xyz'), true)
+  assert.equal(isPlayId('short'), false)
+  assert.equal(isPlayId('has space1'), false)
+  assert.equal(isPlayId('x'.repeat(65)), false)
+  assert.equal(isPlayId(12345678), false)
+
   assert.deepEqual(parseQueue(null), [])
   assert.deepEqual(parseQueue('x'), [])
   assert.deepEqual(
     parseQueue([
-      { videoId: ID, at: now },
+      { videoId: ID, at: now, playId: 'play-0000001', attempts: 2 },
       { videoId: 'bad', at: now },
       { videoId: ID2, at: 'x' },
       null,
-      { videoId: ID2, at: now + 1, extra: 1 }
+      { videoId: ID2, at: now + 1, extra: 1, playId: 'no', attempts: -1 }
     ]),
     [
-      { videoId: ID, at: now },
-      { videoId: ID2, at: now + 1 }
+      { videoId: ID, at: now, playId: 'play-0000001', attempts: 2 },
+      // Missing / invalid play id: made from track and time.
+      { videoId: ID2, at: now + 1, playId: `${ID2}-${now + 1}`, attempts: 0 }
     ]
   )
-  assert.deepEqual(parseQueue({ entries: [{ videoId: ID, at: now }] }), [{ videoId: ID, at: now }])
+  assert.deepEqual(parseQueue({ entries: [{ videoId: ID, at: now }] }), [
+    { videoId: ID, at: now, playId: `${ID}-${now}`, attempts: 0 }
+  ])
+
+  const e = (videoId, at, playId = `${videoId}-${at}`) => ({ videoId, at, playId, attempts: 0 })
 
   // Older than 7 days: dropped. Sorted oldest first.
-  const pruned = pruneQueue(
-    [
-      { videoId: ID2, at: now - 1000 },
-      { videoId: ID, at: now - QUEUE_MAX_AGE_MS - 1 },
-      { videoId: ID, at: now - 5000 }
-    ],
-    now
-  )
-  assert.deepEqual(pruned, [
-    { videoId: ID, at: now - 5000 },
-    { videoId: ID2, at: now - 1000 }
-  ])
+  const pruned = pruneQueue([e(ID2, now - 1000), e(ID, now - QUEUE_MAX_AGE_MS - 1), e(ID, now - 5000)], now)
+  assert.deepEqual(pruned, [e(ID, now - 5000), e(ID2, now - 1000)])
   // Exactly 7 days old still stays.
-  assert.equal(pruneQueue([{ videoId: ID, at: now - QUEUE_MAX_AGE_MS }], now).length, 1)
+  assert.equal(pruneQueue([e(ID, now - QUEUE_MAX_AGE_MS)], now).length, 1)
 
   // Cap: the newest QUEUE_CAP stay.
-  const many = Array.from({ length: QUEUE_CAP + 50 }, (_, i) => ({ videoId: ID, at: now - (QUEUE_CAP + 50 - i) * 1000 }))
+  const many = Array.from({ length: QUEUE_CAP + 50 }, (_, i) => e(ID, now - (QUEUE_CAP + 50 - i) * 1000))
   const capped = pruneQueue(many, now)
   assert.equal(capped.length, QUEUE_CAP)
   assert.equal(capped[0].at, many[50].at)
   assert.equal(capped.at(-1).at, many.at(-1).at)
 
-  // Dedupe: same track within 60 s is one entry.
-  let q = enqueuePlay([], ID, now)
-  q = enqueuePlay(q, ID, now + QUEUE_DEDUPE_MS - 1)
+  // Dedupe: only the same play id. Repeat-one loops of one track, seconds
+  // apart, are all kept.
+  let q = enqueuePlay([], ID, now, 'play-loop-1')
+  q = enqueuePlay(q, ID, now + 5, 'play-loop-1')
   assert.equal(q.length, 1)
-  q = enqueuePlay(q, ID2, now + 10)
-  assert.equal(q.length, 2)
-  q = enqueuePlay(q, ID, now + QUEUE_DEDUPE_MS)
+  q = enqueuePlay(q, ID, now + 40_000, 'play-loop-2')
+  q = enqueuePlay(q, ID, now + 80_000, 'play-loop-3')
   assert.equal(q.length, 3)
+  q = enqueuePlay(q, ID2, now + 10, 'play-other')
+  assert.equal(q.length, 4)
   // Enqueue prunes too: an old entry goes when a new one comes.
-  const old = [{ videoId: ID2, at: now - QUEUE_MAX_AGE_MS - 10 }]
-  assert.deepEqual(enqueuePlay(old, ID, now), [{ videoId: ID, at: now }])
+  const old = [e(ID2, now - QUEUE_MAX_AGE_MS - 10)]
+  assert.deepEqual(enqueuePlay(old, ID, now, 'play-new-1'), [e(ID, now, 'play-new-1')])
   // Input is not mutated.
-  const frozen = Object.freeze([{ videoId: ID, at: now }])
-  assert.equal(enqueuePlay(frozen, ID2, now).length, 2)
+  const frozen = Object.freeze([e(ID, now)])
+  assert.equal(enqueuePlay(frozen, ID2, now, 'play-frozen').length, 2)
+  assert.equal(removeQueued(frozen, `${ID}-${now}`).length, 0)
+  assert.equal(setAttempts(frozen, `${ID}-${now}`, 3)[0].attempts, 3)
+  assert.equal(frozen[0].attempts, 0)
   // Cap holds through enqueue.
   let big = []
-  for (let i = 0; i < QUEUE_CAP + 10; i++) big = enqueuePlay(big, i % 2 ? ID : ID2, now + i * QUEUE_DEDUPE_MS)
+  for (let i = 0; i < QUEUE_CAP + 10; i++) big = enqueuePlay(big, i % 2 ? ID : ID2, now + i * 1000, `play-big-${i}`)
   assert.equal(big.length, QUEUE_CAP)
 }
+
 
 // ---- FEmusic_history probe parser ----
 {

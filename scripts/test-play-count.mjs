@@ -8,6 +8,8 @@ import {
   countThreshold,
   createPlayCount,
   isReportableId,
+  makePlayId,
+  settleOutgoing,
   notePlayProgress
 } from '../src/renderer/src/lib/play-count.ts'
 
@@ -19,7 +21,7 @@ function play(s, from, to, { step = 0.25, paused = false, duration = 200 } = {})
   const hits = []
   for (let t = from; t <= to + 1e-9; t += step) {
     const r = notePlayProgress(s, Math.round(t * 1000) / 1000, paused, duration)
-    if (r) hits.push({ t, id: r })
+    if (r) hits.push({ t, id: r.videoId, playId: r.playId })
   }
   return hits
 }
@@ -164,6 +166,121 @@ assert.equal(isReportableId('abc'), false)
   beginPlay(s, ID)
   assert.equal(notePlayProgress(s, NaN, false, 200), null)
   assert.equal(play(s, 0, 31).length, 1)
+}
+
+// ---- play ids: one per play, new on every beginPlay ----
+{
+  assert.match(makePlayId(), /^[A-Za-z0-9_-]{16}$/)
+  assert.equal(makePlayId((n) => new Uint8Array(n).fill(0)), 'AAAAAAAAAAAAAAAA')
+  const s = createPlayCount()
+  beginPlay(s, ID)
+  const first = play(s, 0, 31)
+  assert.equal(first.length, 1)
+  assert.equal(first[0].playId, s.playId)
+  assert.match(first[0].playId, /^[A-Za-z0-9_-]{16}$/)
+  beginPlay(s, ID) // repeat-one loop
+  const second = play(s, 0, 31)
+  assert.equal(second.length, 1)
+  assert.notEqual(second[0].playId, first[0].playId)
+  beginPlay(s, '__unavail__xyz')
+  assert.equal(s.playId, '')
+}
+
+// ---- Play after a natural end (beginPlay from the ended track) ----
+{
+  const s = createPlayCount()
+  beginPlay(s, ID)
+  assert.equal(play(s, 0, 200).length, 1)
+  // Ended; Play restarts from 0:00 and the app starts a new play.
+  beginPlay(s, ID)
+  assert.equal(play(s, 0, 31).length, 1)
+}
+
+// ---- restored session: at or past the threshold, not counted again ----
+{
+  const s = createPlayCount()
+  beginPlay(s, ID, 180)
+  assert.equal(play(s, 180, 200).length, 0)
+  // Exactly at the threshold also counts as already reported.
+  beginPlay(s, ID, 30)
+  assert.equal(play(s, 30, 100).length, 0)
+  // A seek back in the restored play does not count it either.
+  notePlayProgress(s, 0, false, 200)
+  assert.equal(play(s, 0.25, 60).length, 0)
+  // Short track: 25 s into a 40 s track is past its 20 s threshold.
+  beginPlay(s, ID, 25)
+  assert.equal(play(s, 25, 40, { duration: 40 }).length, 0)
+}
+
+// ---- restored session below the threshold: continues from there ----
+{
+  const s = createPlayCount()
+  beginPlay(s, ID, 20)
+  // The seek to the restored position is the first update.
+  const hits = play(s, 20, 40)
+  assert.equal(hits.length, 1)
+  assert.ok(Math.abs(hits[0].t - 30) < 0.3, `counted at ${hits[0].t}`)
+  // A normal beginPlay afterwards starts from zero again.
+  beginPlay(s, ID)
+  assert.equal(play(s, 0, 29.5).length, 0)
+}
+
+// ---- restored position learned before the duration ----
+{
+  const s = createPlayCount()
+  beginPlay(s, ID, 45)
+  // Duration unknown on the first updates: nothing decided, nothing counted.
+  assert.equal(play(s, 45, 46, { duration: NaN }).length, 0)
+  assert.equal(play(s, 46.25, 60).length, 0)
+}
+
+// ---- restored below 30 s with the duration unknown: waits for it ----
+{
+  // A long track: counts at 30 s once the duration is known.
+  const s = createPlayCount()
+  beginPlay(s, ID, 25)
+  assert.equal(play(s, 25, 32, { duration: NaN }).length, 0)
+  const hits = play(s, 32.25, 33, { duration: 200 })
+  assert.equal(hits.length, 1)
+  // A 40 s track: 25 s was past its 20 s threshold, already counted.
+  const t = createPlayCount()
+  beginPlay(t, ID, 25)
+  assert.equal(play(t, 25, 32, { duration: NaN }).length, 0)
+  assert.equal(play(t, 32.25, 40, { duration: 40 }).length, 0)
+}
+
+// ---- crossfade: short track settles by the span before the fade ----
+{
+  // 24 s track, 12 s fade: the fade starts at 12 s, threshold 12 s, needed
+  // min(12, 0.9 * 12) = 10.8 s.
+  const s = createPlayCount()
+  beginPlay(s, ID)
+  assert.equal(play(s, 0, 10.5, { duration: 24 }).length, 0)
+  assert.equal(settleOutgoing(s, 24, 12), null)
+  play(s, 10.75, 11, { duration: 24 })
+  const done = settleOutgoing(s, 24, 12)
+  assert.deepEqual(done, { videoId: ID, playId: s.playId })
+  // Once only.
+  assert.equal(settleOutgoing(s, 24, 12), null)
+  assert.equal(play(s, 11.25, 24, { duration: 24 }).length, 0)
+}
+{
+  // Long track: the normal 30 s threshold applies, the fade changes nothing.
+  const s = createPlayCount()
+  beginPlay(s, ID)
+  play(s, 0, 20)
+  assert.equal(settleOutgoing(s, 200, 12), null)
+  // Already counted by timeupdate: nothing more.
+  play(s, 20.25, 31)
+  assert.equal(settleOutgoing(s, 200, 12), null)
+  // No fade, no duration, no track: nothing.
+  const t = createPlayCount()
+  beginPlay(t, ID)
+  play(t, 0, 10, { duration: 40 })
+  assert.equal(settleOutgoing(t, NaN, 12), null)
+  assert.equal(settleOutgoing(t, 12, 12), null)
+  beginPlay(t, null)
+  assert.equal(settleOutgoing(t, 20, 5), null)
 }
 
 console.log('test-play-count: ok')

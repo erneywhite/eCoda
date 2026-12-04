@@ -110,6 +110,23 @@ withCause.cause = { code: 'ENOTFOUND' }
 assert.equal(codeFromUnknown(withCause), 'network')
 assert.equal(codeFromUnknown(Object.assign(new Error('x'), { code: 'ECONNRESET' })), 'network')
 assert.equal(codeFromUnknown(new Error('net::ERR_INTERNET_DISCONNECTED (-106) loading')), 'network')
+// Chromium load failures of the proxy page (no internet behind Wi-Fi, a
+// captive portal, a dead proxy).
+for (const e of [
+  'ERR_TIMED_OUT (-7)',
+  'ERR_CONNECTION_TIMED_OUT (-118)',
+  'ERR_CONNECTION_REFUSED (-102)',
+  'ERR_ADDRESS_UNREACHABLE (-109)',
+  'ERR_NAME_RESOLUTION_FAILED (-137)',
+  'ERR_NAME_NOT_RESOLVED (-105)',
+  'ERR_PROXY_CONNECTION_FAILED (-130)',
+  'ERR_NETWORK_CHANGED (-21)'
+]) {
+  assert.equal(codeFromUnknown(new Error(`${e} loading 'https://music.youtube.com/'`)), 'network', e)
+}
+// Other Chromium failures stay unknown (not a connectivity problem).
+assert.equal(codeFromUnknown(new Error("ERR_ABORTED (-3) loading 'https://music.youtube.com/'")), 'unknown')
+assert.equal(codeFromUnknown(new Error('ERR_CERT_AUTHORITY_INVALID (-202)')), 'unknown')
 assert.equal(codeFromUnknown(new Error('Cannot read properties of undefined')), 'unknown')
 assert.equal(codeFromUnknown(new CodedError('auth', 'z')), 'auth')
 assert.equal(codeFromUnknown(undefined), 'unknown')

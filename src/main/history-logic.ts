@@ -7,14 +7,25 @@ export interface QueuedPlay {
   // When the play was counted (ms epoch). YouTube does not take this time:
   // a play flushed later shows up in the history at flush time.
   at: number
+  // One id per play, made by the renderer when the play starts. The same
+  // play reported twice (a repeated IPC call) is one entry; two plays of
+  // the same track (repeat-one loops) are two.
+  playId: string
+  // Flushes in which sending this entry failed for a reason tied to the
+  // entry (see flushFailure).
+  attempts: number
 }
 
 export const QUEUE_CAP = 200
 export const QUEUE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
-// The same track counted twice within this window is one queue entry.
-export const QUEUE_DEDUPE_MS = 60_000
+// A queued play that failed this many flushes is dropped.
+export const MAX_ATTEMPTS = 5
+// Failed entries in a row after which a flush stops: several different
+// tracks failing the same way point to the session, not to the tracks.
+export const FLUSH_MAX_CONSECUTIVE_FAILURES = 3
 
 const VIDEO_ID_RE = /^[\w-]{11}$/
+const PLAY_ID_RE = /^[\w-]{8,64}$/
 const CPN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
 
 // Client playback nonce: 16 chars from [A-Za-z0-9_-], the same shape the
@@ -87,10 +98,15 @@ export function buildPlaybackPingUrl(
   return u.toString()
 }
 
+export function isPlayId(raw: unknown): raw is string {
+  return typeof raw === 'string' && PLAY_ID_RE.test(raw)
+}
+
 // What to do with a play whose report failed, by error code. Retryable
 // failures stay queued: no network, a timeout, a session that a refresh
-// will heal, YouTube throttling or a server error. Anything that says the
-// video itself is wrong drops the entry.
+// will heal, YouTube throttling, a server error, or the account index
+// changing between /player and the ping. Anything that says the video
+// itself is wrong drops the entry.
 export function failureAction(code: string): 'keep' | 'drop' {
   switch (code) {
     case 'network':
@@ -98,13 +114,47 @@ export function failureAction(code: string): 'keep' | 'drop' {
     case 'auth':
     case 'rate-limited':
     case 'http':
+    case 'account-changed':
       return 'keep'
     default:
       return 'drop'
   }
 }
 
-// Reads the queue file's parsed JSON. Anything malformed is skipped.
+// Failures that say nothing about the entry itself: the entries behind it
+// would fail the same way, so the flush stops and the entry is not charged
+// an attempt.
+const GLOBAL_FAILURES = new Set(['network', 'timeout', 'rate-limited', 'account-changed'])
+
+export interface FlushFailure {
+  // 'keep' (with `attempts` as the new count) or 'drop'.
+  entry: 'keep' | 'drop'
+  attempts: number
+  // The flush ends here; the remaining entries wait for the next one.
+  stop: boolean
+  // Counts towards FLUSH_MAX_CONSECUTIVE_FAILURES.
+  charged: boolean
+}
+
+// One queued entry failed during a flush. `consecutive`: charged failures
+// right before it in this flush. A failure that may be tied to the entry
+// (auth, http) costs it an attempt and the flush goes on with the next
+// entries, so one entry that never works can't hold up the rest; after
+// MAX_ATTEMPTS it is dropped.
+export function flushFailure(code: string, attempts: number, consecutive: number): FlushFailure {
+  if (GLOBAL_FAILURES.has(code)) return { entry: 'keep', attempts, stop: true, charged: false }
+  if (failureAction(code) === 'drop') return { entry: 'drop', attempts, stop: false, charged: false }
+  const next = attempts + 1
+  return {
+    entry: next >= MAX_ATTEMPTS ? 'drop' : 'keep',
+    attempts: next,
+    stop: consecutive + 1 >= FLUSH_MAX_CONSECUTIVE_FAILURES,
+    charged: true
+  }
+}
+
+// Reads the queue file's parsed JSON. Anything malformed is skipped. An
+// entry without a play id gets one made from its track and time.
 export function parseQueue(raw: unknown): QueuedPlay[] {
   const list = Array.isArray(raw)
     ? raw
@@ -114,10 +164,15 @@ export function parseQueue(raw: unknown): QueuedPlay[] {
   const out: QueuedPlay[] = []
   for (const e of list) {
     if (!e || typeof e !== 'object') continue
-    const { videoId, at } = e as Record<string, unknown>
+    const { videoId, at, playId, attempts } = e as Record<string, unknown>
     if (typeof videoId !== 'string' || !VIDEO_ID_RE.test(videoId)) continue
     if (typeof at !== 'number' || !Number.isFinite(at)) continue
-    out.push({ videoId, at })
+    out.push({
+      videoId,
+      at,
+      playId: isPlayId(playId) ? playId : `${videoId}-${Math.trunc(Math.abs(at))}`,
+      attempts: typeof attempts === 'number' && Number.isInteger(attempts) && attempts > 0 ? attempts : 0
+    })
   }
   return out
 }
@@ -130,13 +185,27 @@ export function pruneQueue(entries: readonly QueuedPlay[], now: number): QueuedP
   return fresh.length > QUEUE_CAP ? fresh.slice(fresh.length - QUEUE_CAP) : fresh
 }
 
-// Adds a play unless the same track is already queued within
-// QUEUE_DEDUPE_MS of it. Returns a new array.
-export function enqueuePlay(entries: readonly QueuedPlay[], videoId: string, at: number): QueuedPlay[] {
-  if (entries.some((e) => e.videoId === videoId && Math.abs(e.at - at) < QUEUE_DEDUPE_MS)) {
-    return pruneQueue(entries, at)
-  }
-  return pruneQueue([...entries, { videoId, at }], at)
+// Removes one entry by play id. Returns a new array.
+export function removeQueued(entries: readonly QueuedPlay[], playId: string): QueuedPlay[] {
+  return entries.filter((e) => e.playId !== playId)
+}
+
+// Sets the attempt count of one entry. Returns a new array.
+export function setAttempts(entries: readonly QueuedPlay[], playId: string, attempts: number): QueuedPlay[] {
+  return entries.map((e) => (e.playId === playId ? { ...e, attempts } : e))
+}
+
+// Adds a play unless an entry with the same play id is already queued
+// (only the same play reported twice is merged, never two plays of one
+// track). Returns a new array.
+export function enqueuePlay(
+  entries: readonly QueuedPlay[],
+  videoId: string,
+  at: number,
+  playId: string
+): QueuedPlay[] {
+  if (entries.some((e) => e.playId === playId)) return pruneQueue(entries, at)
+  return pruneQueue([...entries, { videoId, at, playId, attempts: 0 }], at)
 }
 
 // Video ids of the first `limit` rows of a /browse FEmusic_history
