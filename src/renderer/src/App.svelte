@@ -12,6 +12,36 @@
   import { quintOut } from 'svelte/easing'
   import wordmark from './assets/wordmark.png'
   import { translate, LANG_LABELS, type Lang } from './i18n'
+  import {
+    cursorFor,
+    listUpcoming,
+    pickNext,
+    pickPrevInList,
+    pickShuffleIndex,
+    rebaseCursor,
+    rowKeyOf,
+    type ListCursor,
+    type Pick as OrderPick
+  } from './lib/playback-order'
+  import {
+    CONFIRM_PLAY_SECONDS,
+    EXPIRY_MARGIN_MS,
+    STALL_TIMEOUT_MS,
+    autoSkipDecision,
+    classifyMediaError,
+    decideRecovery,
+    type RecoveryState
+  } from './lib/playback-recovery'
+  import { createLatest } from './lib/latest'
+  import { errorKeys, humanizeError, type ErrorContext, type HumanError } from './lib/human-error'
+  import {
+    modHotkeysAllowed,
+    plainArrowsSeek,
+    spaceTogglesPlay,
+    targetKind,
+    type KeyTargetInfo
+  } from './lib/hotkeys'
+  import { isDownloadable, pendingDownloads } from './lib/track-filters'
   import type {
     ArtistView,
     CacheVerifyResult,
@@ -24,6 +54,7 @@
     PlaylistView,
     RecentPlaylist,
     RepeatMode,
+    ResolvedAudio,
     SearchResult,
     SessionTrack,
     UpdaterEvent,
@@ -156,7 +187,7 @@
   // ---- home view ------------------------------------------------------------
   let homeSections = $state<HomeSection[] | null>(null)
   let homeLoading = $state(false)
-  let homeError = $state('')
+  let homeError = $state<HumanError | null>(null)
 
   // ---- search view ----------------------------------------------------------
   let query = $state('')
@@ -164,7 +195,7 @@
   // edited since) — shown in the results heading.
   let searchedQuery = $state('')
   let searching = $state(false)
-  let searchError = $state('')
+  let searchError = $state<HumanError | null>(null)
   let searchResults = $state<SearchResult[]>([])
   let searched = $state(false)
 
@@ -180,7 +211,7 @@
   let openPlaylistId = $state<string | null>(null)
   let playlistView = $state<PlaylistView | null>(null)
   let playlistLoading = $state(false)
-  let playlistError = $state('')
+  let playlistError = $state<HumanError | null>(null)
 
   // ---- artist view ----------------------------------------------------------
   // Lives alongside playlist state so the renderer can show either
@@ -189,7 +220,29 @@
   let openArtistId = $state<string | null>(null)
   let artistView = $state<ArtistView | null>(null)
   let artistLoading = $state(false)
-  let artistError = $state('')
+  let artistError = $state<HumanError | null>(null)
+
+  // ---- stale-response guards ----------------------------------------------
+  // One ticket source per view loader: a response that lands after a newer
+  // load started (or after resetLoaders) is dropped instead of overwriting
+  // what the user is looking at now. Plain values, not reactive.
+  const homeLoad = createLatest()
+  const libraryLoad = createLatest()
+  const searchLoad = createLatest()
+  const playlistLoad = createLatest()
+  const artistLoad = createLatest()
+  function resetLoaders(): void {
+    homeLoad.invalidate()
+    libraryLoad.invalidate()
+    searchLoad.invalidate()
+    playlistLoad.invalidate()
+    artistLoad.invalidate()
+    homeLoading = false
+    libraryLoading = false
+    searching = false
+    playlistLoading = false
+    artistLoading = false
+  }
 
   // ---- per-playlist override state (reshuffle / pin / drag) --------------
   // Set of pinned row-ids in the currently-open playlist. Rows live in
@@ -215,7 +268,7 @@
   // videoId — duplicates in Downloaded would have collapsed already
   // during the manifest's videoId-keyed dedup, so this is safe.
   function rowKey(t: SearchResult): string {
-    return t.setVideoId || t.id
+    return rowKeyOf(t)
   }
 
   // Playlists that show newest-first by nature — when YT adds a row,
@@ -387,7 +440,7 @@
     | { kind: 'not-available' }
     | { kind: 'downloading'; percent: number }
     | { kind: 'downloaded'; version: string }
-    | { kind: 'error'; message: string }
+    | { kind: 'error'; error: HumanError }
 
   let updaterStatus = $state<UpdaterStatus>({ kind: 'idle' })
 
@@ -398,7 +451,7 @@
     else if (e.kind === 'progress')
       updaterStatus = { kind: 'downloading', percent: Math.round(e.percent) }
     else if (e.kind === 'downloaded') updaterStatus = { kind: 'downloaded', version: e.version }
-    else if (e.kind === 'error') updaterStatus = { kind: 'error', message: e.message }
+    else if (e.kind === 'error') updaterStatus = { kind: 'error', error: presentError(e.message, 'updater') }
   }
 
   async function checkForUpdate(): Promise<void> {
@@ -410,16 +463,20 @@
   let ytdlpInfo = $state<YtdlpVersionInfo | null>(null)
   let ytdlpChecking = $state(false)
   let ytdlpResult = $state<YtdlpCheckResult | null>(null)
+  let ytdlpError = $state<HumanError | null>(null)
 
   async function checkYtdlpNow(): Promise<void> {
     ytdlpChecking = true
     ytdlpResult = null
+    ytdlpError = null
     try {
       const { result, info } = await window.api.ytdlp.check()
       ytdlpResult = result
       ytdlpInfo = info
+      if (result.kind === 'error') ytdlpError = presentError(result.message, 'ytdlp')
     } catch (err) {
-      ytdlpResult = { kind: 'error', message: (err as Error).message }
+      ytdlpError = presentError(err, 'ytdlp')
+      ytdlpResult = { kind: 'error', message: ytdlpError.raw }
     } finally {
       ytdlpChecking = false
     }
@@ -713,7 +770,7 @@
 
   async function downloadCurrentPlaylist(): Promise<void> {
     if (!playlistView || bulkProgress) return
-    const pending = playlistView.tracks.filter((t) => !downloadedIds.has(t.id))
+    const pending = pendingDownloads(playlistView.tracks, downloadedIds)
     if (pending.length === 0) return
     await runBulkDownload(pending)
   }
@@ -757,7 +814,7 @@
   async function retryFailedDownloads(): Promise<void> {
     if (!playlistView || !bulkResult || bulkProgress) return
     const failedIds = new Set(bulkResult.failed.map((f) => f.videoId))
-    const tracks = playlistView.tracks.filter((t) => failedIds.has(t.id))
+    const tracks = playlistView.tracks.filter((t) => failedIds.has(t.id)).filter(isDownloadable)
     if (tracks.length === 0) return
     await runBulkDownload(tracks)
   }
@@ -791,7 +848,7 @@
   // with SAPISIDHASH so the response is authenticated.
   let libraryPlaylists = $state<HomeSection | null>(null)
   let libraryLoading = $state(false)
-  let libraryError = $state('')
+  let libraryError = $state<HumanError | null>(null)
 
   // ---- player ---------------------------------------------------------------
   let playing = $state<{
@@ -806,6 +863,12 @@
     // so the resume banner on next launch can render "from My Playlist".
     sourceListId?: string
     sourceListTitle?: string
+    // Position in sourceList of the row this track was played from. Queued
+    // tracks keep the cursor of the list row before them, so the list
+    // resumes from there afterwards.
+    cursor: ListCursor | null
+    // When the stream URL expires (ms epoch), null for local files/unknown.
+    expiresAt: number | null
   } | null>(null)
   let playStatus = $state<PlayStatus>('idle')
 
@@ -902,23 +965,14 @@
   // at the moment of the switch, so its "next" can't be listed honestly —
   // the UI says so instead of inventing an order.
   const UP_NEXT_LIMIT = 20
+  type UpNextRow = { track: SearchResult; index: number }
   const upNext = $derived.by(() => {
     const p = playing
-    if (!p) return { queued: [] as SearchResult[], next: [] as SearchResult[], mode: 'list' as const }
+    if (!p) return { queued: [] as SearchResult[], next: [] as UpNextRow[], mode: 'list' as const }
     const queued = userQueue
-    if (repeatMode === 'one') return { queued, next: [] as SearchResult[], mode: 'repeatOne' as const }
-    if (shuffleMode) return { queued, next: [] as SearchResult[], mode: 'shuffle' as const }
-    const list = p.sourceList
-    const idx = list.findIndex((r) => r.id === p.id)
-    const next: SearchResult[] = []
-    if (idx >= 0) {
-      for (let k = 1; k < list.length && next.length < UP_NEXT_LIMIT; k++) {
-        const j = idx + k
-        if (j >= list.length && repeatMode !== 'all') break
-        const r = list[j % list.length]
-        if (!r.unavailable && r.id !== p.id) next.push(r)
-      }
-    }
+    if (repeatMode === 'one') return { queued, next: [] as UpNextRow[], mode: 'repeatOne' as const }
+    if (shuffleMode) return { queued, next: [] as UpNextRow[], mode: 'shuffle' as const }
+    const next = listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, UP_NEXT_LIMIT)
     return { queued, next, mode: 'list' as const }
   })
   function playQueuedAt(i: number): void {
@@ -926,16 +980,13 @@
     const track = userQueue[i]
     if (!track) return
     userQueue = userQueue.filter((_, k) => k !== i)
-    void playTrack(track, playing.sourceList, {
-      id: playing.sourceListId,
-      title: playing.sourceListTitle
-    })
+    void playTrack(track, playing.sourceList, playingContext(), { origin: 'queue' })
   }
-  function playFromUpNext(track: SearchResult): void {
+  function playFromUpNext(track: SearchResult, index: number): void {
     if (!playing) return
-    void playTrack(track, playing.sourceList, {
-      id: playing.sourceListId,
-      title: playing.sourceListTitle
+    void playTrack(track, playing.sourceList, playingContext(), {
+      origin: 'user',
+      cursor: { key: rowKeyOf(track), index }
     })
   }
   // Queue popover over the player — for when the window is too narrow for
@@ -990,13 +1041,70 @@
       stale = true
     }
   })
-  let playError = $state('')
-  // The videoId we're currently resolving (during the ~500ms-4s gap
-  // between click and the audio element getting a streamUrl). The list
-  // shows a small ring overlaid on that row's thumbnail. NULL when not
-  // actively resolving — distinct from `playing.id` which still points
-  // at the previously-playing track during a resolve.
+  // ---- playback requests + failure policy --------------------------------
+  // Every play request (row click, Next/Prev, auto-advance, crossfade,
+  // recovery) takes a generation number; each step after an await checks it
+  // is still the latest one, so a slow resolve can never overwrite a newer
+  // choice. Plain values: nothing renders from them directly.
+  type RequestKind = 'user' | 'auto' | 'crossfade' | 'recover'
+  type PlayOrigin = 'user' | 'queue' | 'next' | 'prev' | 'auto' | 'crossfade'
+  let playGen = 0
+  let pending: { gen: number; kind: RequestKind; trackId: string } | null = null
+  // Generation of the track now in `playing`, and the one whose playback
+  // was confirmed (CONFIRM_PLAY_SECONDS of real progress).
+  let committedGen = 0
+  let confirmedForGen = 0
+  // Position the confirmation is measured from (a resumed track starts
+  // mid-way).
+  let confirmStartPos = 0
+  // Rows that failed to resolve or play. The picker steps over them until
+  // some track actually plays; failStreak caps auto-skips in a row.
+  let failedKeys = new Set<string>()
+  let failStreak = 0
+  let recovery: RecoveryState | null = null
+  // The user wants sound: set by every play call, cleared by a user pause.
+  // Errors and stalls don't clear it, so recovery knows whether to resume.
+  let playIntent = false
+  // Bumped on every src assignment per element; a canplay listener only acts
+  // when the src it was registered for is still there.
+  let loadToken = { a: 0, b: 0 }
+  // The shuffle pick for the track now playing, shared by crossfade,
+  // prefetch, the ended path and the Next button so they agree.
+  let shufflePlan: { forGen: number; index: number } | null = null
+  let stallTimer: ReturnType<typeof setTimeout> | null = null
+  let recoverWhenOnline = false
+  let lastProgressTime = -1
+
+  type PlayFailure = {
+    kind: 'resolve' | 'media' | 'skipLimit'
+    error: HumanError
+    track: SearchResult
+    sourceList: SearchResult[]
+    source?: { id?: string; title?: string }
+  }
+  let playFailure = $state<PlayFailure | null>(null)
+
+  // The videoId a user-started request is resolving (the ~0.5-4s gap
+  // between click and the audio element getting a stream URL). The list
+  // shows a small ring on that row's thumbnail. Mirrors `pending` for user
+  // requests only; `playing.id` still points at the previous track.
   let resolvingId = $state<string | null>(null)
+
+  function beginRequest(kind: RequestKind, trackId: string): number {
+    const gen = ++playGen
+    pending = { gen, kind, trackId }
+    resolvingId = kind === 'user' ? trackId : null
+    return gen
+  }
+  function isCurrent(gen: number): boolean {
+    return gen === playGen
+  }
+  function endRequest(gen: number): void {
+    if (pending?.gen === gen) {
+      pending = null
+      resolvingId = null
+    }
+  }
   // Two audio elements so we can crossfade between tracks. Their
   // "role" (active vs inactive) flips on each crossfade; `audioEl`
   // below is a derived alias for the currently-active one so the
@@ -1381,7 +1489,7 @@
       } catch {
         // some streams reject seek before fully buffered — ignore
       }
-      if (wasPlaying) void el.play().catch(() => {})
+      if (wasPlaying) safePlay(el)
     }
     el.addEventListener('canplay', onReady)
     el.load()
@@ -1421,6 +1529,31 @@
       `[audio] ${kind} on ${key} at t=${currentTime.toFixed(1)}s` +
         ` (track=${playing?.id ?? '—'}, downloading=${downloadingIds.size})`
     )
+    // 'stalled' fires while a buffer still exists: log only. 'waiting' means
+    // playback stopped for lack of data; give it STALL_TIMEOUT_MS to recover
+    // by itself before re-resolving.
+    if (kind !== 'waiting') return
+    const el = key === 'a' ? audioElA : audioElB
+    if (!el || el.paused || !playIntent || seeking) return
+    disarmStall()
+    stallTimer = setTimeout(() => {
+      stallTimer = null
+      const cur = key === 'a' ? audioElA : audioElB
+      if (key !== activeAudioKey || !cur || cur.paused || cur.readyState >= 3) return
+      if (navigator.onLine === false) {
+        // Offline: no attempt is spent; the window 'online' listener resumes.
+        console.warn('[audio] stalled while offline, waiting for the network')
+        recoverWhenOnline = true
+        return
+      }
+      handleMediaFailure('stall')
+    }, STALL_TIMEOUT_MS)
+  }
+  function disarmStall(): void {
+    if (stallTimer) {
+      clearTimeout(stallTimer)
+      stallTimer = null
+    }
   }
 
   // Keep navigator.mediaSession in sync with the current track + play
@@ -1538,7 +1671,6 @@
   // pick another random track which feels arbitrary. Capped at 50 to
   // avoid unbounded growth on long listening sessions.
   let playHistory = $state<SearchResult[]>([])
-  const PLAY_HISTORY_CAP = 50
 
   // Throttle for "save session on timeupdate" — every 5 seconds while
   // playing is enough to recover within striking distance of where the
@@ -1548,13 +1680,15 @@
   const SESSION_SAVE_INTERVAL_MS = 5000
 
   // Builds a snapshot of the current player state and persists it. Called
-  // on track change / pause / throttled timeupdate. No-op when nothing is
-  // playing (the resume banner is cleared via clear() in disconnect()).
-  function persistSession(timeOverride?: number): void {
+  // only when the track or the list changes (commit, list sync, radio
+  // re-point); the position alone goes through persistPosition, which main
+  // keeps in memory and writes at most every few seconds.
+  function persistSessionFull(timeOverride?: number): void {
     if (!playing) return
     const time = typeof timeOverride === 'number' ? timeOverride : currentTime
     // The playing object and SearchResult share enough shape that we can
-    // narrow both into a SessionTrack with one helper.
+    // narrow both into a SessionTrack with one helper. Plain objects only:
+    // $state proxies can't cross IPC.
     const trackOf = (t: {
       id: string
       title: string
@@ -1575,14 +1709,28 @@
       sourceListTitle: playing.sourceListTitle,
       currentTime: Number.isFinite(time) ? time : 0
     }
+    const idx = playing.cursor?.index
+    if (typeof idx === 'number' && idx >= 0) payload.cursorIndex = idx
     lastSessionSaveAt = Date.now()
     void window.api.session.set(payload).catch((err) => console.warn('session save failed', err))
+  }
+
+  // Position only. Skipped for a restored-but-never-played session (empty
+  // streamUrl) so its saved position survives.
+  function persistPosition(timeOverride?: number): void {
+    if (!playing || !playing.streamUrl) return
+    const time = typeof timeOverride === 'number' ? timeOverride : currentTime
+    if (!Number.isFinite(time) || time < 0) return
+    lastSessionSaveAt = Date.now()
+    void window.api.session
+      .setPosition(playing.id, time)
+      .catch((err) => console.warn('session position save failed', err))
   }
 
   function maybePersistSessionOnTime(): void {
     if (!playing) return
     if (Date.now() - lastSessionSaveAt < SESSION_SAVE_INTERVAL_MS) return
-    persistSession()
+    persistPosition()
   }
 
   // Hydrates `playing` from a saved LastSession WITHOUT resolving the
@@ -1604,6 +1752,14 @@
       duration: saved.track.duration ?? '',
       thumbnail: saved.track.thumbnail
     }
+    const sourceList = list.length > 0 ? list : [trackAsResult]
+    // The saved index wins when it still points at this track (duplicate
+    // rows); older configs without it fall back to the first match by id.
+    const ci = saved.cursorIndex
+    const cursor: ListCursor | null =
+      typeof ci === 'number' && sourceList[ci]?.id === saved.track.id
+        ? { key: rowKeyOf(sourceList[ci]), index: ci }
+        : cursorFor(sourceList, trackAsResult)
     playing = {
       id: trackAsResult.id,
       title: trackAsResult.title,
@@ -1613,9 +1769,11 @@
       // this and routes a Play click into playTrack rather than audioEl.
       streamUrl: '',
       thumbnail: trackAsResult.thumbnail,
-      sourceList: list.length > 0 ? list : [trackAsResult],
+      sourceList,
       sourceListId: saved.sourceListId,
-      sourceListTitle: saved.sourceListTitle
+      sourceListTitle: saved.sourceListTitle,
+      cursor,
+      expiresAt: null
     }
     pendingResumeTime = saved.currentTime > 1 ? saved.currentTime : null
     pendingResumeId = pendingResumeTime !== null ? saved.track.id : null
@@ -1696,28 +1854,55 @@
     return `${trimmed} ${t('artist.subscribers')}`
   }
 
-  function togglePlay(): void {
+  // Play side of every play/pause control (button, Space, tray, SMTC,
+  // playlist header).
+  function resumePlayback(): void {
+    if (!playing) return
     // Deferred-resume state: playing is hydrated but streamUrl is empty
-    // (session restored on launch). First Play click kicks off the actual
-    // resolve + seek + start via playTrack; canplay reads pendingResumeTime
-    // and lands on the saved position.
-    if (playing && !playing.streamUrl) {
-      const t: SearchResult = {
-        id: playing.id,
-        title: playing.title,
-        artist: playing.artist,
-        duration: '',
-        thumbnail: playing.thumbnail
-      }
-      void playTrack(t, playing.sourceList, {
-        id: playing.sourceListId,
-        title: playing.sourceListTitle
+    // (session restored on launch). Play kicks off the actual resolve +
+    // seek + start via playTrack; canplay reads pendingResumeTime and lands
+    // on the saved position.
+    if (!playing.streamUrl) {
+      if (pending?.kind === 'user' && pending.trackId === playing.id) return
+      const row = currentRow()
+      if (!row) return
+      void playTrack(row, playing.sourceList, playingContext(), {
+        origin: 'user',
+        cursor: playing.cursor
       })
       return
     }
+    const el = audioEl
+    if (!el) return
+    // A URL about to expire (a long pause in the tray) is re-resolved up
+    // front instead of waiting for a 403.
+    if (playing.expiresAt && playing.expiresAt - Date.now() < EXPIRY_MARGIN_MS && !pending) {
+      playIntent = true
+      void recoverActive('expired')
+      return
+    }
+    if (el.paused) safePlay(el)
+  }
+
+  function pausePlayback(): void {
+    // A fade in progress is completed first, so the paused element is the
+    // incoming track and nothing keeps sounding underneath.
+    if (crossfadeActive) finishCrossfade(activeAudioKey === 'a' ? 'b' : 'a', activeAudioKey)
+    const el = audioEl
+    if (el && !el.paused) el.pause()
+    playIntent = false
+    disarmStall()
+    recoverWhenOnline = false
+  }
+
+  function togglePlay(): void {
+    if (playing && !playing.streamUrl) {
+      resumePlayback()
+      return
+    }
     if (!audioEl) return
-    if (audioEl.paused) audioEl.play().catch(() => {})
-    else audioEl.pause()
+    if (audioEl.paused) resumePlayback()
+    else pausePlayback()
   }
 
   // Two-handler seek interaction: oninput updates state for visual
@@ -1818,6 +2003,7 @@
 
   async function toggleShuffle(): Promise<void> {
     shuffleMode = !shuffleMode
+    shufflePlan = null
     await window.api.settings.setShuffleMode(shuffleMode)
   }
 
@@ -2398,7 +2584,7 @@
     // from the right-click tray menu items here.
     const unsubTray = window.api.tray.onCommand((cmd) => {
       if (cmd === 'play-pause') togglePlay()
-      else if (cmd === 'next') void playNext({ fromUserClick: true })
+      else if (cmd === 'next') void playNext()
       else if (cmd === 'prev') void playPrev()
     })
 
@@ -2408,11 +2594,11 @@
     // on mount; the metadata + playbackState are kept in sync by the
     // $effect block below.
     if ('mediaSession' in navigator) {
-      navigator.mediaSession.setActionHandler('play', () => togglePlay())
-      navigator.mediaSession.setActionHandler('pause', () => togglePlay())
-      navigator.mediaSession.setActionHandler('nexttrack', () =>
-        void playNext({ fromUserClick: true })
-      )
+      // Explicit play / pause (not a toggle): the OS may send 'pause' twice,
+      // and a second toggle would start playback again.
+      navigator.mediaSession.setActionHandler('play', () => resumePlayback())
+      navigator.mediaSession.setActionHandler('pause', () => pausePlayback())
+      navigator.mediaSession.setActionHandler('nexttrack', () => void playNext())
       navigator.mediaSession.setActionHandler('previoustrack', () => void playPrev())
       navigator.mediaSession.setActionHandler('seekto', (details) => {
         if (audioEl && typeof details.seekTime === 'number') {
@@ -2431,9 +2617,7 @@
           // action not supported on this platform — ignore
         }
       }
-      safe('stop', () => {
-        if (audioEl && !audioEl.paused) audioEl.pause()
-      })
+      safe('stop', () => pausePlayback())
       safe('seekbackward', (details) => {
         if (!audioEl) return
         const step = details.seekOffset ?? 10
@@ -2456,8 +2640,19 @@
     const unsubAccess = window.api.auth.onNeedsAccess((id) => {
       accessDialog = { browser: browserName(id) }
     })
-    const unsubAuth = window.api.auth.onRefreshed(() => {
+    const unsubAuth = window.api.auth.onRefreshed((info) => {
+      authExpired = null
+      // Main re-read cookies after a rejected request: the views are fine,
+      // only the auth-bound caches go.
+      if (info.reason === 'auth-error') {
+        console.log('[renderer] auth refreshed after an auth error')
+        addablePlaylistsCache = null
+        void loadLikedMusicIds()
+        return
+      }
       console.log('[renderer] auth refreshed — re-fetching current view')
+      // Any load still in flight carries pre-refresh (often empty) data.
+      resetLoaders()
       homeSections = null
       libraryPlaylists = null
       pinnedPlaylists = []
@@ -2466,15 +2661,42 @@
       addablePlaylistsCache = null
       void loadPinned()
       void loadLikedMusicIds()
-      if (view === 'home') void loadHome()
-      else if (view === 'library') void loadLibraryData()
-      else if (view === 'playlist' && openPlaylistId) {
+      if (view === 'home') void loadHome({ force: true })
+      else if (view === 'library') void loadLibraryData({ force: true })
+      else if (view === 'artist' && openArtistId) void loadArtistData(openArtistId)
+      // Radio is skipped (a reload would re-run the seed autoplay), and
+      // Downloaded is local data.
+      if (openPlaylistId && !isRadioId(openPlaylistId) && !isDownloadedId(openPlaylistId)) {
         const id = openPlaylistId
         playlistView = null
         openPlaylistId = null
-        void loadPlaylistData(id)
+        // Elsewhere it reloads on the next visit.
+        if (view === 'playlist') void loadPlaylistData(id)
+      }
+      if (view !== 'artist') {
+        artistView = null
+        openArtistId = null
       }
     })
+    const unsubExpired = window.api.auth.onExpired((info) => {
+      console.warn('[renderer] auth expired:', info.reason)
+      authExpired = info.reason
+    })
+    // Back online after a stall that happened offline: resume where it was.
+    const onOnline = (): void => {
+      if (!recoverWhenOnline || pending) return
+      recoverWhenOnline = false
+      const el = audioEl
+      if (!playing?.streamUrl || !el || el.readyState >= 3) return
+      void recoverActive('online')
+    }
+    window.addEventListener('online', onOnline)
+    // Focus that came from a press (not Tab) lets Space/arrows act as
+    // playback hotkeys on the focused control; see lib/hotkeys.
+    const onPointerDownCapture = (): void => {
+      focusFromPointer = true
+    }
+    window.addEventListener('pointerdown', onPointerDownCapture, true)
     // Mouse side-buttons: XButton1 (back) = event.button 3, XButton2
     // (forward) = event.button 4. Matches browsers and File Explorer on
     // Windows. preventDefault stops the default "navigate back" behaviour
@@ -2513,6 +2735,8 @@
       closeCtxMenu()
     }
     const onWindowKeyDown = (e: KeyboardEvent): void => {
+      // Keyboard navigation: whatever gets focus next was not clicked.
+      if (e.key === 'Tab') focusFromPointer = false
       if (
         (e.ctrlKey || e.metaKey) &&
         !e.altKey &&
@@ -2527,35 +2751,44 @@
         topSearchEl.select()
         return
       }
-      // Playback hotkeys. Not while typing, not while a dialog is open, and
-      // Space is left alone on buttons/links (there it already "clicks").
-      const tgt = e.target as HTMLElement | null
-      const typing = !!tgt?.closest('input, textarea, select, [contenteditable="true"]')
-      if (!typing && !confirmDialog && !addModal && !accessDialog && playing && !e.altKey && !miniMode) {
+      // Playback hotkeys. Not while typing, not while a dialog is open. On a
+      // control focused by a click, Space/arrows drive playback; reached with
+      // Tab, the control keeps its own keys (see lib/hotkeys).
+      const info = describeKeyTarget(e.target)
+      const kind = targetKind(info)
+      if (kind !== 'text' && !confirmDialog && !addModal && !accessDialog && playing && !e.altKey && !miniMode) {
         const mod = e.ctrlKey || e.metaKey
-        if (e.code === 'Space' && !mod && !tgt?.closest('button, a, [role="button"], [role="link"]')) {
+        // preventDefault on keydown also stops the keyup "click" on a
+        // pointer-focused button or row, so the row doesn't restart.
+        if (e.code === 'Space' && !mod && spaceTogglesPlay(info)) {
           e.preventDefault()
           togglePlay()
           return
         }
-        if (mod && e.code === 'ArrowRight') {
+        if (mod && e.code === 'ArrowRight' && modHotkeysAllowed(info)) {
           e.preventDefault()
-          void playNext({ fromUserClick: true })
+          void playNext()
           return
         }
-        if (mod && e.code === 'ArrowLeft') {
+        if (mod && e.code === 'ArrowLeft' && modHotkeysAllowed(info)) {
           e.preventDefault()
           void playPrev()
           return
         }
-        if (!mod && (e.code === 'ArrowRight' || e.code === 'ArrowLeft') && audioEl && duration) {
+        if (
+          !mod &&
+          (e.code === 'ArrowRight' || e.code === 'ArrowLeft') &&
+          audioEl &&
+          duration &&
+          plainArrowsSeek(info)
+        ) {
           e.preventDefault()
           const next = Math.min(duration, Math.max(0, audioEl.currentTime + (e.code === 'ArrowRight' ? 5 : -5)))
           audioEl.currentTime = next
           currentTime = next
           return
         }
-        if (mod && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
+        if (mod && (e.code === 'ArrowUp' || e.code === 'ArrowDown') && modHotkeysAllowed(info)) {
           e.preventDefault()
           setVolumeLevel((muted ? 0 : volume) + (e.code === 'ArrowUp' ? 0.05 : -0.05))
           return
@@ -2683,6 +2916,7 @@
       unsubPct()
       unsubUpd()
       unsubAuth()
+      unsubExpired()
       unsubAccess()
       unsubWin()
       unsubMini()
@@ -2692,8 +2926,49 @@
       window.removeEventListener('mousedown', onWindowMouseDown)
       window.removeEventListener('focus', refreshWheelInverted)
       window.removeEventListener('keydown', onWindowKeyDown)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('pointerdown', onPointerDownCapture, true)
+      disarmStall()
     }
   })
+
+  // ---- hotkey target ----------------------------------------------------
+  let focusFromPointer = false
+  function describeKeyTarget(target: EventTarget | null): KeyTargetInfo {
+    const raw = target instanceof Element ? target : null
+    const el =
+      raw?.closest('input, textarea, select, [contenteditable="true"], button, a, summary, [role]') ??
+      raw
+    return {
+      tag: el?.tagName ?? '',
+      type: el instanceof HTMLInputElement ? el.type : '',
+      editable: el instanceof HTMLElement ? el.isContentEditable : false,
+      role: el?.getAttribute('role') ?? '',
+      focusFromPointer
+    }
+  }
+
+  // ---- auth expiry notice ------------------------------------------------
+  // Main reports that YouTube stopped accepting the session. Cleared by a
+  // refresh, a reconnect or a disconnect.
+  let authExpired = $state<'logged-out' | 'rejected' | null>(null)
+
+  // ---- human-readable errors ---------------------------------------------
+  // State keeps the classified error; the text is built at render time so a
+  // language switch re-translates whatever is on screen. Raw text goes to
+  // the log only.
+  function presentError(e: unknown, ctx: ErrorContext): HumanError {
+    const h = humanizeError(e, ctx, { online: navigator.onLine })
+    console.warn(`[error:${ctx}:${h.kind}]`, h.raw)
+    return h
+  }
+  function errText(h: HumanError, leadKey?: string): string {
+    const k = errorKeys(h)
+    return t('err.compose', { lead: t(leadKey ?? k.lead), reason: t(k.reason, { detail: h.detail }) })
+  }
+  function failureText(f: PlayFailure): string {
+    return errText(f.error, f.kind === 'skipLimit' ? 'err.lead.skipLimit' : undefined)
+  }
 
   async function connect(browser: { id: string; name: string }): Promise<void> {
     connecting = browser.id
@@ -2704,6 +2979,7 @@
         accessDialog = { browser: browser.name }
       } else if (ok) {
         connectedBrowser = browser.id
+        authExpired = null
         void loadPinned()
         void loadLikedMusicIds()
         void loadHome()
@@ -2717,7 +2993,10 @@
 
   async function disconnect(): Promise<void> {
     await window.api.auth.disconnect()
+    // A response landing after this must not repopulate the views.
+    resetLoaders()
     connectedBrowser = null
+    authExpired = null
     homeSections = null
     searchResults = []
     searched = false
@@ -2725,11 +3004,23 @@
     openPlaylistId = null
     artistView = null
     openArtistId = null
-    artistError = ''
+    artistError = null
+    // Any request still in flight is stale from here on.
+    playGen++
+    pending = null
+    resolvingId = null
+    failedKeys = new Set()
+    failStreak = 0
+    recovery = null
+    shufflePlan = null
+    disarmStall()
+    recoverWhenOnline = false
+    playIntent = false
+    playFailure = null
     playing = null
     playStatus = 'idle'
     libraryPlaylists = null
-    libraryError = ''
+    libraryError = null
     pinnedPlaylists = []
     // The deferred-resume track points at something the now-anonymous
     // user can no longer resolve. Drop the pending seek so the next
@@ -2745,8 +3036,9 @@
     // Tear down any in-flight crossfade + clear both audio srcs so the
     // disconnected user doesn't hear leftover playback on next login.
     cancelCrossfade()
-    audioASrc = ''
-    audioBSrc = ''
+    crossfadeTriggered = false
+    setSrc('a', '')
+    setSrc('b', '')
     historyStack = [{ kind: 'home' }]
     historyIndex = 0
     view = 'home'
@@ -2754,16 +3046,19 @@
 
   // Library: data load is separate from view switching so history nav can
   // call it without re-pushing the entry.
-  async function loadLibraryData(): Promise<void> {
-    if (libraryPlaylists || libraryLoading) return
-    libraryError = ''
+  async function loadLibraryData(opts?: { force?: boolean }): Promise<void> {
+    if (!opts?.force && (libraryPlaylists || libraryLoading)) return
+    const tk = libraryLoad.begin()
+    libraryError = null
     libraryLoading = true
     try {
-      libraryPlaylists = await window.api.metadata.libraryPlaylists()
+      const res = await window.api.metadata.libraryPlaylists()
+      if (!tk.isCurrent()) return
+      libraryPlaylists = res
       // Library landing returns Liked Music as a tile. If we found it,
       // refresh the pinned snapshot so the sidebar shortcut has a real
       // cover even before the user opens the playlist.
-      const lm = libraryPlaylists.items.find(
+      const lm = res.items.find(
         (it) => it.id === 'LM' || it.id === 'VLLM' || it.title === 'Liked Music'
       )
       if (lm && lm.thumbnail) {
@@ -2775,9 +3070,10 @@
         await loadPinned()
       }
     } catch (e) {
-      libraryError = e instanceof Error ? e.message : String(e)
+      if (!tk.isCurrent()) return
+      libraryError = presentError(e, 'library')
     } finally {
-      libraryLoading = false
+      if (tk.isCurrent()) libraryLoading = false
     }
   }
 
@@ -2791,17 +3087,21 @@
 
   // ---- home -----------------------------------------------------------------
 
-  async function loadHome(): Promise<void> {
-    if (homeLoading) return
+  async function loadHome(opts?: { force?: boolean }): Promise<void> {
+    if (homeLoading && !opts?.force) return
+    const tk = homeLoad.begin()
     homeLoading = true
-    homeError = ''
+    homeError = null
     try {
-      homeSections = await window.api.metadata.home()
+      const res = await window.api.metadata.home()
+      if (!tk.isCurrent()) return
+      homeSections = res
     } catch (e) {
-      homeError = e instanceof Error ? e.message : String(e)
+      if (!tk.isCurrent()) return
+      homeError = presentError(e, 'home')
       homeSections = null
     } finally {
-      homeLoading = false
+      if (tk.isCurrent()) homeLoading = false
     }
   }
 
@@ -2839,19 +3139,23 @@
   }
 
   async function loadArtistData(id: string): Promise<void> {
+    const tk = artistLoad.begin()
     openArtistId = id
     artistLoading = true
-    artistError = ''
+    artistError = null
     artistView = null
     try {
-      artistView = await window.api.metadata.artist(id)
+      const res = await window.api.metadata.artist(id)
+      if (!tk.isCurrent()) return
+      artistView = res
       // Once songs land, refresh download status so the per-row chips
       // render correctly on the artist's top-songs list.
-      void refreshDownloadStatus(artistView.songs)
+      void refreshDownloadStatus(res.songs)
     } catch (e) {
-      artistError = e instanceof Error ? e.message : String(e)
+      if (!tk.isCurrent()) return
+      artistError = presentError(e, 'artist')
     } finally {
-      artistLoading = false
+      if (tk.isCurrent()) artistLoading = false
     }
   }
 
@@ -2861,9 +3165,9 @@
   // a random song. Matches Spotify's artist-page convention.
   async function playArtistFromStart(): Promise<void> {
     if (!artistView || artistView.songs.length === 0) return
-    const idx = findPlayableIndex(artistView.songs, 0, 1)
-    if (idx < 0) return
-    await playTrack(artistView.songs[idx], artistView.songs, {
+    const first = firstPlayable(artistView.songs)
+    if (!first) return
+    await playTrack(first, artistView.songs, {
       id: undefined,
       title: artistView.title
     })
@@ -2872,12 +3176,14 @@
     if (!artistView || artistView.songs.length === 0) return
     if (!shuffleMode) {
       shuffleMode = true
+      shufflePlan = null
       await window.api.settings.setShuffleMode(true)
     }
-    let idx = pickShuffleIndex(artistView.songs, '')
-    if (idx < 0) idx = findPlayableIndex(artistView.songs, 0, 1)
-    if (idx < 0) return
-    await playTrack(artistView.songs[idx], artistView.songs, {
+    const songs = artistView.songs
+    const idx = pickShuffleIndex(songs, '', undefined, Math.random)
+    const track = idx >= 0 ? songs[idx] : firstPlayable(songs)
+    if (!track) return
+    await playTrack(track, songs, {
       id: undefined,
       title: artistView.title
     })
@@ -2887,19 +3193,24 @@
 
   async function doSearch(): Promise<void> {
     const q = query.trim()
-    if (!q || searching) return
+    if (!q) return
     navigate({ kind: 'search' })
+    // A new query while the previous one is in flight wins.
+    const tk = searchLoad.begin()
     searching = true
-    searchError = ''
+    searchError = null
     try {
-      searchResults = await window.api.metadata.search(q)
+      const res = await window.api.metadata.search(q)
+      if (!tk.isCurrent()) return
+      searchResults = res
       searchedQuery = q
       searched = true
     } catch (e) {
-      searchError = e instanceof Error ? e.message : String(e)
+      if (!tk.isCurrent()) return
+      searchError = presentError(e, 'search')
       searchResults = []
     } finally {
-      searching = false
+      if (tk.isCurrent()) searching = false
     }
   }
 
@@ -2910,10 +3221,12 @@
   // already-loaded playlistView in state if id matches.
   let playlistFallback: { title?: string; thumbnail?: string } | null = null
 
-  async function loadPlaylistData(id: string): Promise<void> {
+  // Resolves true when this load is still the current one and succeeded.
+  async function loadPlaylistData(id: string): Promise<boolean> {
+    const tk = playlistLoad.begin()
     openPlaylistId = id
     playlistLoading = true
-    playlistError = ''
+    playlistError = null
     // Reset per-playlist override state — it's recomputed below from
     // whatever's persisted in config for this id.
     playlistPinned = new Set()
@@ -2940,16 +3253,21 @@
         thumbnail: seed.thumbnail,
         tracks: [seed]
       }
+      // A play request started while the list loads (any click) wins over
+      // the seed autoplay.
+      const genBefore = playGen
       try {
         const related = await window.api.metadata.radio(seedId)
+        if (!tk.isCurrent()) return false
         const tracks = [seed, ...related]
+        const title = t('radio.title', { title: seed.title || seedId })
         playlistView = {
-          title: t('radio.title', { title: seed.title || seedId }),
+          title,
           subtitle: seed.artist,
           thumbnail: seed.thumbnail,
           tracks
         }
-        void refreshDownloadStatus(playlistView.tracks)
+        void refreshDownloadStatus(tracks)
         // Auto-play the seed after the list materialises. Skip if the
         // user is already listening within THIS exact radio (e.g. they
         // hit browser-back and we re-entered loadPlaylistData) — yanking
@@ -2964,23 +3282,25 @@
             // sound and restart from 0:00.
             playing.sourceList = tracks
             playing.sourceListId = id
-            playing.sourceListTitle = playlistView.title
+            playing.sourceListTitle = title
+            playing.cursor = { key: rowKeyOf(seed), index: 0 }
+            shufflePlan = null
             // playTrack would have done these two: warm the next radio
             // tracks and save the new source (a paused track wouldn't
             // otherwise persist it before quit).
-            const ids = nextIdsFrom(seed.id, tracks)
-            if (ids.length > 0) void window.api.prefetchAudio(ids)
-            persistSession()
-          } else {
-            await playTrack(seed, tracks, { id, title: playlistView.title })
+            prefetchUpcoming()
+            persistSessionFull()
+          } else if (playGen === genBefore) {
+            await playTrack(seed, tracks, { id, title })
           }
         }
       } catch (e) {
-        playlistError = e instanceof Error ? e.message : String(e)
+        if (!tk.isCurrent()) return false
+        playlistError = presentError(e, 'playlist')
       } finally {
-        playlistLoading = false
+        if (tk.isCurrent()) playlistLoading = false
       }
-      return
+      return tk.isCurrent() && !playlistError
     }
     // Synthetic "Downloaded" virtual playlist: data comes from the local
     // manifest, not InnerTube. Same UI as a normal playlist; the pin
@@ -2989,6 +3309,12 @@
       playlistFallback = null
       try {
         const data = await window.api.downloads.asPlaylist()
+        // Everything in this list is by definition downloaded. Global truth,
+        // so it is merged even when this load went stale.
+        const s = new Set(downloadedIds)
+        for (const tr of data.tracks) s.add(tr.id)
+        downloadedIds = s
+        if (!tk.isCurrent()) return false
         let tracks: SearchResult[] = data.tracks.map((tr) => ({
           id: tr.id,
           title: tr.title,
@@ -3000,6 +3326,7 @@
         // top of the newest-first default. Downloaded uses videoId as
         // its row key since there's no setVideoId for cached files.
         const override = await window.api.settings.getPlaylistOverride(DOWNLOADED_ID)
+        if (!tk.isCurrent()) return false
         tracks = applyOverride(tracks, override, DOWNLOADED_ID)
         playlistPinned = new Set(override?.pinned ?? [])
         hasPlaylistOverride = override != null
@@ -3012,17 +3339,14 @@
           thumbnail: data.thumbnail,
           tracks
         }
-        // Everything in this list is by definition downloaded.
-        const s = new Set(downloadedIds)
-        for (const tr of data.tracks) s.add(tr.id)
-        downloadedIds = s
       } catch (e) {
-        playlistError = e instanceof Error ? e.message : String(e)
+        if (!tk.isCurrent()) return false
+        playlistError = presentError(e, 'playlist')
         playlistView = null
       } finally {
-        playlistLoading = false
+        if (tk.isCurrent()) playlistLoading = false
       }
-      return
+      return tk.isCurrent() && !playlistError
     }
     // Keep the fallback cover in a local so a successful load can still
     // see it even after we clear the field. Big private playlists tend to
@@ -3040,43 +3364,50 @@
     playlistFallback = null
     try {
       const data = await window.api.metadata.playlist(id)
+      // Id-keyed global state: fine to record even if this load went stale.
       if (isLikedMusicId(id)) rememberLikedMusic(data.tracks)
+      if (!tk.isCurrent()) return false
       // Apply the user's saved override (reshuffle / drag / pin) on
       // top of YT's natural order. Liked Music is special-cased to
       // prepend new tracks; everything else appends.
       const override = await window.api.settings.getPlaylistOverride(id)
+      if (!tk.isCurrent()) return false
       const merged = applyOverride(data.tracks, override, id)
       playlistPinned = new Set(override?.pinned ?? [])
       hasPlaylistOverride = override != null
+      const finalTitle = data.title || fallbackTitle
+      const finalThumb = data.thumbnail || fallbackThumb
       playlistView = {
         ...data,
-        title: data.title || fallbackTitle,
-        thumbnail: data.thumbnail || fallbackThumb,
+        title: finalTitle,
+        thumbnail: finalThumb,
         tracks: merged
       }
       // Once we have the track list, check which of them are already on
       // disk so the download badges render in the correct state.
-      void refreshDownloadStatus(playlistView.tracks)
+      void refreshDownloadStatus(merged)
       // If this playlist is pinned (or it's Liked Music auto-pin),
       // refresh the persisted snapshot — first open of LM finally gets
-      // a real cover into the sidebar shortcut.
+      // a real cover into the sidebar shortcut. Uses the locals above,
+      // never playlistView, which may belong to another list by now.
       if (isPinned(id) || isLikedMusicId(id)) {
-        const finalTitle = playlistView.title || 'Liked Music'
-        const finalThumb = playlistView.thumbnail || ''
-        if (finalTitle || finalThumb) {
+        const snapTitle = finalTitle || 'Liked Music'
+        if (snapTitle || finalThumb) {
           await window.api.settings.updatePinSnapshot({
             id,
-            title: finalTitle,
+            title: snapTitle,
             thumbnail: finalThumb
           })
           await loadPinned()
         }
       }
     } catch (e) {
-      playlistError = e instanceof Error ? e.message : String(e)
+      if (!tk.isCurrent()) return false
+      playlistError = presentError(e, 'playlist')
     } finally {
-      playlistLoading = false
+      if (tk.isCurrent()) playlistLoading = false
     }
+    return tk.isCurrent() && !playlistError
   }
 
   async function openPlaylist(
@@ -3089,241 +3420,399 @@
     navigate({ kind: 'playlist', id })
   }
 
-  // ---- player ---------------------------------------------------------------
+  // ---- player (requests) --------------------------------------------------
 
   const PREFETCH_AHEAD = 2
+  const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
+  // Recently-played stack for shuffle prev. Capped to avoid unbounded
+  // growth on long listening sessions.
+  const PLAY_HISTORY_CAP = 50
 
-  function nextIdsFrom(currentId: string, list: SearchResult[]): string[] {
-    const idx = list.findIndex((r) => r.id === currentId)
-    if (idx < 0) return []
-    return list.slice(idx + 1, idx + 1 + PREFETCH_AHEAD).map((r) => r.id)
+  function playingContext(): { id?: string; title?: string } | undefined {
+    if (!playing) return undefined
+    return { id: playing.sourceListId, title: playing.sourceListTitle }
   }
 
-  // Walk a playlist looking for a playable track in the requested
-  // direction (1 = forward, -1 = backward). Returns the index of the
-  // first non-unavailable track from `start` (inclusive), or -1 when
-  // every remaining row is unplayable. Drives prev/next "skip the
-  // deleted track" behaviour.
-  function findPlayableIndex(list: SearchResult[], start: number, step: 1 | -1): number {
-    for (let i = start; i >= 0 && i < list.length; i += step) {
-      if (!list[i].unavailable) return i
+  // The row of `playing` in its source list (the cursor row when it still
+  // matches, else the first row with the id), or a minimal snapshot.
+  function currentRow(): SearchResult | null {
+    const p = playing
+    if (!p) return null
+    const c = p.cursor
+    const at = c ? p.sourceList[c.index] : undefined
+    if (at && at.id === p.id && rowKeyOf(at) === c!.key) return at
+    const byId = p.sourceList.find((r) => r.id === p.id)
+    if (byId) return byId
+    return { id: p.id, title: p.title, artist: p.artist, duration: '', thumbnail: p.thumbnail }
+  }
+
+  function firstPlayable(list: SearchResult[]): SearchResult | null {
+    const pick = pickNext({
+      list,
+      cursor: null,
+      currentId: '',
+      queue: [],
+      shuffle: false,
+      repeat: 'off'
+    })
+    return pick ? pick.track : null
+  }
+
+  function audioOf(key: 'a' | 'b'): HTMLAudioElement | undefined {
+    return key === 'a' ? audioElA : audioElB
+  }
+  function srcOf(key: 'a' | 'b'): string {
+    return key === 'a' ? audioASrc : audioBSrc
+  }
+
+  // The only way an element's src changes.
+  function setSrc(key: 'a' | 'b', url: string): void {
+    if (key === 'a') audioASrc = url
+    else audioBSrc = url
+    loadToken[key]++
+    if (key === activeAudioKey) disarmStall()
+  }
+
+  // Runs fn on the next canplay, unless the element got another src since.
+  function onceReady(el: HTMLAudioElement, key: 'a' | 'b', fn: () => void): void {
+    const token = loadToken[key]
+    const handler = (): void => {
+      el.removeEventListener('canplay', handler)
+      if (loadToken[key] !== token) return
+      fn()
     }
-    return -1
+    el.addEventListener('canplay', handler)
+  }
+
+  // Every play() goes through here. An interrupted load (AbortError) is
+  // normal; an autoplay block only flips the UI; anything else on the
+  // active element means the stream is unusable.
+  function safePlay(el: HTMLAudioElement | undefined): void {
+    if (!el) return
+    playIntent = true
+    el.play().catch((err: unknown) => {
+      const name = (err as { name?: string } | null)?.name
+      if (name === 'AbortError') return
+      if (name === 'NotAllowedError') {
+        console.warn('[audio] play() not allowed', err)
+        isPlaying = false
+        return
+      }
+      const key: 'a' | 'b' = el === audioElA ? 'a' : 'b'
+      if (key !== activeAudioKey || !srcOf(key)) return
+      console.warn('[audio] play() rejected', err)
+      handleMediaFailure('play-rejected', err)
+    })
   }
 
   async function playTrack(
     track: SearchResult,
     sourceList: SearchResult[],
-    sourceContext?: { id?: string; title?: string }
+    sourceContext?: { id?: string; title?: string },
+    opts: { origin?: PlayOrigin; cursor?: ListCursor | null; fresh?: boolean } = {}
   ): Promise<void> {
     // Refuse to start an unavailable row — the stream resolve would
-    // fail with a hard 404 anyway and leave the player in an error
-    // state. UI also disables the click handler on these rows, so this
-    // is belt-and-suspenders.
+    // fail with a hard 404 anyway. UI also disables the click handler on
+    // these rows, so this is belt-and-suspenders.
     if (track.unavailable) return
-    // No-op if the user re-clicks the same row that's already mid-resolve
-    // — pointless duplicate request.
-    if (resolvingId === track.id) return
-    // Push whatever was just playing into the history stack BEFORE we
-    // overwrite `playing`. Used by shuffle-prev to walk back through
-    // actually-played tracks rather than picking another random one.
-    // Skip the initial deferred-resume hydrate (empty streamUrl) so we
-    // don't pollute history with a placeholder entry, and dedupe — if
-    // the user switches tracks mid-resolve, `playing` still points at
-    // the same previously-actually-played track on each playTrack call,
-    // which would otherwise stack the same snapshot.
-    if (playing && playing.streamUrl && playing.id !== track.id) {
-      const last = playHistory[playHistory.length - 1]
-      if (!last || last.id !== playing.id) {
-        const snapshot: SearchResult = {
-          id: playing.id,
-          title: playing.title,
-          artist: playing.artist,
-          duration: '',
-          thumbnail: playing.thumbnail
-        }
-        pushHistory(snapshot)
-      }
-    }
-    // Manual playTrack cancels any in-flight crossfade so the new
-    // selection takes over immediately instead of getting overlapped
-    // by a track the user already moved past.
+    const origin: PlayOrigin = opts.origin ?? 'user'
+    // A re-click on the track that is already resolving is a no-op.
+    if (pending?.kind === 'user' && pending.trackId === track.id) return
+    const kind: RequestKind = origin === 'auto' ? 'auto' : origin === 'crossfade' ? 'crossfade' : 'user'
+    const gen = beginRequest(kind, track.id)
+    // The auto-skip cap counts failures since the user last chose a track.
+    if (kind === 'user') failStreak = 0
+    // A new selection takes over immediately instead of getting
+    // overlapped by a fade the user already moved past.
     cancelCrossfade()
     playStatus = 'resolving'
-    playError = ''
-    // The track we're about to resolve isn't `playing` yet — `playing`
-    // still points at whatever was previously playing. Surface the
-    // resolving state on the NEW row by stashing its id; the list
-    // overlays a tiny spinner on that row's thumbnail. Also doubles as
-    // the cancel signal — if the user clicks another row mid-resolve,
-    // `resolvingId` flips to the new track and the in-flight resolve's
-    // result is discarded when it eventually returns.
-    resolvingId = track.id
+    playFailure = null
+    // An explicit retry, or a row that failed before, skips main's cached
+    // URL: that one is what failed.
+    const fresh = !!opts.fresh || failedKeys.has(rowKeyOf(track))
+    let cursor: ListCursor | null
+    if (origin === 'queue') cursor = playing?.cursor ?? null
+    else if (opts.cursor !== undefined) cursor = opts.cursor
+    else cursor = cursorFor(sourceList, track)
     try {
-      const r = await window.api.resolveAudio(track.id)
-      // User switched targets while we were waiting — this result is
-      // stale; the newer call owns the player now.
-      if (resolvingId !== track.id) return
-      playing = {
-        id: track.id,
-        // Prefer the title we already have from InnerTube (full UTF-8 via
-        // page-proxy) over yt-dlp's stdout — Windows yt-dlp output can
-        // mojibake even with PYTHONIOENCODING set, depending on bundling.
-        title: track.title || r.title,
-        artist: track.artist,
-        format: r.format,
-        streamUrl: r.streamUrl,
-        thumbnail: track.thumbnail,
-        sourceList,
-        sourceListId: sourceContext?.id,
-        sourceListTitle: sourceContext?.title
-      }
-      playStatus = 'playing'
-      // Resolve the resume position for THIS track, then clear the pending
-      // state immediately (one-shot). The seek only applies when the track
-      // matches the id captured at session-restore time — a fresh play of any
-      // other track starts at 0:00 and never inherits the saved position.
-      const resumeTime =
-        pendingResumeId === track.id && pendingResumeTime && pendingResumeTime > 1
-          ? pendingResumeTime
-          : 0
-      pendingResumeTime = null
-      pendingResumeId = null
-      // Reset transport state so the UI doesn't briefly show old times.
-      // For a deferred-resume start, seed currentTime to the saved position
-      // so the seek bar doesn't jump back to 0:00 before canplay seeks.
-      currentTime = resumeTime
-      duration = 0
-      // Load the new track onto the active audio element, full gain,
-      // and silence the inactive one. The $effect above re-applies
-      // volume/mute based on gain.
-      loadOnActive(r.streamUrl)
-      // Build / resume the EQ graph if the user has it enabled. Done
-      // here (a user-gesture-rooted call) so the AudioContext isn't
-      // blocked by the autoplay policy. No-op when EQ is off.
-      if (eqEnabled) {
-        ensureAudioGraph()
-        resumeAudioCtxIfNeeded()
-      }
-      await tick()
-      const el = audioEl
-      if (el) {
-        const onCanPlay = (): void => {
-          el.removeEventListener('canplay', onCanPlay)
-          // Resume from the position saved before the previous app close.
-          // resumeTime was captured (+ scoped to this track) above.
-          if (resumeTime > 1 && Number.isFinite(el.duration)) {
-            try {
-              el.currentTime = Math.min(resumeTime, el.duration - 1)
-              currentTime = el.currentTime
-            } catch {
-              // ignore — some streams reject seek before fully ready
-            }
-          }
-          const ids = nextIdsFrom(track.id, sourceList)
-          if (ids.length > 0) void window.api.prefetchAudio(ids)
-        }
-        el.addEventListener('canplay', onCanPlay)
-        el.play().catch(() => {})
-      }
-      // Save the freshly-set track into config so a restart can resume it.
-      persistSession(0)
+      const r = await window.api.resolveAudio(track.id, { fresh })
+      // A newer request owns the player now.
+      if (!isCurrent(gen)) return
+      await commitTrack(gen, track, r, { sourceList, context: sourceContext, cursor }, 'hard', origin)
     } catch (e) {
-      // Surface the error only if this is still the active target —
-      // a stale rejection (user switched tracks) shouldn't blank the
-      // bar over what the newer resolve is doing.
-      if (resolvingId === track.id) {
-        playStatus = 'error'
-        playError = e instanceof Error ? e.message : String(e)
+      onRequestFailed(gen, origin, track, sourceList, sourceContext, e)
+    }
+  }
+
+  // Puts a resolved track into the player. 'hard' loads it on the active
+  // element; 'fade' loads it on the other one and crossfades.
+  async function commitTrack(
+    gen: number,
+    track: SearchResult,
+    r: ResolvedAudio,
+    src: { sourceList: SearchResult[]; context?: { id?: string; title?: string }; cursor: ListCursor | null },
+    mode: 'hard' | 'fade',
+    origin: PlayOrigin
+  ): Promise<void> {
+    endRequest(gen)
+    committedGen = gen
+    recovery = null
+    shufflePlan = null
+    recoverWhenOnline = false
+    lastProgressTime = -1
+    confirmProgress = 0
+    // Shuffle prev walks this stack. Prev itself doesn't push: the target
+    // was popped and the current track is left behind, so Prev, Prev walks
+    // back instead of bouncing between two tracks.
+    if (origin !== 'prev' && playing && playing.streamUrl && playing.id !== track.id) {
+      const prev = currentRow()
+      if (prev) pushHistory(prev)
+    }
+    // A fade needs a sounding outgoing track; otherwise switch hard.
+    const outgoing = audioEl
+    if (mode === 'fade' && (!outgoing || outgoing.ended || outgoing.paused)) mode = 'hard'
+    let key: 'a' | 'b' = activeAudioKey
+    let fadingKey: 'a' | 'b' = activeAudioKey
+    let reload = false
+    if (mode === 'hard') {
+      // Same URL string on the same element: Svelte wouldn't reload it.
+      reload = srcOf(activeAudioKey) === r.streamUrl
+      loadOnActive(r.streamUrl)
+      crossfadeTriggered = false
+    } else {
+      // Swap roles: the previously inactive audio becomes "active" and
+      // holds the new track; the fading one keeps playing the old track.
+      fadingKey = activeAudioKey
+      key = activeAudioKey === 'a' ? 'b' : 'a'
+      activeAudioKey = key
+      setSrc(key, r.streamUrl)
+      if (key === 'a') {
+        gainA = 0
+        gainB = 1
+      } else {
+        gainB = 0
+        gainA = 1
       }
-    } finally {
-      // Only clear the spinner state if WE are still the active target.
-      // Otherwise the newer resolve owns this state.
-      if (resolvingId === track.id) resolvingId = null
     }
+    // Resolve the resume position for THIS track, then clear the pending
+    // state immediately (one-shot). The seek only applies when the track
+    // matches the id captured at session-restore time — a fresh play of any
+    // other track starts at 0:00 and never inherits the saved position.
+    const resumeAt =
+      pendingResumeId === track.id && pendingResumeTime && pendingResumeTime > 1 ? pendingResumeTime : 0
+    pendingResumeTime = null
+    pendingResumeId = null
+    playing = {
+      id: track.id,
+      // Prefer the title we already have from InnerTube (full UTF-8 via
+      // page-proxy) over yt-dlp's stdout — Windows yt-dlp output can
+      // mojibake even with PYTHONIOENCODING set, depending on bundling.
+      title: track.title || r.title,
+      artist: track.artist,
+      format: r.format,
+      streamUrl: r.streamUrl,
+      thumbnail: track.thumbnail,
+      sourceList: src.sourceList,
+      sourceListId: src.context?.id,
+      sourceListTitle: src.context?.title,
+      cursor: src.cursor,
+      expiresAt: r.expiresAt ?? null
+    }
+    playStatus = 'playing'
+    // Reset transport state so the UI doesn't briefly show old times. For
+    // a deferred-resume start, seed currentTime to the saved position so
+    // the seek bar doesn't jump back to 0:00 before canplay seeks.
+    currentTime = resumeAt
+    duration = 0
+    // Build / resume the EQ graph if the user has it enabled. Done here (a
+    // user-gesture-rooted call) so the AudioContext isn't blocked by the
+    // autoplay policy. No-op when EQ is off.
+    if (eqEnabled) {
+      ensureAudioGraph()
+      resumeAudioCtxIfNeeded()
+    }
+    await tick()
+    const el = audioOf(key)
+    if (el) {
+      if (reload) {
+        loadToken[key]++
+        el.load()
+      }
+      onceReady(el, key, () => {
+        if (resumeAt > 1 && Number.isFinite(el.duration)) {
+          try {
+            el.currentTime = Math.min(resumeAt, el.duration - 1)
+            currentTime = el.currentTime
+          } catch {
+            // ignore — some streams reject seek before fully ready
+          }
+        }
+        prefetchUpcoming()
+      })
+      safePlay(el)
+    }
+    // Save the freshly-set track into config so a restart can resume it.
+    persistSessionFull(resumeAt)
+    if (mode === 'fade') runFadeAnimation(fadingKey, key)
   }
 
-  // Picks a random playable track from `list` that's not `currentId`.
-  // Returns the index, or -1 if the list has no playable alternative
-  // (e.g. single-track list, or every other row is unavailable).
-  function pickShuffleIndex(list: SearchResult[], currentId: string): number {
-    const candidates: number[] = []
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].id !== currentId && !list[i].unavailable) candidates.push(i)
+  function onRequestFailed(
+    gen: number,
+    origin: PlayOrigin,
+    track: SearchResult,
+    sourceList: SearchResult[],
+    context: { id?: string; title?: string } | undefined,
+    err: unknown
+  ): void {
+    // A stale rejection (the user moved on) changes nothing.
+    if (!isCurrent(gen)) return
+    endRequest(gen)
+    console.warn('[play] resolve failed', track.id, err)
+    // The picker steps over this row until something plays again.
+    failedKeys.add(rowKeyOf(track))
+    failStreak++
+    let auto = origin === 'auto'
+    if (origin === 'crossfade') {
+      // The outgoing track still plays: keep the latch (no retry on every
+      // timeupdate); its natural end runs autoAdvance, which skips the row.
+      if (!audioEl?.ended) return
+      auto = true
     }
-    if (candidates.length === 0) return -1
-    return candidates[Math.floor(Math.random() * candidates.length)]
+    if (auto) {
+      if (autoSkipDecision(failStreak) === 'skip') {
+        skipToast(track, err)
+        void autoAdvance()
+      } else {
+        reportPlaybackError('skipLimit', err, track, sourceList, context)
+      }
+      return
+    }
+    // A user request: the previous track (if any) keeps playing.
+    reportPlaybackError('resolve', err, track, sourceList, context)
   }
 
-  // Wraps adding to the history stack with the size cap. Older entries
-  // fall off the bottom when the user has been listening for a while.
+  // The single writer of playFailure.
+  function reportPlaybackError(
+    kind: PlayFailure['kind'],
+    e: unknown,
+    track: SearchResult,
+    sourceList: SearchResult[],
+    source?: { id?: string; title?: string }
+  ): void {
+    playFailure = { kind, error: presentError(e, 'playback'), track, sourceList, source }
+    playStatus = 'error'
+  }
+
+  function retryPlaybackFailure(): void {
+    const f = playFailure
+    if (!f) return
+    if (f.kind === 'media' && playing && playing.streamUrl && playing.id === f.track.id) {
+      playFailure = null
+      playStatus = 'playing'
+      recovery = null
+      playIntent = true
+      void recoverActive('retry')
+      return
+    }
+    playFailure = null
+    failedKeys.delete(rowKeyOf(f.track))
+    void playTrack(f.track, f.sourceList, f.source, { origin: 'user', fresh: true })
+  }
+
+  function dismissPlaybackError(): void {
+    playFailure = null
+    playStatus = playing?.streamUrl ? 'playing' : 'idle'
+  }
+
+  function skipToast(track: SearchResult, e: unknown): void {
+    const h = presentError(e, 'playback')
+    showToast(
+      t('err.skipped', {
+        title: track.title || track.id,
+        reason: t(errorKeys(h).reason, { detail: h.detail })
+      })
+    )
+  }
+
+  // Wraps adding to the history stack with the size cap and the id dedupe.
   function pushHistory(track: SearchResult): void {
-    const next = playHistory.length >= PLAY_HISTORY_CAP
-      ? playHistory.slice(playHistory.length - PLAY_HISTORY_CAP + 1)
-      : playHistory.slice()
+    const last = playHistory[playHistory.length - 1]
+    if (last && last.id === track.id) return
+    const next =
+      playHistory.length >= PLAY_HISTORY_CAP
+        ? playHistory.slice(playHistory.length - PLAY_HISTORY_CAP + 1)
+        : playHistory.slice()
     next.push(track)
     playHistory = next
   }
 
-  async function playNext(opts: { fromUserClick?: boolean } = {}): Promise<void> {
-    if (!playing) return
-    // The user explicitly hit Next → bypass repeat-one (that mode only
-    // triggers on a track that naturally ended). Auto-end uses the
-    // separate onAudioEnded path which honours repeat-one before this.
-    void opts.fromUserClick
+  // ---- player (selection) -------------------------------------------------
 
-    // Queue takes priority over sourceList traversal — anything the user
-    // explicitly queued plays before the natural next track.
-    if (userQueue.length > 0) {
-      const next = userQueue[0]
-      userQueue = userQueue.slice(1)
-      await playTrack(next, playing.sourceList, {
-        id: playing.sourceListId,
-        title: playing.sourceListTitle
-      })
-      return
-    }
-
-    const list = playing.sourceList
-    if (shuffleMode) {
-      const idx = pickShuffleIndex(list, playing.id)
-      if (idx < 0) {
-        // Single-track or all-unavailable list — only repeat-all could
-        // reasonably wrap us back to the same track; otherwise nothing
-        // to do.
-        if (repeatMode === 'all') {
-          const fallback = findPlayableIndex(list, 0, 1)
-          if (fallback >= 0) {
-            await playTrack(list[fallback], list, {
-              id: playing.sourceListId,
-              title: playing.sourceListTitle
-            })
-          }
-        }
-        return
+  function ensureShufflePlan(): number | undefined {
+    if (!shuffleMode || !playing) return undefined
+    if (!shufflePlan || shufflePlan.forGen !== committedGen) {
+      shufflePlan = {
+        forGen: committedGen,
+        index: pickShuffleIndex(playing.sourceList, playing.id, failedKeys, Math.random)
       }
-      await playTrack(list[idx], list, {
-        id: playing.sourceListId,
-        title: playing.sourceListTitle
-      })
+    }
+    return shufflePlan.index >= 0 ? shufflePlan.index : undefined
+  }
+
+  function computeNextPick(): OrderPick<SearchResult> | null {
+    if (!playing) return null
+    return pickNext({
+      list: playing.sourceList,
+      cursor: playing.cursor,
+      currentId: playing.id,
+      queue: userQueue,
+      shuffle: shuffleMode,
+      repeat: repeatMode,
+      skipKeys: failedKeys,
+      shuffleHint: ensureShufflePlan()
+    })
+  }
+
+  // Removes the first queue entry that is this exact object.
+  function consumeQueued(track: SearchResult): void {
+    const i = userQueue.indexOf(track)
+    if (i >= 0) userQueue = userQueue.filter((_, k) => k !== i)
+  }
+
+  async function playPick(pick: OrderPick<SearchResult>, origin: 'next' | 'auto'): Promise<void> {
+    if (!playing) return
+    const list = playing.sourceList
+    if (pick.source === 'queue') {
+      // Consumed now: a queued track that fails is gone from the queue and
+      // its key is in failedKeys. The list cursor stays where it was.
+      consumeQueued(pick.track)
+      await playTrack(pick.track, list, playingContext(), { origin, cursor: playing.cursor })
       return
     }
+    await playTrack(pick.track, list, playingContext(), { origin, cursor: pick.cursor })
+  }
 
-    const idx = list.findIndex((r) => r.id === playing!.id)
-    if (idx < 0) return
-    // Skip unavailable rows so the user doesn't hit a no-op when YT
-    // left a deleted track in the middle of the playlist.
-    let nextIdx = findPlayableIndex(list, idx + 1, 1)
-    if (nextIdx < 0) {
-      // End of list — repeat-all wraps to the first playable; otherwise
-      // playback simply stops at the current track.
-      if (repeatMode === 'all') nextIdx = findPlayableIndex(list, 0, 1)
-      if (nextIdx < 0) return
+  // Next button, hotkey, tray, SMTC. Ignores repeat-one (that only applies
+  // to a track that ended by itself).
+  async function playNext(): Promise<void> {
+    if (!playing) return
+    const pick = computeNextPick()
+    if (!pick) return
+    await playPick(pick, 'next')
+  }
+
+  // Natural end, or stepping over a failed track.
+  async function autoAdvance(): Promise<void> {
+    if (!playing) return
+    // The user's own click wins.
+    if (pending?.kind === 'user') return
+    const pick = computeNextPick()
+    if (!pick) {
+      isPlaying = false
+      if (playStatus === 'resolving') playStatus = playing.streamUrl ? 'playing' : 'idle'
+      return
     }
-    await playTrack(list[nextIdx], list, {
-      id: playing.sourceListId,
-      title: playing.sourceListTitle
-    })
+    await playPick(pick, 'auto')
   }
 
   async function playPrev(): Promise<void> {
@@ -3337,45 +3826,61 @@
       currentTime = 0
       return
     }
+    const list = playing.sourceList
     // In shuffle mode, "prev" walks back through what we actually played,
     // not the original list order — otherwise it would feel arbitrary.
     if (shuffleMode && playHistory.length > 0) {
-      const next = playHistory[playHistory.length - 1]
-      // Drop the entry we're about to play AND the current one (which
-      // sits at the top of history) so the next Prev keeps walking.
-      const remaining = playHistory.slice(0, -1)
-      playHistory = remaining
-      await playTrack(next, playing.sourceList, {
-        id: playing.sourceListId,
-        title: playing.sourceListTitle
+      const entry = playHistory[playHistory.length - 1]
+      playHistory = playHistory.slice(0, -1)
+      await playTrack(entry, list, playingContext(), {
+        origin: 'prev',
+        cursor: cursorFor(list, entry, playing.cursor?.index)
       })
       return
     }
-    const list = playing.sourceList
-    const idx = list.findIndex((r) => r.id === playing!.id)
-    if (idx <= 0) return
-    const prevIdx = findPlayableIndex(list, idx - 1, -1)
-    if (prevIdx < 0) return
-    await playTrack(list[prevIdx], list, {
-      id: playing.sourceListId,
-      title: playing.sourceListTitle
-    })
+    const prev = pickPrevInList(list, playing.cursor, playing.id, failedKeys)
+    if (!prev) return
+    await playTrack(prev.track, list, playingContext(), { origin: 'prev', cursor: prev.cursor })
   }
 
-  // Fired when the <audio> element finishes a track naturally. Respects
-  // repeat-one (replay the same track), then falls through to playNext
-  // which handles queue + shuffle + repeat-all + sequential.
+  // Warms main's resolver cache for what plays next: the queue first, then
+  // the planned shuffle pick or the next list rows.
+  function prefetchUpcoming(): void {
+    const p = playing
+    if (!p) return
+    const ids: string[] = []
+    const add = (id: string): void => {
+      if (ids.length >= PREFETCH_AHEAD || id === p.id || ids.includes(id)) return
+      if (VIDEO_ID_RE.test(id)) ids.push(id)
+    }
+    for (const q of userQueue) add(q.id)
+    if (shuffleMode) {
+      const i = ensureShufflePlan()
+      if (i !== undefined) add(p.sourceList[i].id)
+    } else {
+      for (const u of listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, PREFETCH_AHEAD + 4)) {
+        if (!failedKeys.has(rowKeyOf(u.track))) add(u.track.id)
+      }
+    }
+    if (ids.length > 0) void window.api.prefetchAudio(ids)
+  }
+
+  // Fired when the active <audio> finishes a track naturally. Respects
+  // repeat-one (replay the same track), then auto-advances.
   function onAudioEnded(): void {
     if (repeatMode === 'one' && audioEl) {
       try {
         audioEl.currentTime = 0
-        void audioEl.play().catch(() => {})
+        safePlay(audioEl)
         return
       } catch {
-        // fall through to playNext if seek failed
+        // fall through to auto-advance if the seek failed
       }
     }
-    void playNext()
+    // A request in flight decides what plays next: a user click wins, a
+    // pending crossfade commits as a hard switch, a recovery finishes.
+    if (pending) return
+    void autoAdvance()
   }
 
   // ---- per-audio event handlers ------------------------------------------
@@ -3385,29 +3890,56 @@
   // own timeupdate / ended, and we don't want those touching the seek bar
   // or kicking off another track.
 
+  // Seconds of real progress on the committed track (seeks excluded).
+  let confirmProgress = 0
+
   function onAudioElementPlay(key: 'a' | 'b'): void {
     if (key === activeAudioKey) isPlaying = true
+  }
+  function onAudioPlaying(key: 'a' | 'b'): void {
+    if (key !== activeAudioKey) return
+    disarmStall()
+    recoverWhenOnline = false
   }
   function onAudioElementPause(key: 'a' | 'b'): void {
     if (key !== activeAudioKey) return
     isPlaying = false
-    persistSession()
+    disarmStall()
+    const el = audioOf(key)
+    // A pause caused by an error or the natural end is not the user's.
+    if (el && !el.error && !el.ended && el.readyState > 0) playIntent = false
+    persistPosition()
   }
   function onAudioElementSeeked(key: 'a' | 'b'): void {
     if (key !== activeAudioKey) return
-    persistSession()
+    persistPosition()
     syncMediaPositionState()
   }
   function onAudioElementLoaded(key: 'a' | 'b'): void {
     if (key !== activeAudioKey) return
-    const a = key === 'a' ? audioElA : audioElB
+    const a = audioOf(key)
     duration = a?.duration ?? 0
     syncMediaPositionState()
   }
   function onAudioElementTimeUpdate(key: 'a' | 'b'): void {
     if (key !== activeAudioKey) return
-    const a = key === 'a' ? audioElA : audioElB
-    if (!seeking && a) currentTime = a.currentTime
+    const a = audioOf(key)
+    if (!a) return
+    if (!seeking) currentTime = a.currentTime
+    const t0 = a.currentTime
+    if (lastProgressTime >= 0 && t0 !== lastProgressTime) {
+      disarmStall()
+      const d = t0 - lastProgressTime
+      // Small forward steps are playback; jumps are seeks.
+      if (d > 0 && d < 2 && !a.paused) confirmProgress += d
+    }
+    lastProgressTime = t0
+    // Confirmed playback: the failure bookkeeping starts over.
+    if (committedGen !== confirmedForGen && confirmProgress >= CONFIRM_PLAY_SECONDS) {
+      confirmedForGen = committedGen
+      failStreak = 0
+      failedKeys.clear()
+    }
     maybePersistSessionOnTime()
     syncMediaPositionState()
     maybeStartCrossfade()
@@ -3433,21 +3965,131 @@
     if (crossfadeActive) return
     onAudioEnded()
   }
+  function onAudioElementError(key: 'a' | 'b'): void {
+    const el = audioOf(key)
+    if (!el) return
+    if (key !== activeAudioKey) {
+      // The outgoing track of a fade died: snap the fade.
+      if (crossfadeActive) finishCrossfade(key, activeAudioKey)
+      return
+    }
+    const src = srcOf(key)
+    const code = el.error?.code
+    if (classifyMediaError(code, src) === 'ignore') return
+    if (!playing || src !== playing.streamUrl) return
+    console.warn(`[audio] error ${code ?? '?'} on ${key}: ${el.error?.message ?? ''}`)
+    handleMediaFailure(
+      `error:${code ?? '?'}`,
+      new Error(`media error ${code ?? '?'}${el.error?.message ? `: ${el.error.message}` : ''}`)
+    )
+  }
+
+  // ---- media recovery ----------------------------------------------------
+
+  // The active stream failed (error event, rejected play(), stall). Re-
+  // resolve a fresh URL and resume at the same spot, a couple of times per
+  // track; after that the track counts as failed.
+  function handleMediaFailure(reason: string, cause?: unknown): void {
+    if (!playing || !playing.streamUrl) return
+    // The user is moving on anyway, or a recovery is already running.
+    if (pending?.kind === 'user' || pending?.kind === 'recover') return
+    if (crossfadeActive) cancelCrossfade()
+    const d = decideRecovery(recovery, committedGen, Date.now())
+    recovery = d.next
+    if (d.action === 'retry') {
+      void recoverActive(reason)
+      return
+    }
+    giveUpOnActive(
+      cause ??
+        new Error(
+          reason === 'stall' ? 'playback stalled: timed out waiting for audio data' : `playback failed (${reason})`
+        )
+    )
+  }
+
+  function giveUpOnActive(cause: unknown): void {
+    if (!playing) return
+    const row = currentRow()
+    if (!row) return
+    failedKeys.add(rowKeyOf(row))
+    failStreak++
+    const ctx = playingContext()
+    if (!playIntent) {
+      reportPlaybackError('media', cause, row, playing.sourceList, ctx)
+      return
+    }
+    if (autoSkipDecision(failStreak) === 'skip') {
+      skipToast(row, cause)
+      void autoAdvance()
+    } else {
+      reportPlaybackError('skipLimit', cause, row, playing.sourceList, ctx)
+    }
+  }
+
+  async function recoverActive(reason: string): Promise<void> {
+    if (!playing || !playing.streamUrl) return
+    const key = activeAudioKey
+    const el = audioOf(key)
+    if (!el) return
+    const pos = el.currentTime || currentTime
+    const wantPlay = playIntent
+    const id = playing.id
+    const oldSrc = srcOf(key)
+    const gen = beginRequest('recover', id)
+    disarmStall()
+    console.warn(`[audio] recover (${reason}) ${id} at ${pos.toFixed(1)}s`)
+    try {
+      // A broken local file falls back to the network.
+      const r = await window.api.resolveAudio(id, {
+        fresh: true,
+        skipOffline: oldSrc.startsWith('media://')
+      })
+      if (!isCurrent(gen)) return
+      endRequest(gen)
+      if (!playing || playing.id !== id || activeAudioKey !== key) return
+      playing = { ...playing, streamUrl: r.streamUrl, format: r.format, expiresAt: r.expiresAt ?? null }
+      const sameUrl = srcOf(key) === r.streamUrl
+      if (!sameUrl) setSrc(key, r.streamUrl)
+      await tick()
+      if (sameUrl) {
+        loadToken[key]++
+        el.load()
+      }
+      onceReady(el, key, () => {
+        if (pos > 0 && Number.isFinite(el.duration)) {
+          try {
+            el.currentTime = Math.max(0, Math.min(pos, el.duration - 1))
+            currentTime = el.currentTime
+          } catch {
+            // ignore — some streams reject seek before fully ready
+          }
+        }
+      })
+      // A pause pressed while the resolve ran is honoured.
+      if (wantPlay && playIntent) safePlay(el)
+    } catch (e) {
+      if (!isCurrent(gen)) return
+      endRequest(gen)
+      console.warn('[audio] recover failed', e)
+      giveUpOnActive(e)
+    }
+  }
 
   // ---- crossfade helpers -------------------------------------------------
 
   // Load a stream URL onto whichever audio is currently active, with
-  // full gain. Silences and clears the inactive one. Used by playTrack
-  // (manual selection) — instant load, no fade.
+  // full gain. Silences and clears the inactive one. Used by hard
+  // switches — instant load, no fade.
   function loadOnActive(streamUrl: string): void {
     if (activeAudioKey === 'a') {
-      audioASrc = streamUrl
-      audioBSrc = ''
+      setSrc('a', streamUrl)
+      setSrc('b', '')
       gainA = 1
       gainB = 0
     } else {
-      audioBSrc = streamUrl
-      audioASrc = ''
+      setSrc('b', streamUrl)
+      setSrc('a', '')
       gainB = 1
       gainA = 0
     }
@@ -3455,68 +4097,43 @@
 
   // Tear down any in-progress crossfade. After this, the currently-
   // active audio holds the canonical track at full gain; the other one
-  // is silenced + cleared. Called from playTrack so a manual selection
-  // never inherits a fade halfway through.
+  // is silenced + cleared. The latch is kept while only a crossfade
+  // resolve is pending (so a failed one isn't retried every timeupdate);
+  // a fade that already ran belonged to the previous track.
   function cancelCrossfade(): void {
     if (crossfadeRaf != null) {
       cancelAnimationFrame(crossfadeRaf)
       crossfadeRaf = null
     }
+    if (crossfadeActive) crossfadeTriggered = false
     crossfadeActive = false
-    crossfadeTriggered = false
     // Pause + clear whichever audio is currently inactive (during a
     // fade that's whichever one was the OLD outgoing track).
     if (activeAudioKey === 'a') {
       audioElB?.pause()
-      audioBSrc = ''
+      setSrc('b', '')
       gainB = 0
       gainA = 1
     } else {
       audioElA?.pause()
-      audioASrc = ''
+      setSrc('a', '')
       gainA = 0
       gainB = 1
     }
   }
 
-  // Picks the next track using the SAME rules playNext uses (queue
-  // first, then shuffle/sequential with repeat-all wrap). Returns the
-  // track + whether picking it should consume a queue entry — the
-  // consume happens once we've actually committed (resolved + swapped),
-  // so a resolve failure doesn't strand the user's queued item.
-  function peekNextTrack(): { track: SearchResult; consumeQueue: boolean } | null {
-    if (!playing) return null
-    if (userQueue.length > 0) return { track: userQueue[0], consumeQueue: true }
-    const list = playing.sourceList
-    if (shuffleMode) {
-      const idx = pickShuffleIndex(list, playing.id)
-      if (idx >= 0) return { track: list[idx], consumeQueue: false }
-      if (repeatMode === 'all') {
-        const fb = findPlayableIndex(list, 0, 1)
-        if (fb >= 0) return { track: list[fb], consumeQueue: false }
-      }
-      return null
-    }
-    const idx = list.findIndex((r) => r.id === playing!.id)
-    if (idx < 0) return null
-    let nextIdx = findPlayableIndex(list, idx + 1, 1)
-    if (nextIdx < 0 && repeatMode === 'all') nextIdx = findPlayableIndex(list, 0, 1)
-    if (nextIdx < 0) return null
-    return { track: list[nextIdx], consumeQueue: false }
-  }
-
   // Called from onAudioElementTimeUpdate on the ACTIVE audio. Decides
   // whether the current track is close enough to its end to start
   // overlapping the next one. Bails when crossfade is disabled, already
-  // triggered, repeat-one (which restarts the same track), or there's
-  // no candidate next track.
+  // triggered, repeat-one (which restarts the same track), while paused or
+  // seeking, while another request is in flight, or without play intent.
   function maybeStartCrossfade(): void {
     if (crossfadeDuration <= 0) return
     if (crossfadeTriggered) return
     if (repeatMode === 'one') return
-    if (!playing) return
+    if (!playing || pending || seeking || !playIntent) return
     const a = audioEl
-    if (!a) return
+    if (!a || a.paused) return
     const dur = a.duration
     if (!Number.isFinite(dur) || dur <= 0) return
     const remaining = dur - a.currentTime
@@ -3530,84 +4147,35 @@
 
   async function startCrossfade(): Promise<void> {
     if (crossfadeTriggered) return
+    // Latched until the next commit or the fade's end: no candidate (or a
+    // failed resolve) is not retried on every timeupdate.
     crossfadeTriggered = true
-    const picked = peekNextTrack()
-    if (!picked) {
-      crossfadeTriggered = false
-      return
-    }
-    const { track, consumeQueue } = picked
-    if (track.unavailable) {
-      crossfadeTriggered = false
-      return
-    }
-    let r: { title: string; format: string; streamUrl: string }
+    const pick = computeNextPick()
+    if (!pick || !playing) return
+    const track = pick.track
+    const cursorAtPick = pick.source === 'queue' ? playing.cursor : pick.cursor
+    const context = playingContext()
+    const listAtPick = playing.sourceList
+    const gen = beginRequest('crossfade', track.id)
     try {
-      r = await window.api.resolveAudio(track.id)
-    } catch {
-      crossfadeTriggered = false
-      return
+      const r = await window.api.resolveAudio(track.id, { fresh: failedKeys.has(rowKeyOf(track)) })
+      // A click or a recovery took over; the URL stays in main's cache.
+      if (!isCurrent(gen)) return
+      // A queued pick leaves the queue now, if the user hasn't removed it
+      // meanwhile (then it still plays: it was already chosen).
+      if (pick.source === 'queue') consumeQueued(track)
+      const list = playing?.sourceList ?? listAtPick
+      await commitTrack(
+        gen,
+        track,
+        r,
+        { sourceList: list, context, cursor: rebaseCursor(list, cursorAtPick) },
+        'fade',
+        'crossfade'
+      )
+    } catch (e) {
+      onRequestFailed(gen, 'crossfade', track, listAtPick, context, e)
     }
-    // Commit — consume the queue entry now that we have a real URL.
-    if (consumeQueue) userQueue = userQueue.slice(1)
-    // Push the outgoing track into history (deduped) so shuffle-prev
-    // can walk back to it.
-    if (playing && playing.streamUrl && playing.id !== track.id) {
-      const last = playHistory[playHistory.length - 1]
-      if (!last || last.id !== playing.id) {
-        pushHistory({
-          id: playing.id,
-          title: playing.title,
-          artist: playing.artist,
-          duration: '',
-          thumbnail: playing.thumbnail
-        })
-      }
-    }
-    // Swap roles: the previously inactive audio is now "active" (will
-    // hold the new track at full gain after the fade completes).
-    const fadingKey = activeAudioKey
-    const newKey: 'a' | 'b' = activeAudioKey === 'a' ? 'b' : 'a'
-    activeAudioKey = newKey
-    // Set src on the new active. The fading audio keeps its old src
-    // and continues playing the outgoing track during the fade.
-    if (newKey === 'a') {
-      audioASrc = r.streamUrl
-      gainA = 0
-      gainB = 1
-    } else {
-      audioBSrc = r.streamUrl
-      gainB = 0
-      gainA = 1
-    }
-    // Update playing for UI consumers — seek bar, cover, MediaSession,
-    // mini-player etc. all read from playing.
-    playing = {
-      id: track.id,
-      title: track.title || r.title,
-      artist: track.artist,
-      format: r.format,
-      streamUrl: r.streamUrl,
-      thumbnail: track.thumbnail,
-      sourceList: playing!.sourceList,
-      sourceListId: playing!.sourceListId,
-      sourceListTitle: playing!.sourceListTitle
-    }
-    currentTime = 0
-    duration = 0
-    await tick()
-    const newAudio = newKey === 'a' ? audioElA : audioElB
-    if (newAudio) {
-      const onCanPlay = (): void => {
-        newAudio.removeEventListener('canplay', onCanPlay)
-        const ids = nextIdsFrom(track.id, playing!.sourceList)
-        if (ids.length > 0) void window.api.prefetchAudio(ids)
-      }
-      newAudio.addEventListener('canplay', onCanPlay)
-      newAudio.play().catch(() => {})
-    }
-    persistSession(0)
-    runFadeAnimation(fadingKey, newKey)
   }
 
   function runFadeAnimation(fadingKey: 'a' | 'b', newKey: 'a' | 'b'): void {
@@ -3641,11 +4209,11 @@
     crossfadeTriggered = false
     if (fadingKey === 'a') {
       audioElA?.pause()
-      audioASrc = ''
+      setSrc('a', '')
       gainA = 0
     } else {
       audioElB?.pause()
-      audioBSrc = ''
+      setSrc('b', '')
       gainB = 0
     }
     if (newKey === 'a') gainA = 1
@@ -3702,8 +4270,8 @@
   // list (sticky prev/next will follow it).
   function togglePlaylistPlay(): void {
     if (isPlayingFromOpenPlaylist && audioEl) {
-      if (audioEl.paused) audioEl.play().catch(() => {})
-      else audioEl.pause()
+      if (audioEl.paused) resumePlayback()
+      else pausePlayback()
       return
     }
     void playPlaylistFromStart()
@@ -3711,17 +4279,17 @@
 
   async function playPlaylistFromStart(): Promise<void> {
     if (!playlistView || playlistView.tracks.length === 0) return
+    const tracks = playlistView.tracks
     // Match YT Music: shuffle ON + Play All → start at a random playable
     // track rather than position 0. Off → first playable as before.
-    let idx: number
+    let track: SearchResult | null = null
     if (shuffleMode) {
-      idx = pickShuffleIndex(playlistView.tracks, '')
-      if (idx < 0) idx = findPlayableIndex(playlistView.tracks, 0, 1)
-    } else {
-      idx = findPlayableIndex(playlistView.tracks, 0, 1)
+      const idx = pickShuffleIndex(tracks, '', undefined, Math.random)
+      if (idx >= 0) track = tracks[idx]
     }
-    if (idx < 0) return
-    await playTrack(playlistView.tracks[idx], playlistView.tracks, {
+    track = track ?? firstPlayable(tracks)
+    if (!track) return
+    await playTrack(track, tracks, {
       id: openPlaylistId ?? undefined,
       title: playlistView.title
     })
@@ -3737,7 +4305,10 @@
   function syncPlayingSourceList(): void {
     if (!playing || !playlistView || !openPlaylistId) return
     if (playing.sourceListId !== openPlaylistId) return
-    playing = { ...playing, sourceList: playlistView.tracks }
+    const list = playlistView.tracks
+    playing = { ...playing, sourceList: list, cursor: rebaseCursor(list, playing.cursor) }
+    shufflePlan = null
+    persistSessionFull()
   }
 
   // One-shot reshuffle of the current playlist. Pinned rows stay where
@@ -3820,11 +4391,15 @@
       historyIndex = historyStack.length - 1
     }
     view = 'playlist'
-    await loadPlaylistData(p.id)
+    // Anything played while the list loads (a click elsewhere) wins.
+    const genBefore = playGen
+    const ok = await loadPlaylistData(p.id)
+    if (!ok || openPlaylistId !== p.id || view !== 'playlist') return
+    if (playGen !== genBefore) return
     if (playlistView && playlistView.tracks.length > 0) {
-      const idx = findPlayableIndex(playlistView.tracks, 0, 1)
-      if (idx >= 0) {
-        await playTrack(playlistView.tracks[idx], playlistView.tracks, {
+      const first = firstPlayable(playlistView.tracks)
+      if (first) {
+        await playTrack(first, playlistView.tracks, {
           id: p.id,
           title: p.title
         })
@@ -3984,8 +4559,8 @@
     {:else if upNext.next.length === 0}
       <p class="q-note">{t('np.queueEnd')}</p>
     {:else}
-      {#each upNext.next as r, i (i + ':' + r.id)}
-        {@render queueRow(r, () => playFromUpNext(r))}
+      {#each upNext.next as u, i (i + ':' + u.track.id)}
+        {@render queueRow(u.track, () => playFromUpNext(u.track, u.index))}
       {/each}
     {/if}
   {/snippet}
@@ -4182,7 +4757,7 @@
               {@render skelShelf()}
             </div>
           {:else if homeError}
-            <p class="status error">{t('home.error', { error: homeError })}</p>
+            <p class="status error" role="alert">{errText(homeError)}</p>
             <button onclick={() => loadHome()}>{t('home.retry')}</button>
           {:else if homeSections && homeSections.length > 0}
             <!-- Pinned playlists + Downloaded as wide tiles: the places the
@@ -4276,7 +4851,7 @@
             {@render skelRows(8)}
           {/if}
           {#if searchError}
-            <p class="status error">{t('search.error', { error: searchError })}</p>
+            <p class="status error" role="alert">{errText(searchError)}</p>
           {/if}
           {#if searched && !searching && searchResults.length === 0 && !searchError}
             <p class="status">{t('search.empty')}</p>
@@ -4500,32 +5075,34 @@
                             </span>
                             <span class="cancel-x" aria-hidden="true">✕</span>
                           </button>
-                        {:else if playlistView.tracks.some((t) => !downloadedIds.has(t.id))}
-                          {@const pending = playlistView.tracks.filter(
-                            (t) => !downloadedIds.has(t.id)
-                          ).length}
-                          <button
-                            class="dl-icon-btn"
-                            onclick={downloadCurrentPlaylist}
-                            aria-label={t('playlist.download.bulk', { n: pending })}
-                            title={t('playlist.download.bulk', { n: pending })}
-                          >
-                            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
-                              <path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z" />
-                            </svg>
-                            <span class="dl-count">{pending}</span>
-                          </button>
                         {:else}
-                          <button
-                            class="dl-icon-btn done"
-                            aria-label={t('playlist.download.allSaved')}
-                            title={t('playlist.download.allSaved')}
-                            disabled
-                          >
-                            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
-                              <path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
-                            </svg>
-                          </button>
+                          <!-- Unavailable rows can't be downloaded and a video
+                               listed twice downloads once: neither counts. -->
+                          {@const pendingCount = pendingDownloads(playlistView.tracks, downloadedIds).length}
+                          {#if pendingCount > 0}
+                            <button
+                              class="dl-icon-btn"
+                              onclick={downloadCurrentPlaylist}
+                              aria-label={t('playlist.download.bulk', { n: pendingCount })}
+                              title={t('playlist.download.bulk', { n: pendingCount })}
+                            >
+                              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                                <path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z" />
+                              </svg>
+                              <span class="dl-count">{pendingCount}</span>
+                            </button>
+                          {:else}
+                            <button
+                              class="dl-icon-btn done"
+                              aria-label={t('playlist.download.allSaved')}
+                              title={t('playlist.download.allSaved')}
+                              disabled
+                            >
+                              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                                <path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
+                              </svg>
+                            </button>
+                          {/if}
                         {/if}
                       {/if}
 
@@ -4587,7 +5164,11 @@
             <div class="spinner"></div>
           {/if}
           {#if playlistError}
-            <p class="status error">{t('home.error', { error: playlistError })}</p>
+            <p class="status error" role="alert">{errText(playlistError)}</p>
+            {#if openPlaylistId}
+              {@const retryId = openPlaylistId}
+              <button onclick={() => void loadPlaylistData(retryId)}>{t('err.retry')}</button>
+            {/if}
           {/if}
           {#if !playlistLoading && isDownloadedId(openPlaylistId) && playlistView && playlistView.tracks.length === 0}
             <p class="status empty">{t('downloaded.empty')}</p>
@@ -4778,7 +5359,11 @@
             </div>
           {/if}
           {#if artistError}
-            <p class="status error">{t('home.error', { error: artistError })}</p>
+            <p class="status error" role="alert">{errText(artistError)}</p>
+            {#if openArtistId}
+              {@const retryArtist = openArtistId}
+              <button onclick={() => void loadArtistData(retryArtist)}>{t('err.retry')}</button>
+            {/if}
           {/if}
           {#if artistView}
             <div class="artist-header">
@@ -5234,7 +5819,7 @@
               {:else if updaterStatus.kind === 'not-available'}
                 <p class="settings-hint">{t('settings.updates.upToDate')}</p>
               {:else if updaterStatus.kind === 'error'}
-                <p class="settings-hint" style:color="#ff8db5">{updaterStatus.message}</p>
+                <p class="settings-hint" style:color="#ff8db5">{errText(updaterStatus.error)}</p>
               {:else}
                 <p class="settings-hint">{t('settings.updates.idleHint')}</p>
               {/if}
@@ -5276,7 +5861,7 @@
                   <p class="settings-hint">{t('settings.ytdlp.upToDate')}</p>
                 {:else if ytdlpResult?.kind === 'error'}
                   <p class="settings-hint" style:color="#ff8db5">
-                    {t('settings.ytdlp.error', { message: ytdlpResult.message })}
+                    {ytdlpError ? errText(ytdlpError) : ytdlpResult.message}
                   </p>
                 {:else}
                   <p class="settings-hint">
@@ -5388,8 +5973,8 @@
               {@render skelCards(12, false)}
             </div>
           {:else if libraryError}
-            <p class="status error">{t('home.error', { error: libraryError })}</p>
-            <button onclick={openLibrary}>{t('home.retry')}</button>
+            <p class="status error" role="alert">{errText(libraryError)}</p>
+            <button onclick={() => void loadLibraryData({ force: true })}>{t('home.retry')}</button>
           {:else if libraryPlaylists && libraryPlaylists.items.length > 0}
             <div class="section">
               <h3>{t('library.myPlaylists')}</h3>
@@ -5512,8 +6097,19 @@
          live here was visually disconnected from anything the user
          clicked. Error stays as a banner since there's no row state to
          overlay it on. -->
-    {#if playStatus === 'error' && !miniMode}
-      <div class="resolving-bar error">{t('player.error', { error: playError })}</div>
+    {#if playStatus === 'error' && playFailure && !miniMode}
+      <div class="resolving-bar error" role="alert">
+        <span class="err-text">{failureText(playFailure)}</span>
+        <button class="err-btn" onclick={retryPlaybackFailure}>{t('err.retry')}</button>
+        <button class="err-btn ghost" onclick={dismissPlaybackError}>{t('err.dismiss')}</button>
+      </div>
+    {/if}
+    {#if authExpired && !miniMode}
+      <div class="resolving-bar error" role="alert">
+        <span class="err-text">{t('err.authExpired')}</span>
+        <button class="err-btn" onclick={() => navigate({ kind: 'settings' })}>{t('err.reconnect')}</button>
+        <button class="err-btn ghost" onclick={() => (authExpired = null)}>{t('err.dismiss')}</button>
+      </div>
     {/if}
 
     {#if playing}
@@ -5642,7 +6238,7 @@
             </button>
             <button
               class="ctrl"
-              onclick={() => playNext({ fromUserClick: true })}
+              onclick={() => playNext()}
               aria-label={t('player.next')}
               title={t('player.next')}
             >
@@ -5832,6 +6428,8 @@
           ontimeupdate={() => onAudioElementTimeUpdate('a')}
           onstalled={() => onAudioStall('a', 'stalled')}
           onwaiting={() => onAudioStall('a', 'waiting')}
+          onerror={() => onAudioElementError('a')}
+          onplaying={() => onAudioPlaying('a')}
         ></audio>
         <audio
           bind:this={audioElB}
@@ -5845,6 +6443,8 @@
           ontimeupdate={() => onAudioElementTimeUpdate('b')}
           onstalled={() => onAudioStall('b', 'stalled')}
           onwaiting={() => onAudioStall('b', 'waiting')}
+          onerror={() => onAudioElementError('b')}
+          onplaying={() => onAudioPlaying('b')}
         ></audio>
       </div>
       {#if queueOpen && !npVisible && !miniMode}
@@ -5852,6 +6452,19 @@
           {@render upNextList()}
         </div>
       {/if}
+      <!-- Mini mode has no room for the error banner: a dot on the cover
+           retries, its tooltip carries the text. -->
+      {#snippet miniErrorDot()}
+        {#if playStatus === 'error' && playFailure}
+          <button
+            class="mini-err-dot"
+            onclick={retryPlaybackFailure}
+            title={failureText(playFailure)}
+            aria-label={t('err.miniDot')}
+          ></button>
+          <span class="sr-only" role="alert">{failureText(playFailure)}</span>
+        {/if}
+      {/snippet}
       <!-- Mini-player volume control: a mute button whose icon reflects the
            current volume/mute state, with a slider that slides out on hover.
            Reuses the SAME `volume`/`muted` state + handlers as the full bar
@@ -5954,7 +6567,9 @@
               <div
                 class="mini-cover-sm"
                 style:background-image={`url("${thumbnailFor(playing.id, playing.thumbnail)}")`}
-              ></div>
+              >
+                {@render miniErrorDot()}
+              </div>
               <div class="mini-meta">
                 <div class="mini-title" title={playing.title}>{playing.title}</div>
                 <div class="mini-artist" title={playing.artist}>{playing.artist}</div>
@@ -5970,7 +6585,7 @@
                     <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M9 5v14l11-7z"/></svg>
                   {/if}
                 </button>
-                <button class="mini-btn" onclick={() => void playNext({ fromUserClick: true })} title={t('player.next')}>
+                <button class="mini-btn" onclick={() => void playNext()} title={t('player.next')}>
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M6 18l8.5-6L6 6zM16 6h2v12h-2z"/></svg>
                 </button>
                 {@render miniVolume('left')}
@@ -6017,20 +6632,23 @@
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M5 5h6V3H3v8h2zm14 0h-6V3h8v8h-2zM5 19h6v2H3v-8h2zm14 0h-6v2h8v-8h-2z"/></svg>
               </button>
             </div>
-            <button
-              class="mini-cover-lg"
-              onclick={togglePlay}
-              style:background-image={`url("${thumbnailFor(playing.id, playing.thumbnail)}")`}
-              title={isPlaying ? t('player.pause') : t('player.play')}
-            >
-              <span class="mini-cover-overlay" aria-hidden="true">
-                {#if isPlaying}
-                  <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
-                {:else}
-                  <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M9 5v14l11-7z"/></svg>
-                {/if}
-              </span>
-            </button>
+            <div class="mini-cover-lg-wrap">
+              <button
+                class="mini-cover-lg"
+                onclick={togglePlay}
+                style:background-image={`url("${thumbnailFor(playing.id, playing.thumbnail)}")`}
+                title={isPlaying ? t('player.pause') : t('player.play')}
+              >
+                <span class="mini-cover-overlay" aria-hidden="true">
+                  {#if isPlaying}
+                    <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+                  {:else}
+                    <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M9 5v14l11-7z"/></svg>
+                  {/if}
+                </span>
+              </button>
+              {@render miniErrorDot()}
+            </div>
             <div class="mini-meta-square">
               <div class="mini-title" title={playing.title}>{playing.title}</div>
               <div class="mini-artist" title={playing.artist}>{playing.artist}</div>
@@ -6046,7 +6664,7 @@
                   <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M9 5v14l11-7z"/></svg>
                 {/if}
               </button>
-              <button class="mini-btn" onclick={() => void playNext({ fromUserClick: true })} title={t('player.next')}>
+              <button class="mini-btn" onclick={() => void playNext()} title={t('player.next')}>
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 18l8.5-6L6 6zM16 6h2v12h-2z"/></svg>
               </button>
               <button
@@ -6407,6 +7025,7 @@
   }
 
   .mini-cover-sm {
+    position: relative;
     flex: 0 0 auto;
     width: 56px;
     height: 56px;
@@ -6660,6 +7279,12 @@
     gap: 0.2rem;
     padding: 0.25rem 0.4rem 0.2rem;
     flex: 0 0 auto;
+  }
+  /* Positioning parent for the error dot (the cover itself is a button). */
+  .mini-cover-lg-wrap {
+    position: relative;
+    flex: 0 0 auto;
+    align-self: center;
   }
   .mini-cover-lg {
     color: #ffffff;
@@ -9819,6 +10444,43 @@
   .resolving-bar.error {
     color: #ff6b9d;
     background: rgba(255, 60, 120, 0.1);
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+  }
+  .err-text {
+    flex: 1;
+    min-width: 0;
+  }
+  /* Overrides the generic accent-pill button rule. */
+  .resolving-bar .err-btn {
+    flex: 0 0 auto;
+    background: transparent;
+    border: 1px solid currentColor;
+    border-radius: 6px;
+    color: inherit;
+    padding: 0.15rem 0.6rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+  }
+  .resolving-bar .err-btn.ghost {
+    border-color: transparent;
+  }
+  .mini-err-dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 10px;
+    height: 10px;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: #ff6b9d;
+    box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.5);
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+    z-index: 2;
   }
   /* ---- loading skeletons ------------------------------------------------
      Defined last so .skel's background wins over the shapes it borrows

@@ -71,12 +71,10 @@ const RU: Strings = {
   'tracks.artist': 'Исполнитель',
   'tracks.time': 'Время',
   'search.hint': 'Введи название трека, альбома или исполнителя в строке поиска сверху.',
-  'search.error': 'Поиск не получился: {error}',
 
   // Home / Library generic
   'home.loading': 'Загружаю главную…',
   'common.loading': 'Загружаю…',
-  'home.error': 'Не получилось: {error}',
   'home.retry': 'Попробовать ещё раз',
   'home.empty': 'Главная пуста.',
   'home.downloadedSub': 'Играют без интернета',
@@ -105,7 +103,6 @@ const RU: Strings = {
 
   // Player
   'player.resolving': 'Достаю поток…',
-  'player.error': 'Не получилось: {error}',
   'player.prev': 'Предыдущий',
   'player.next': 'Следующий',
   'player.play': 'Играть',
@@ -290,7 +287,6 @@ const RU: Strings = {
   'settings.ytdlp.checking': 'Проверяю новую версию yt-dlp…',
   'settings.ytdlp.updated': 'Обновлён до {version}, новая версия уже в работе.',
   'settings.ytdlp.upToDate': 'Стоит последняя версия.',
-  'settings.ytdlp.error': 'Не получилось проверить: {message}',
   'settings.ytdlp.checkBtn': 'Проверить yt-dlp',
   'settings.ytdlp.checkingBtn': 'Проверяю…',
   'settings.about.title': 'О приложении',
@@ -318,6 +314,34 @@ const RU: Strings = {
   'downloads.summary.ok': 'Скачано {ok} из {total}',
   'downloads.summary.failed': '{n} не удалось скачать',
   'downloads.summary.retry': 'Повторить неудачные',
+  // Errors: '{lead}: {reason}' with the lead per context and the reason per kind
+  'err.compose': '{lead}: {reason}',
+  'err.lead.playback': 'Не получилось включить трек',
+  'err.lead.home': 'Не получилось загрузить главную',
+  'err.lead.library': 'Не получилось загрузить библиотеку',
+  'err.lead.search': 'Поиск не получился',
+  'err.lead.playlist': 'Не получилось открыть плейлист',
+  'err.lead.artist': 'Не получилось открыть страницу артиста',
+  'err.lead.updater': 'Не получилось проверить обновления',
+  'err.lead.download': 'Не получилось скачать',
+  'err.lead.ytdlp': 'Не получилось проверить yt-dlp',
+  'err.lead.skipLimit': 'Несколько треков подряд не включились, воспроизведение остановлено',
+  'err.reason.auth':
+    'YouTube не принял вход. Открой YouTube в браузере, убедись, что ты залогинен, и перезапусти eCoda.',
+  'err.reason.notConnected': 'eCoda не видит вход в YouTube. Переподключи браузер в настройках.',
+  'err.reason.noAudio': 'YouTube не отдал звук. Обычно помогает перезапуск eCoda.',
+  'err.reason.unavailable':
+    'YouTube пишет, что это недоступно: удалено, скрыто или закрыто в твоей стране.',
+  'err.reason.rateLimited': 'YouTube временно ограничил запросы. Подожди пару минут.',
+  'err.reason.offline': 'похоже, пропал интернет. Проверь подключение и попробуй ещё раз.',
+  'err.reason.timeout': 'YouTube долго не отвечает. Попробуй ещё раз через минуту.',
+  'err.reason.unknown': 'что-то пошло не так ({detail}).',
+  'err.retry': 'Ещё раз',
+  'err.dismiss': 'Скрыть',
+  'err.skipped': 'Пропустил «{title}»: {reason}',
+  'err.miniDot': 'Трек не включился. Нажми, чтобы попробовать ещё раз.',
+  'err.authExpired': 'YouTube больше не принимает вход eCoda. Переподключи браузер в настройках.',
+  'err.reconnect': 'Открыть настройки',
   'downloads.summary.dismiss': 'OK'
 }
 
@@ -378,11 +402,9 @@ const EN: Strings = {
   'tracks.artist': 'Artist',
   'tracks.time': 'Time',
   'search.hint': 'Type a track, album or artist into the search field at the top.',
-  'search.error': 'Search failed: {error}',
 
   'home.loading': 'Loading home…',
   'common.loading': 'Loading…',
-  'home.error': 'Failed: {error}',
   'home.retry': 'Try again',
   'home.empty': 'Home is empty.',
   'home.downloadedSub': 'Play without internet',
@@ -407,7 +429,6 @@ const EN: Strings = {
   'playlist.pinTitle.remove': 'Unpin from sidebar',
 
   'player.resolving': 'Fetching stream…',
-  'player.error': 'Playback failed: {error}',
   'player.prev': 'Previous',
   'player.next': 'Next',
   'player.play': 'Play',
@@ -584,7 +605,6 @@ const EN: Strings = {
   'settings.ytdlp.checking': 'Checking for a newer yt-dlp…',
   'settings.ytdlp.updated': 'Updated to {version}, already in use.',
   'settings.ytdlp.upToDate': 'You have the latest version.',
-  'settings.ytdlp.error': 'Check failed: {message}',
   'settings.ytdlp.checkBtn': 'Check yt-dlp',
   'settings.ytdlp.checkingBtn': 'Checking…',
   'settings.about.title': 'About',
@@ -610,6 +630,34 @@ const EN: Strings = {
   'downloads.summary.ok': 'Downloaded {ok} of {total}',
   'downloads.summary.failed': '{n} failed to download',
   'downloads.summary.retry': 'Retry failed',
+  // Errors: '{lead}: {reason}' with the lead per context and the reason per kind
+  'err.compose': '{lead}: {reason}',
+  'err.lead.playback': "Couldn't play the track",
+  'err.lead.home': "Couldn't load Home",
+  'err.lead.library': "Couldn't load your library",
+  'err.lead.search': 'Search failed',
+  'err.lead.playlist': "Couldn't open the playlist",
+  'err.lead.artist': "Couldn't open the artist page",
+  'err.lead.updater': "Couldn't check for updates",
+  'err.lead.download': "Couldn't download",
+  'err.lead.ytdlp': "Couldn't check yt-dlp",
+  'err.lead.skipLimit': 'Several tracks in a row failed to play, so playback stopped',
+  'err.reason.auth':
+    "YouTube didn't accept your sign-in. Open YouTube in your browser, make sure you're signed in, and restart eCoda.",
+  'err.reason.notConnected': "eCoda can't see a YouTube sign-in. Reconnect your browser in Settings.",
+  'err.reason.noAudio': "YouTube didn't return audio. Restarting eCoda usually helps.",
+  'err.reason.unavailable':
+    'YouTube says this is unavailable: removed, private or blocked in your country.',
+  'err.reason.rateLimited': 'YouTube is limiting requests for now. Wait a couple of minutes.',
+  'err.reason.offline': 'looks like the internet is down. Check your connection and try again.',
+  'err.reason.timeout': 'YouTube is taking too long to answer. Try again in a minute.',
+  'err.reason.unknown': 'something went wrong ({detail}).',
+  'err.retry': 'Retry',
+  'err.dismiss': 'Dismiss',
+  'err.skipped': 'Skipped "{title}": {reason}',
+  'err.miniDot': "The track didn't start. Click to try again.",
+  'err.authExpired': "YouTube no longer accepts eCoda's sign-in. Reconnect your browser in Settings.",
+  'err.reconnect': 'Open Settings',
   'downloads.summary.dismiss': 'OK'
 }
 
