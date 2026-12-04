@@ -397,9 +397,23 @@ function refitMainWindow(): void {
   // Only move a window that no longer fits: one left straddling two monitors
   // or partly past an edge on purpose stays where it is.
   const tooBig = normal.width > wa.width || normal.height > wa.height
-  if (!tooBig && isOnScreen(normal)) return
+  if (isOnScreen(normal) && (!tooBig || coveredByDisplays(normal))) return
   const target = isOnScreen(normal) ? clampToWorkArea(normal, wa) : defaultBounds(screen.getPrimaryDisplay().workArea)
   if (!sameRect(target, normal)) mainWindow.setBounds(target, false)
+}
+
+// True when the rect lies fully inside the union of the displays' work
+// areas (displays don't overlap, so summed intersections = covered area).
+// A window stretched across two monitors on purpose counts as fitting.
+function coveredByDisplays(r: Rect): boolean {
+  let covered = 0
+  for (const d of screen.getAllDisplays()) {
+    const wa = d.workArea
+    const w = Math.min(r.x + r.width, wa.x + wa.width) - Math.max(r.x, wa.x)
+    const h = Math.min(r.y + r.height, wa.y + wa.height) - Math.max(r.y, wa.y)
+    if (w > 0 && h > 0) covered += w * h
+  }
+  return covered >= r.width * r.height
 }
 
 // The minimum follows the display the window is on (dragging it to a smaller
@@ -423,7 +437,9 @@ async function createWindow(): Promise<void> {
       : null
   const initial: Rect =
     savedRect && isOnScreen(savedRect)
-      ? clampToWorkArea(savedRect, screen.getDisplayMatching(savedRect).workArea)
+      ? coveredByDisplays(savedRect)
+        ? savedRect
+        : clampToWorkArea(savedRect, screen.getDisplayMatching(savedRect).workArea)
       : defaultBounds(screen.getPrimaryDisplay().workArea)
   const initialMin = minWindowSizeFor(initial)
 
@@ -499,6 +515,7 @@ async function createWindow(): Promise<void> {
   }
   mainWindow.on('unmaximize', refitIfPending)
   mainWindow.on('restore', refitIfPending)
+  mainWindow.on('leave-full-screen', refitIfPending)
   // Renderer warnings and errors go to main.log too: playback recovery
   // (stream errors, re-resolves, skips) is driven from the renderer, and the
   // packaged app has no DevTools to read them from. Level 2 = warning,
@@ -1757,11 +1774,13 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
   console.log(`${tag} refreshing cookies for`, browser)
   const t0 = Date.now()
   try {
-    // A refresh holds reconnectInflight, which every authenticated call waits
-    // on, so it gets the short bound. macOS keeps the long default: a Keychain
-    // prompt for a Chromium browser can appear here too and waits for the user.
+    // An auth-error refresh holds reconnectInflight, which every authenticated
+    // call waits on, so it always gets the short bound. Only the macOS startup
+    // read keeps the long default (a Keychain prompt for a Chromium browser
+    // waits for the user there; startup already sits behind the auth gate).
+    const longBound = reason === 'startup' && process.platform === 'darwin'
     const check = await checkBrowserLogin(arg, () => epoch === authEpoch, {
-      timeoutMs: process.platform === 'darwin' ? undefined : PROFILE_SWITCH_LOGIN_TIMEOUT_MS
+      timeoutMs: longBound ? undefined : PROFILE_SWITCH_LOGIN_TIMEOUT_MS
     })
     if (epoch !== authEpoch) {
       console.warn(`${tag} superseded by connect/disconnect; result dropped`)
@@ -1811,7 +1830,9 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
       // the refresh moved requests to another account index, the views on
       // screen belong to the old account: send 'account' so they reload.
       mainWindow.webContents.send('auth:refreshed', {
-        reason: accountChanged && reason !== 'startup' ? 'account' : reason
+        // Any account change reloads like a switch (drops in-flight playlist
+        // loads made on the old account), startup included.
+        reason: accountChanged ? 'account' : reason
       })
     }
     // Spin up the yt-dlp daemon pool, at launch only. No warmup — it just
