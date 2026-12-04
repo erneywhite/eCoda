@@ -6,6 +6,7 @@ import { CodedError, codeFromUnknown } from './errors'
 import { classifyInnertubeResponse } from './innertube-response'
 import { withAuthRetry } from './session-refresh'
 import { getActiveAuthUser, normalizeAuthUser, storeActiveAuthUser } from './auth-user'
+import { buildPlaybackPingUrl } from './history-logic'
 
 // music.youtube.com for the given account index. ?authuser=N makes the page
 // bootstrap (ytcfg: DATASYNC_ID, SESSION_INDEX) for that account; index 0
@@ -498,4 +499,77 @@ async function attemptInnertube(
 // debug IPC handler.
 export async function browseViaPage(browseId: string): Promise<unknown> {
   return innertubeFetch('/browse', { browseId })
+}
+
+// Sends the playback ping that puts a track into YouTube Music history
+// (history.ts). Runs on the proxy page so the request carries the page's
+// cookies and goes out for the page's account (see buildPlaybackPingUrl for
+// authuser). First try: music.youtube.com, same origin as the page, so the
+// status is readable and X-Goog-AuthUser can be sent. If that host answers
+// 404 or the request cannot be made, the original tracking host
+// (s.youtube.com) gets it in no-cors mode, where the reply is opaque.
+// Resolves with the route used; rejects with a CodedError.
+export async function sendPlaybackPing(baseUrl: string, cpn: string): Promise<'music' | 'original'> {
+  await authReadyGate
+  const win = await getProxyWindow()
+  const authUser = proxyAuthUser.get(win) ?? getActiveAuthUser()
+  const sameOrigin = buildPlaybackPingUrl(baseUrl, cpn, authUser, 'music')
+  const original = buildPlaybackPingUrl(baseUrl, cpn, authUser, 'original')
+  if (!sameOrigin || !original) throw new CodedError('invalid', 'unexpected playback tracking URL')
+  proxyInFlight.set(win, (proxyInFlight.get(win) ?? 0) + 1)
+  let res: { via: 'music' | 'original'; status: number }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const call = win.webContents.executeJavaScript(
+      `(async (sameOrigin, original, authUser, fetchTimeoutMs) => {
+        const isTimeout = (e) => e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+        try {
+          const r = await fetch(sameOrigin, {
+            credentials: 'include',
+            headers: { 'X-Goog-AuthUser': String(authUser) },
+            signal: AbortSignal.timeout(fetchTimeoutMs)
+          });
+          if (r.status !== 404) return { via: 'music', status: r.status };
+        } catch (e) {
+          if (isTimeout(e)) throw e;
+        }
+        await fetch(original, {
+          mode: 'no-cors',
+          credentials: 'include',
+          signal: AbortSignal.timeout(fetchTimeoutMs)
+        });
+        return { via: 'original', status: 0 };
+      })(${JSON.stringify(sameOrigin)}, ${JSON.stringify(original)}, ${authUser}, ${PROXY_FETCH_TIMEOUT_MS})`
+    )
+    // Keep a late rejection of an abandoned call out of the log.
+    call.catch(() => undefined)
+    res = await Promise.race([
+      call,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new CodedError('timeout', 'playback ping: proxy call timed out')),
+          PROXY_CALL_TIMEOUT_MS
+        )
+      })
+    ])
+  } catch (err) {
+    if (err instanceof CodedError) {
+      if (err.code === 'timeout' && win === proxyWindow) retireProxyWindow()
+      throw err
+    }
+    // Messages are not passed on: they could quote the URL.
+    const msg = err instanceof Error ? err.message : String(err)
+    if (msg.includes('TimeoutError') || msg.includes('signal timed out')) {
+      throw new CodedError('timeout', 'playback ping timed out')
+    }
+    if (msg.includes('Failed to fetch')) throw new CodedError('network', 'playback ping: failed to fetch')
+    throw new CodedError(codeFromUnknown(err), 'playback ping failed')
+  } finally {
+    clearTimeout(timer)
+    releaseProxyWindow(win)
+  }
+  if (res.via === 'original' || (res.status >= 200 && res.status < 300)) return res.via
+  if (res.status === 401 || res.status === 403) throw new CodedError('auth', `playback ping: HTTP ${res.status}`)
+  if (res.status === 429) throw new CodedError('rate-limited', 'playback ping: HTTP 429')
+  throw new CodedError('http', `playback ping: HTTP ${res.status}`)
 }

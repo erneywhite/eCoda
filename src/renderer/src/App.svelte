@@ -60,6 +60,7 @@
   import { isDownloadable, pendingDownloads } from './lib/track-filters'
   import { normalizeStartTab, startEntry, type StartTab } from './lib/start-tab'
   import { updateDot, updateView, type UpdateAction } from './lib/update-view'
+  import { beginPlay, createPlayCount, notePlayProgress } from './lib/play-count'
   import {
     accountKey,
     accountView,
@@ -1007,6 +1008,12 @@
     expiresAt: number | null
   } | null>(null)
   let playStatus = $state<PlayStatus>('idle')
+  // «Записывать прослушивания в историю YouTube» (Settings → General).
+  // Main checks it as well; here it only saves IPC calls when off.
+  let reportHistory = $state(true)
+  // Play counting for YouTube Music history (lib/play-count). Plain object,
+  // not reactive: it changes on every timeupdate and nothing renders it.
+  const playCount = createPlayCount()
   // «Продолжать похожими треками» (Settings → General) and the similar
   // tracks fetched for the current list (see "autoplay tail" below).
   let autoContinue = $state(true)
@@ -3151,6 +3158,10 @@
     })
     // Back online after a stall that happened offline: resume where it was.
     const onOnline = (): void => {
+      // Plays counted while offline wait in main's queue.
+      window.api.history.flush().catch(() => {
+        // Main logs failures; the 10-minute timer tries again.
+      })
       if (!recoverWhenOnline || pending) return
       recoverWhenOnline = false
       const el = audioEl
@@ -3340,6 +3351,7 @@
       shuffleMode = await window.api.settings.getShuffleMode()
       repeatMode = await window.api.settings.getRepeatMode()
       autoContinue = await window.api.settings.getAutoContinue()
+      reportHistory = await window.api.settings.getReportHistory()
       crossfadeDuration = await window.api.settings.getCrossfadeDuration()
       volume = await window.api.settings.getVolume()
       if (volume >= MIN_RESTORE_VOLUME) lastAudibleVolume = volume
@@ -4415,6 +4427,9 @@
       if (cursor?.tail) cursor = { key: rowKeyOf(track), index: 0, tail: true }
     }
     markPlayed(track, cursor, origin, liveList)
+    // A new play for history counting. On a crossfade this element is the
+    // incoming one and is already the active one, so it counts from here.
+    beginPlay(playCount, track.id)
     playing = {
       id: track.id,
       // Prefer the title we already have from InnerTube (full UTF-8 via
@@ -4707,6 +4722,8 @@
     if (playing.streamUrl && audioEl && audioEl.currentTime > 3) {
       audioEl.currentTime = 0
       currentTime = 0
+      // A replay from the start: counts for history again.
+      beginPlay(playCount, playing.id)
       return
     }
     const list = playing.sourceList
@@ -4934,6 +4951,20 @@
     })()
   }
 
+  // A counted play goes to main, which sends or queues it. Failures are
+  // main's business (logged there), never the player's.
+  function reportPlayToHistory(videoId: string): void {
+    if (!reportHistory) return
+    window.api.history.report(videoId).catch((e) => {
+      console.warn('[history] report failed:', e)
+    })
+  }
+
+  async function changeReportHistory(on: boolean): Promise<void> {
+    reportHistory = on
+    await window.api.settings.setReportHistory(on)
+  }
+
   async function changeAutoContinue(on: boolean): Promise<void> {
     autoContinue = on
     if (on) {
@@ -4954,6 +4985,8 @@
     if (repeatMode === 'one' && audioEl) {
       try {
         audioEl.currentTime = 0
+        // Each loop is a new play for history.
+        beginPlay(playCount, playing?.id ?? null)
         safePlay(audioEl)
         return
       } catch {
@@ -5017,6 +5050,8 @@
       if (d > 0 && d < 2 && !a.paused) confirmProgress += d
     }
     lastProgressTime = t0
+    const counted = notePlayProgress(playCount, t0, a.paused, a.duration)
+    if (counted) reportPlayToHistory(counted)
     // Confirmed playback: the failure bookkeeping starts over.
     if (committedGen !== confirmedForGen && confirmProgress >= CONFIRM_PLAY_SECONDS) {
       confirmedForGen = committedGen
@@ -6939,6 +6974,14 @@
                     () => void changeAutoContinue(!autoContinue)
                   )}
                 {/snippet}
+                {#snippet reportHistoryCtl()}
+                  {@render switchBtn(
+                    reportHistory,
+                    t('settings.reportHistory.title'),
+                    false,
+                    () => void changeReportHistory(!reportHistory)
+                  )}
+                {/snippet}
                 {#snippet autoUpdateCtl()}
                   {@render switchBtn(
                     updateState?.autoUpdate ?? true,
@@ -6955,6 +6998,11 @@
                     t('settings.autoContinue.title'),
                     t('settings.autoContinue.hint'),
                     autoContinueCtl
+                  )}
+                  {@render setRow(
+                    t('settings.reportHistory.title'),
+                    t('settings.reportHistory.hint'),
+                    reportHistoryCtl
                   )}
                 </section>
                 <h4 class="set-group-label">{t('settings.group.updates')}</h4>

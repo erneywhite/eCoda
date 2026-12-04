@@ -433,6 +433,10 @@ export interface EcodaApi {
     setDefaultTab: (tab: DefaultTab) => Promise<void>
     getAutoContinue: () => Promise<boolean>
     setAutoContinue: (on: boolean) => Promise<void>
+    // «Записывать прослушивания в историю YouTube». Missing = on. Turning it
+    // off also drops the plays waiting to be sent.
+    getReportHistory: () => Promise<boolean>
+    setReportHistory: (on: boolean) => Promise<void>
     getPinned: () => Promise<PinnedPlaylist[]>
     togglePin: (item: PinnedPlaylist) => Promise<boolean>
     updatePinSnapshot: (item: PinnedPlaylist) => Promise<void>
@@ -475,8 +479,16 @@ export interface EcodaApi {
     setPosition: (trackId: string, time: number) => Promise<void>
     clear: () => Promise<void>
   }
+  history: {
+    // A counted play. Main checks the setting and the connection, sends it
+    // or queues it; resolves either way (rejects only for a bad id).
+    report: (videoId: string) => Promise<void>
+    flush: () => Promise<void>
+  }
+  // Dev builds only: the handlers are not registered in the packaged app.
   debug: {
     harvestTokens: () => Promise<unknown>
+    historyTop: () => Promise<{ ok: true; ids: string[] } | { ok: false; error: string }>
     browseViaPage: (browseId: string) => Promise<unknown>
     saveBrowse: (browseId: string) => Promise<{ ok: true; file: string } | { ok: false; error: string }>
   }

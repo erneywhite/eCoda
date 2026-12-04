@@ -45,6 +45,8 @@ import {
   setDefaultTab,
   getAutoContinue,
   setAutoContinue,
+  getReportHistory,
+  setReportHistory,
   getPinnedPlaylists,
   togglePinnedPlaylist,
   updatePinSnapshot,
@@ -141,6 +143,8 @@ import {
 } from './downloads'
 import { importCookiesToMusicSession, clearMusicSessionCookies, MUSIC_PARTITION } from './library-session'
 import { harvestTokens, resetHarvest, browseViaPage, innertubeFetch, setAuthReadyGate } from './token-harvest'
+import { clearHistoryQueue, flushHistoryQueue, reportPlay, startHistoryScheduler } from './history'
+import { historyTopIds } from './history-logic'
 import {
   clearAccountsForProfileSwitch,
   getAccountState,
@@ -868,6 +872,9 @@ app.whenReady().then(async () => {
     // The resume-banner points at a track the user can no longer resolve
     // without auth. Drop it so we don't surface a dead link next launch.
     await clearLastSession()
+    // Plays still waiting belong to the account being disconnected; a later
+    // Connect may bring another one.
+    await clearHistoryQueue().catch((err) => console.warn('[auth:disconnect] history queue reset failed:', err))
     await clearMusicSessionCookies()
     // Without this the old account comes back: the proxy window and
     // youtubei.js re-import whatever the cookies file still holds.
@@ -1014,6 +1021,17 @@ app.whenReady().then(async () => {
     ipcMain.handle('debug:harvest-tokens', async () => {
       const t = await harvestTokens()
       return t
+    })
+    // Diagnostic — the first 5 video ids of YouTube Music history (the
+    // active account's), to check that history:report landed. From the dev
+    // console: await window.api.debug.historyTop()
+    ipcMain.handle('debug:historyTop', async () => {
+      try {
+        const data = await innertubeFetch('/browse', { browseId: 'FEmusic_history' }, { requireAuth: true })
+        return { ok: true, ids: historyTopIds(data, 5) }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
     })
     // Diagnostic — dumps a /browse response to userData/debug-<id>.json so
     // we can inspect the raw shape next time YouTube changes the schema.
@@ -1264,6 +1282,17 @@ app.whenReady().then(async () => {
   ipcMain.handle('settings:setDefaultTab', (_event, tab: unknown) => setDefaultTab(tab))
   ipcMain.handle('settings:getAutoContinue', () => getAutoContinue())
   ipcMain.handle('settings:setAutoContinue', (_event, on: unknown) => setAutoContinue(on))
+  ipcMain.handle('settings:getReportHistory', () => getReportHistory())
+  ipcMain.handle('settings:setReportHistory', async (_event, on: unknown) => {
+    await setReportHistory(on)
+    // Off means nothing more is sent, including plays still waiting.
+    if (!(await getReportHistory())) await clearHistoryQueue()
+  })
+  // A counted play (the renderer decides when a track counts). Never
+  // rejects for a failed report: main queues or drops it itself.
+  ipcMain.handle('history:report', (_event, videoId: unknown) => reportPlay(videoId))
+  // The renderer saw the network come back.
+  ipcMain.handle('history:flush', () => flushHistoryQueue('online'))
   ipcMain.handle('settings:getPinned', () => getPinnedPlaylists())
   ipcMain.handle('settings:togglePin', (_event, item: PinnedPlaylist) =>
     togglePinnedPlaylist(item)
@@ -1454,6 +1483,13 @@ app.whenReady().then(async () => {
       new Promise<void>((resolve) => setTimeout(resolve, 15000))
     ]).then(() => undefined)
   )
+  // Plays queued in an earlier run go out once the account is resolved
+  // (silentReconnect ends after account discovery), then every 10 minutes.
+  void reconnect
+    .catch(() => undefined)
+    .then(() => flushHistoryQueue('startup'))
+    .catch((err) => console.warn('[history] startup flush failed:', err))
+  startHistoryScheduler()
 })
 
 // Rethrows any metadata failure as a CodedError, so the renderer finds an

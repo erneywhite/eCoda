@@ -205,6 +205,8 @@ const api = {
       ipcRenderer.invoke('settings:setDefaultTab', tab),
     getAutoContinue: () => ipcRenderer.invoke('settings:getAutoContinue'),
     setAutoContinue: (on: boolean) => ipcRenderer.invoke('settings:setAutoContinue', on),
+    getReportHistory: () => ipcRenderer.invoke('settings:getReportHistory'),
+    setReportHistory: (on: boolean) => ipcRenderer.invoke('settings:setReportHistory', on),
     getPinned: () => ipcRenderer.invoke('settings:getPinned'),
     togglePin: (item: { id: string; title: string; thumbnail: string }) =>
       ipcRenderer.invoke('settings:togglePin', item),
@@ -263,8 +265,17 @@ const api = {
       ipcRenderer.invoke('session:setPosition', trackId, time),
     clear: () => ipcRenderer.invoke('session:clear')
   },
+  // YouTube Music history: a counted play, and a flush of the plays that
+  // waited for the network.
+  history: {
+    report: (videoId: string) => ipcRenderer.invoke('history:report', videoId),
+    flush: () => ipcRenderer.invoke('history:flush')
+  },
+  // Handlers exist only in dev builds (main registers debug:* when
+  // !app.isPackaged); in the packaged app these calls reject.
   debug: {
     harvestTokens: () => ipcRenderer.invoke('debug:harvest-tokens'),
+    historyTop: () => ipcRenderer.invoke('debug:historyTop'),
     browseViaPage: (browseId: string) => ipcRenderer.invoke('debug:browse-via-page', browseId),
     saveBrowse: (browseId: string) => ipcRenderer.invoke('debug:save-browse', browseId)
   }

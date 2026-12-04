@@ -38,6 +38,9 @@ const RU: Strings = {
   'settings.autoContinue.title': 'Продолжать похожими треками',
   'settings.autoContinue.hint':
     'Когда список закончится, дальше заиграют похожие треки из YouTube Music. С повтором не включается.',
+  'settings.reportHistory.title': 'Записывать прослушивания в историю YouTube',
+  'settings.reportHistory.hint':
+    'Треки, которые ты слушаешь в eCoda, попадают в историю YouTube Music и учитываются в рекомендациях.',
   'player.queue': 'Очередь',
   'downloaded.title': 'Скачанные',
   'downloaded.subtitle': 'Играют без интернета',
@@ -486,6 +489,9 @@ const EN: Strings = {
   'settings.autoContinue.title': 'Continue with similar tracks',
   'settings.autoContinue.hint':
     'When a list ends, similar tracks from YouTube Music keep playing. Not used while repeat is on.',
+  'settings.reportHistory.title': 'Add plays to YouTube history',
+  'settings.reportHistory.hint':
+    'Tracks you play in eCoda show up in your YouTube Music history and count towards recommendations.',
   'player.queue': 'Queue',
   'downloaded.title': 'Downloaded',
   'downloaded.subtitle': 'Play without internet',

@@ -19,7 +19,9 @@ import {
 import {
   normalizeAutoContinue,
   normalizeDefaultTab,
-  readAutoContinue
+  normalizeReportHistory,
+  readAutoContinue,
+  readReportHistory
 } from '../src/main/settings-logic.ts'
 
 // compareVersions
@@ -210,6 +212,19 @@ assert.equal(normalizeAutoContinue('yes'), false)
 assert.equal(normalizeAutoContinue(1), false)
 assert.equal(normalizeAutoContinue(undefined), false)
 assert.equal(readAutoContinue(normalizeAutoContinue(false)), false)
+
+// reportHistory: same rules, a config from before 1.11 reads as on.
+assert.equal(readReportHistory(undefined), true)
+assert.equal(readReportHistory(null), true)
+assert.equal(readReportHistory(true), true)
+assert.equal(readReportHistory(false), false)
+assert.equal(readReportHistory({}.reportHistory), true)
+assert.equal(normalizeReportHistory(true), true)
+assert.equal(normalizeReportHistory('true'), false)
+assert.equal(normalizeReportHistory(1), false)
+assert.equal(normalizeReportHistory(undefined), false)
+assert.equal(readReportHistory(normalizeReportHistory(false)), false)
+assert.equal(readReportHistory(normalizeReportHistory(true)), true)
 
 console.log('test-update-logic: all passed')
 

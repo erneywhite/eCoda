@@ -8,7 +8,9 @@ import { join } from 'node:path'
 import {
   normalizeAutoContinue,
   normalizeDefaultTab,
+  normalizeReportHistory,
   readAutoContinue,
+  readReportHistory,
   type DefaultTab
 } from './settings-logic'
 import { addAnnounced } from './update-logic'
@@ -504,6 +506,9 @@ interface Config {
   // «Продолжать похожими треками»: when the list ends, play similar
   // tracks. Missing = true.
   autoContinue?: boolean
+  // «Записывать прослушивания в историю YouTube»: report counted plays to
+  // YouTube Music history. Missing = true.
+  reportHistory?: boolean
   // Version whose install failed once; never installed automatically again.
   updateFailedVersion?: string
   // Recommended versions already announced by a notification, newest first.
@@ -679,6 +684,15 @@ export async function getAutoContinue(): Promise<boolean> {
 
 export async function setAutoContinue(on: unknown): Promise<void> {
   await writeConfig({ ...(await readConfig()), autoContinue: normalizeAutoContinue(on) })
+}
+
+// Plays reported to YouTube Music history. On unless turned off.
+export async function getReportHistory(): Promise<boolean> {
+  return readReportHistory((await readConfig()).reportHistory)
+}
+
+export async function setReportHistory(on: unknown): Promise<void> {
+  await writeConfig({ ...(await readConfig()), reportHistory: normalizeReportHistory(on) })
 }
 
 // App auto-update: download in the background and install on quit.
