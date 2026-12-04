@@ -12,6 +12,7 @@ export type ErrorContext =
   | 'updater'
   | 'download'
   | 'ytdlp'
+  | 'account'
 
 export type ErrorKind =
   | 'auth'
@@ -39,7 +40,8 @@ export const ERROR_CONTEXTS: readonly ErrorContext[] = [
   'artist',
   'updater',
   'download',
-  'ytdlp'
+  'ytdlp',
+  'account'
 ]
 
 export const ERROR_KINDS: readonly ErrorKind[] = [

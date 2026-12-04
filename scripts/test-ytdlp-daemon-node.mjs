@@ -60,6 +60,26 @@ try {
     d.stop()
   }
 
+  // account: the startup banner reports the patch state; the account index
+  // travels with each request (default 0).
+  {
+    const hellos = []
+    const d = new YtdlpDaemon(process.execPath, fixture, () => 'account', process.env, {
+      onHello: (ok) => hellos.push(ok)
+    })
+    const r0 = await d.resolve('abc', 'firefox', 'deno')
+    assert.equal(r0.title, 't-abc-a0')
+    const r2 = await d.resolve('abc', 'firefox', 'deno', 2)
+    assert.equal(r2.title, 't-abc-a2')
+    assert.deepEqual(hellos, [true])
+    d.stop()
+
+    const pool = new YtdlpDaemonPool(1, () => new YtdlpDaemon(process.execPath, fixture, () => 'account', process.env))
+    const p3 = await pool.resolve('xyz', 'firefox', 'deno', 3)
+    assert.equal(p3.title, 't-xyz-a3')
+    pool.stop()
+  }
+
   // fail: ok:false is an extraction error, not a transport one.
   {
     const { d } = make('fail')

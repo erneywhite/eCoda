@@ -5,6 +5,27 @@ import { getLocale } from './auth'
 import { CodedError, codeFromUnknown } from './errors'
 import { classifyInnertubeResponse } from './innertube-response'
 import { withAuthRetry } from './session-refresh'
+import { getActiveAuthUser, normalizeAuthUser, storeActiveAuthUser } from './auth-user'
+
+// music.youtube.com for the given account index. ?authuser=N makes the page
+// bootstrap (ytcfg: DATASYNC_ID, SESSION_INDEX) for that account; index 0
+// keeps the plain URL.
+function musicUrl(authUser: number): string {
+  return authUser > 0 ? `https://music.youtube.com/?authuser=${authUser}` : 'https://music.youtube.com/'
+}
+
+// Switches every later YouTube request to another account index. Harvested
+// tokens and the proxy page belong to the old index, so both are dropped
+// (calls already running on the old page finish first, see
+// retireProxyWindow). Returns true when the index actually changed.
+export function setActiveAuthUser(n: number): boolean {
+  if (!storeActiveAuthUser(n)) return false
+  cache = null
+  // Later callers must not join a harvest running for the old index.
+  inflight = null
+  retireProxyWindow()
+  return true
+}
 
 // In-page client config that the real YT Music web app uses for every
 // InnerTube call. Once we have these we can mint our own InnerTube
@@ -45,10 +66,12 @@ export async function harvestTokens(): Promise<HarvestedTokens | null> {
   await authReadyGate
   if (cache && Date.now() - cache.at < TTL_MS) return cache.tokens
   if (inflight) return inflight
+  const authUser = getActiveAuthUser()
   inflight = doHarvest()
   try {
     const r = await inflight
-    if (r) cache = { tokens: r, at: Date.now() }
+    // Tokens harvested for an index that is no longer active are not kept.
+    if (r && authUser === getActiveAuthUser()) cache = { tokens: r, at: Date.now() }
     return r
   } finally {
     inflight = null
@@ -77,7 +100,7 @@ async function doHarvest(): Promise<HarvestedTokens | null> {
     const t0 = Date.now()
     // Use a small page that still bootstraps ytcfg — the explore page
     // loads faster than the heavy "Home" feed.
-    await win.loadURL('https://music.youtube.com/', { userAgent: undefined })
+    await win.loadURL(musicUrl(getActiveAuthUser()), { userAgent: undefined })
 
     // ytcfg is populated synchronously by an inline <script> in the
     // initial HTML, so by did-finish-load it's there. Read it.
@@ -165,6 +188,9 @@ async function getProxyWindow(): Promise<BrowserWindow> {
   if (proxyWindow && !proxyWindow.isDestroyed()) return proxyWindow
   if (proxyReady) return proxyReady
   const gen = proxyGen
+  // An index change retires the proxy (bumping proxyGen), so a page loaded
+  // for the old index is never adopted.
+  const authUser = getActiveAuthUser()
   const ready = (async () => {
     await importCookiesToMusicSession().catch(() => undefined)
     const win = new BrowserWindow({
@@ -179,7 +205,7 @@ async function getProxyWindow(): Promise<BrowserWindow> {
     })
     lockToYouTube(win)
     try {
-      await win.loadURL('https://music.youtube.com/')
+      await win.loadURL(musicUrl(authUser))
     } catch (err) {
       win.destroy()
       // Same generation: proxyReady is still this attempt, drop it so the
@@ -246,6 +272,12 @@ export interface InnertubeFetchOptions {
   // The call only makes sense for a logged-in session (library, likes,
   // playlist edits): a response flagged logged_in=0 counts as an auth error.
   requireAuth?: boolean
+  // Account discovery only: send X-Goog-AuthUser for this index instead of
+  // the active one. Such calls skip the launch auth gate and the
+  // refresh-and-retry on auth errors: discovery itself runs inside the
+  // reconnect that the gate and the refresh wait on, and probing an index
+  // must never trigger a session refresh.
+  authUser?: number
 }
 
 // Page-side error: the proxy loaded something without a usable ytcfg (a
@@ -269,26 +301,30 @@ export async function innertubeFetch(
   body: object,
   opts: InnertubeFetchOptions = {}
 ): Promise<unknown> {
+  const requireAuth = opts.requireAuth === true
+  if (opts.authUser !== undefined) {
+    return fetchWithProxyRecovery(endpoint, body, requireAuth, normalizeAuthUser(opts.authUser))
+  }
   // Hold authenticated calls until the launch-time cookie refresh lands —
   // see setAuthReadyGate above. Resolved (or timed out) within seconds.
   await authReadyGate
-  const requireAuth = opts.requireAuth === true
-  return withAuthRetry(() => fetchWithProxyRecovery(endpoint, body, requireAuth))
+  return withAuthRetry(() => fetchWithProxyRecovery(endpoint, body, requireAuth, null))
 }
 
 async function fetchWithProxyRecovery(
   endpoint: string,
   body: object,
-  requireAuth: boolean
+  requireAuth: boolean,
+  authUserOverride: number | null
 ): Promise<unknown> {
   try {
-    return await attemptInnertube(endpoint, body, requireAuth)
+    return await attemptInnertube(endpoint, body, requireAuth, authUserOverride)
   } catch (err) {
     if (!(err instanceof BrokenProxyError)) throw err
     console.warn(`[innertube] ${endpoint}: proxy page has no usable ytcfg, rebuilding it`)
     retireProxyWindow()
     try {
-      return await attemptInnertube(endpoint, body, requireAuth)
+      return await attemptInnertube(endpoint, body, requireAuth, authUserOverride)
     } catch (err2) {
       if (err2 instanceof BrokenProxyError) {
         throw new CodedError('auth', 'proxy-not-logged-in')
@@ -301,10 +337,14 @@ async function fetchWithProxyRecovery(
 async function attemptInnertube(
   endpoint: string,
   body: object,
-  requireAuth: boolean
+  requireAuth: boolean,
+  authUserOverride: number | null
 ): Promise<unknown> {
   let res: { status: number; text: string }
   const win = await getProxyWindow()
+  // Read after the window: the page was loaded for the active index, and the
+  // header must name the same account as the page's ytcfg.
+  const authUser = authUserOverride ?? getActiveAuthUser()
   proxyInFlight.set(win, (proxyInFlight.get(win) ?? 0) + 1)
   try {
     const bodyJson = JSON.stringify(body)
@@ -318,7 +358,7 @@ async function attemptInnertube(
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const call = win.webContents.executeJavaScript(
-        `(async (endpoint, bodyJson, localeJson, fetchTimeoutMs) => {
+        `(async (endpoint, bodyJson, localeJson, fetchTimeoutMs, authUser) => {
           const cfg = (window).ytcfg.data_;
           const ctx = cfg.INNERTUBE_CONTEXT;
           const visitorData = cfg.VISITOR_DATA || (ctx.client && ctx.client.visitorData);
@@ -359,7 +399,7 @@ async function attemptInnertube(
               'content-type': 'application/json',
               'Authorization': auth,
               'X-Origin': origin,
-              'X-Goog-AuthUser': '0',
+              'X-Goog-AuthUser': String(authUser),
               'X-Goog-Visitor-Id': visitorData || '',
               'X-YouTube-Client-Name': String(clientName),
               'X-YouTube-Client-Version': String(clientVersion || '')
@@ -368,7 +408,7 @@ async function attemptInnertube(
             signal: AbortSignal.timeout(fetchTimeoutMs)
           });
           return { status: r.status, text: await r.text() };
-        })(${JSON.stringify(endpoint)}, ${JSON.stringify(bodyJson)}, ${JSON.stringify(localeJson)}, ${PROXY_FETCH_TIMEOUT_MS})`
+        })(${JSON.stringify(endpoint)}, ${JSON.stringify(bodyJson)}, ${JSON.stringify(localeJson)}, ${PROXY_FETCH_TIMEOUT_MS}, ${authUser})`
       )
       // A stalled page (half-open connection after sleep, frozen renderer)
       // must not hold the call, and with it this window, forever.

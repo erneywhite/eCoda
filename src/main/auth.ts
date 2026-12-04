@@ -442,8 +442,20 @@ export interface EqualizerState {
   gains: number[]
 }
 
+// The YouTube account picked in Settings → Account, keyed by channel id: the
+// browser's account index (X-Goog-AuthUser) changes whenever the user signs
+// in or out there, so it is re-resolved on every reconnect. `lastIndex` is
+// only a hint for the first page load at launch; discovery always checks it.
+export interface SelectedAccount {
+  channelId: string
+  name: string
+  handle: string | null
+  lastIndex?: number
+}
+
 interface Config {
   browser?: string
+  selectedAccount?: SelectedAccount
   // Raw stored value; read through normalizeDefaultTab ('search' from
   // older versions becomes 'home').
   defaultTab?: string
@@ -539,8 +551,43 @@ export async function setBrowser(id: string): Promise<void> {
 }
 
 export async function disconnect(): Promise<void> {
-  const config = await readConfig()
+  const config = { ...(await readConfig()) }
   delete config.browser
+  delete config.selectedAccount
+  await writeConfig(config)
+}
+
+const CHANNEL_ID_RE = /^UC[\w-]{20,30}$/
+
+function normalizeSelectedAccount(raw: unknown): SelectedAccount | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  if (typeof r.channelId !== 'string' || !CHANNEL_ID_RE.test(r.channelId)) return null
+  const out: SelectedAccount = {
+    channelId: r.channelId,
+    name: typeof r.name === 'string' ? r.name : '',
+    handle: typeof r.handle === 'string' ? r.handle : null
+  }
+  if (typeof r.lastIndex === 'number' && Number.isInteger(r.lastIndex) && r.lastIndex >= 0 && r.lastIndex < 100) {
+    out.lastIndex = r.lastIndex
+  }
+  return out
+}
+
+export async function getSelectedAccount(): Promise<SelectedAccount | null> {
+  return normalizeSelectedAccount((await readConfig()).selectedAccount)
+}
+
+export async function setSelectedAccount(a: SelectedAccount): Promise<void> {
+  const v = normalizeSelectedAccount(a)
+  if (!v) throw new Error('invalid account')
+  await writeConfig({ ...(await readConfig()), selectedAccount: v })
+}
+
+export async function clearSelectedAccount(): Promise<void> {
+  const config = { ...(await readConfig()) }
+  if (!('selectedAccount' in config)) return
+  delete config.selectedAccount
   await writeConfig(config)
 }
 

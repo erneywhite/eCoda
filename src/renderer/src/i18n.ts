@@ -191,8 +191,30 @@ const RU: Strings = {
   'settings.section.about': 'О программе',
   'settings.account.connected': 'Подключён {browser}',
   'settings.account.hint':
-    'eCoda берёт твою сессию YouTube из этого браузера. Сменишь там аккаунт, переподключи здесь.',
+    'eCoda берёт твою сессию YouTube из этого браузера. Если войдёшь там в другой аккаунт, нажми «Обновить список».',
   'settings.account.disconnect': 'Отключить',
+  'settings.account.via': 'Вход через {browser}',
+  'settings.account.refresh': 'Обновить список',
+  'settings.account.refreshing': 'Ищу аккаунты…',
+  'settings.account.retry': 'Повторить',
+  'settings.account.others': 'Другие аккаунты в браузере',
+  'settings.account.empty':
+    'В {browser} не нашлось аккаунта YouTube. Войди в него в браузере и нажми «Обновить список».',
+  'account.premium': 'Premium',
+  'account.noPremium': 'Без Premium',
+  'account.missing':
+    'Аккаунт {name} не найден в браузере. Войди в него в {browser} или выбери другой.',
+  'account.needsChoice': 'В браузере несколько аккаунтов. Выбери, какой слушать в eCoda.',
+  'account.audioFallback':
+    'Звук идёт через основной аккаунт браузера: переключить на выбранный не получилось. Плейлисты и лайки берутся из выбранного.',
+  'account.switching': 'Переключаю…',
+  'account.selectFailed': 'Не получилось переключить аккаунт',
+  'account.chooser.title': 'Какой аккаунт использовать?',
+  'account.chooser.body':
+    'В {browser} открыто несколько аккаунтов Google. Музыка, плейлисты и лайки будут из того, который выберешь. Поменять можно потом в настройках, в разделе «Аккаунт».',
+  'account.chooser.missingBody':
+    'Аккаунт {name} не найден в {browser}, пока работает основной аккаунт браузера. Выбери другой или войди в {name} в браузере.',
+  'account.chooser.later': 'Позже',
   'settings.lang.title': 'Язык',
   'settings.lang.hint': 'Интерфейс и тексты ошибок. Плейлисты с YouTube приходят на языке YouTube.',
   'settings.startTab.title': 'Вкладка при запуске',
@@ -347,6 +369,7 @@ const RU: Strings = {
   'err.lead.updater': 'Не получилось проверить обновления',
   'err.lead.download': 'Не получилось скачать',
   'err.lead.ytdlp': 'Не получилось проверить yt-dlp',
+  'err.lead.account': 'Не получилось найти аккаунты в браузере',
   'err.lead.skipLimit': 'Несколько треков подряд не включились, воспроизведение остановлено',
   'err.reason.auth':
     'YouTube не принял вход. Открой YouTube в браузере, убедись, что ты залогинен, и перезапусти eCoda.',
@@ -530,8 +553,30 @@ const EN: Strings = {
   'settings.section.about': 'About',
   'settings.account.connected': 'Connected: {browser}',
   'settings.account.hint':
-    'eCoda reads your YouTube session from this browser. If you switch accounts there, reconnect here.',
+    'eCoda reads your YouTube session from this browser. If you sign in to another account there, press "Refresh list".',
   'settings.account.disconnect': 'Disconnect',
+  'settings.account.via': 'Signed in through {browser}',
+  'settings.account.refresh': 'Refresh list',
+  'settings.account.refreshing': 'Looking for accounts…',
+  'settings.account.retry': 'Try again',
+  'settings.account.others': 'Other accounts in the browser',
+  'settings.account.empty':
+    'No YouTube account found in {browser}. Sign in there, then press "Refresh list".',
+  'account.premium': 'Premium',
+  'account.noPremium': 'No Premium',
+  'account.missing':
+    'Account {name} was not found in the browser. Sign in to it in {browser} or pick another one.',
+  'account.needsChoice': 'The browser has several accounts. Pick the one eCoda should use.',
+  'account.audioFallback':
+    "Audio comes through the browser's main account: switching it to the selected one failed. Playlists and likes come from the selected account.",
+  'account.switching': 'Switching…',
+  'account.selectFailed': "Couldn't switch the account",
+  'account.chooser.title': 'Which account should eCoda use?',
+  'account.chooser.body':
+    '{browser} is signed in to several Google accounts. Music, playlists and likes will come from the one you pick. You can change it later in Settings → Account.',
+  'account.chooser.missingBody':
+    "Account {name} was not found in {browser}, so the browser's main account is used for now. Pick another one or sign in to {name} in the browser.",
+  'account.chooser.later': 'Later',
   'settings.lang.title': 'Language',
   'settings.lang.hint': 'Interface and error messages. YouTube lists use YouTube’s language.',
   'settings.startTab.title': 'Start tab',
@@ -685,6 +730,7 @@ const EN: Strings = {
   'err.lead.updater': "Couldn't check for updates",
   'err.lead.download': "Couldn't download",
   'err.lead.ytdlp': "Couldn't check yt-dlp",
+  'err.lead.account': "Couldn't list the browser's accounts",
   'err.lead.skipLimit': 'Several tracks in a row failed to play, so playback stopped',
   'err.reason.auth':
     "YouTube didn't accept your sign-in. Open YouTube in your browser, make sure you're signed in, and restart eCoda.",

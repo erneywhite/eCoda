@@ -119,6 +119,15 @@ import {
 import { importCookiesToMusicSession, clearMusicSessionCookies, MUSIC_PARTITION } from './library-session'
 import { harvestTokens, resetHarvest, browseViaPage, innertubeFetch, setAuthReadyGate } from './token-harvest'
 import {
+  getAccountState,
+  onAccountState,
+  primeAccountIndex,
+  refreshAccounts,
+  resolveActiveAccount,
+  selectAccount,
+  type AccountReason
+} from './accounts'
+import {
   checkForUpdates,
   installUpdate,
   getUpdateState,
@@ -673,6 +682,10 @@ app.whenReady().then(async () => {
       // youtubei.js to pick them up on the next request.
       resetInnertube()
       resetHarvest()
+      // Find the browser's accounts and point requests at the selected one
+      // before the renderer starts loading the library.
+      await resolveAccountBounded('connect', () => myEpoch === authEpoch)
+      if (myEpoch !== authEpoch) return false
       // Push the same cookies into the persist:music partition so the
       // Library tab's <webview> sees a live YT Music session, then prime
       // the token harvest in the background so Phase B paths are warm.
@@ -692,6 +705,10 @@ app.whenReady().then(async () => {
     // anyway), but never let Disconnect hang on a slow browser read.
     await waitForReconnect()
     await disconnect()
+    // Back to index 0, selection cleared, renderer told 'not-connected'.
+    await resolveActiveAccount('disconnect').catch((err) =>
+      console.warn('[auth:disconnect] account reset failed:', err)
+    )
     // No session, so nothing is "expired" any more: no stale banner.
     markSessionHealthy()
     resetInnertube()
@@ -705,6 +722,21 @@ app.whenReady().then(async () => {
     // youtubei.js re-import whatever the cookies file still holds.
     deleteCookieFile(getCookiesFilePath())
     return true
+  })
+  // Account picker (Settings → Account and the chooser dialog).
+  ipcMain.handle('account:getState', () => getAccountState())
+  ipcMain.handle('account:select', async (_event, channelId: unknown) => {
+    const r = await selectAccount(channelId)
+    if (r.changed) notifyAccountSwitch()
+    return r.ok ? { ok: true } : { ok: false, error: r.error }
+  })
+  ipcMain.handle('account:refresh', async () => {
+    const r = await refreshAccounts()
+    if (r.changed) notifyAccountSwitch()
+    return r.state
+  })
+  onAccountState((s) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('account:state', s)
   })
   ipcMain.handle('auth:open-youtube', () => {
     shell.openExternal('https://www.youtube.com/')
@@ -1249,7 +1281,47 @@ function parseResolveOptions(raw: unknown): ResolveOptions {
 // Launch-time refresh. Failures stay silent here (no auth:expired): a
 // browser cookie DB locked at launch is not proof of a logout.
 async function silentReconnect(): Promise<void> {
-  await reconnectSession('startup')
+  const epoch = authEpoch
+  // Before any page loads: start on the selected account's last index.
+  await primeAccountIndex()
+  const outcome = await reconnectSession('startup')
+  // On success the reconnect already resolved the account. Otherwise the
+  // app keeps running on the cookies it has, so the index must still be
+  // checked: a wrong one would silently show another account's library.
+  if (outcome !== 'ok') await resolveAccountBounded('startup', () => epoch === authEpoch)
+}
+
+// The active account index changed outside a reconnect (account picked in
+// Settings, or a slow discovery that finished late): the renderer drops its
+// auth-bound caches and reloads, as after any session refresh.
+function notifyAccountSwitch(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('auth:refreshed', { reason: 'account' })
+  }
+}
+
+// Account discovery normally takes well under a second once the proxy page
+// is up; past this the caller moves on and a late index change is announced
+// through notifyAccountSwitch instead.
+const ACCOUNT_WAIT_MS = 10_000
+
+async function resolveAccountBounded(reason: AccountReason, isCurrent: () => boolean): Promise<void> {
+  let settled = false
+  const run = resolveActiveAccount(reason, isCurrent).then(
+    (changed) => {
+      if (changed && settled) notifyAccountSwitch()
+    },
+    (err) => console.warn(`[accounts] ${reason}: resolve failed:`, err)
+  )
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    run,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ACCOUNT_WAIT_MS)
+    })
+  ])
+  clearTimeout(timer)
+  settled = true
 }
 
 // Refreshes the cookies file from the currently-installed-and-configured
@@ -1355,6 +1427,18 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
       return 'error'
     }
     markSessionHealthy()
+    // Re-resolve the account index on the fresh cookies before telling the
+    // renderer to reload, so it reloads on the right account. Discovery
+    // uses its own InnerTube path (no auth gate, no refresh-and-retry), so
+    // it can't wait on this reconnect.
+    await resolveAccountBounded(
+      reason === 'startup' ? 'startup' : 'session-refresh',
+      () => epoch === authEpoch
+    )
+    if (epoch !== authEpoch) {
+      console.warn(`${tag} superseded by connect/disconnect; result dropped`)
+      return 'error'
+    }
     console.log(`${tag} done in ${Date.now() - t0}ms`)
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('auth:refreshed', { reason })

@@ -6,6 +6,7 @@ import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { getCookiesFilePath } from './auth'
 import { NETSCAPE_HEADER, promoteCookieDump } from './cookie-file'
 import { YtdlpDaemon, YtdlpDaemonPool } from './ytdlp-daemon'
+import { getActiveAuthUser } from './auth-user'
 import {
   CodedError,
   classifyLoginFailure,
@@ -88,10 +89,55 @@ function bundledPython3Path(): string {
   )
 }
 
-// Returns the [command, args] tuple to spawn yt-dlp with the given
-// user-supplied args. Always: bundled Python + the zipapp.
-export function ytdlpInvocation(userArgs: string[]): [string, string[]] {
-  return [bundledPython3Path(), [getActiveYtdlpPath(), ...userArgs]]
+// Per-call launcher that applies the account patch before running yt-dlp
+// (resources/yt-dlp-run.py, index from env ECODA_AUTHUSER).
+const runScriptPath = join(binDir, 'yt-dlp-run.py')
+
+// Returns the [command, args, extraEnv] tuple to spawn yt-dlp with the given
+// user-supplied args: bundled Python + the launcher + the zipapp. `extraEnv`
+// must be merged into the spawn env; it carries the Google account index
+// (default: the active one), so a spawn keeps the index it started with even
+// if the user switches accounts meanwhile.
+export function ytdlpInvocation(
+  userArgs: string[],
+  authUser: number = getActiveAuthUser()
+): [string, string[], Record<string, string>] {
+  const python = bundledPython3Path()
+  const zipapp = getActiveYtdlpPath()
+  if (!existsSync(runScriptPath)) {
+    // shortcut: a checkout without the launcher runs on the browser's default
+    // account; drop this fallback once every build ships yt-dlp-run.py.
+    return [python, [zipapp, ...userArgs], {}]
+  }
+  return [python, [runScriptPath, zipapp, ...userArgs], { ECODA_AUTHUSER: String(authUser) }]
+}
+
+// Whether the daemon could install the account patch: null until a daemon
+// has started and said so. false means audio follows the browser's default
+// account whatever account is selected.
+let audioPatchOk: boolean | null = null
+const patchListeners = new Set<(ok: boolean | null) => void>()
+
+export function getAudioPatchStatus(): boolean | null {
+  return audioPatchOk
+}
+
+export function onAudioPatchStatus(cb: (ok: boolean | null) => void): () => void {
+  patchListeners.add(cb)
+  return () => patchListeners.delete(cb)
+}
+
+function setAudioPatchStatus(ok: boolean): void {
+  if (audioPatchOk === ok) return
+  audioPatchOk = ok
+  if (!ok) console.warn('[ytdlp] account patch not applied: audio uses the browser default account')
+  for (const cb of patchListeners) {
+    try {
+      cb(ok)
+    } catch {
+      // a listener failure must not affect the daemon
+    }
+  }
 }
 
 // Persistent yt-dlp worker pool. Same code path on macOS and Windows
@@ -125,7 +171,10 @@ function getYtdlpDaemonPool(): YtdlpDaemonPool | null {
     POOL_SIZE,
     // The zipapp getter itself, not its current value: a daemon restarted
     // after a yt-dlp update must spawn on the new file.
-    () => new YtdlpDaemon(python, daemonScript, getActiveYtdlpPath, ytdlpEnv)
+    () =>
+      new YtdlpDaemon(python, daemonScript, getActiveYtdlpPath, ytdlpEnv, {
+        onHello: setAudioPatchStatus
+      })
   )
   daemonPool.start()
   return daemonPool
@@ -273,10 +322,12 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
   // (which could be an arbitrary URL or an option like --config-locations).
   const videoId = extractVideoId(input)
   if (!videoId) throw new CodedError('invalid', 'Invalid video id')
+  // One index for the whole resolve, daemon and spawn fallback alike.
+  const authUser = getActiveAuthUser()
   const pool = getYtdlpDaemonPool()
   if (pool) {
     try {
-      const result = await pool.resolve(videoId, browser, denoPath)
+      const result = await pool.resolve(videoId, browser, denoPath, authUser)
       return { title: result.title, format: result.ext, streamUrl: result.url }
     } catch (err) {
       const msg = errorMessage(err)
@@ -295,7 +346,7 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
     }
   }
 
-  const [cmd, args] = ytdlpInvocation([
+  const [cmd, args, extraEnv] = ytdlpInvocation([
     '-f',
     'bestaudio',
     '--no-playlist',
@@ -318,12 +369,12 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
     '%(url)s',
     '--',
     `https://music.youtube.com/watch?v=${videoId}`
-  ])
+  ], authUser)
   let stdout: string
   try {
     ;({ stdout } = await run(cmd, args, {
       maxBuffer: 10 * 1024 * 1024,
-      env: ytdlpEnv,
+      env: { ...ytdlpEnv, ...extraEnv },
       timeout: 60_000,
       killSignal: 'SIGKILL'
     }))
@@ -383,7 +434,7 @@ export async function checkBrowserLogin(
     return 'read-failed'
   }
   try {
-    const [cmd, args] = ytdlpInvocation([
+    const [cmd, args, extraEnv] = ytdlpInvocation([
       '--cookies-from-browser',
       browser,
       '--cookies',
@@ -395,7 +446,7 @@ export async function checkBrowserLogin(
       '--no-warnings',
       'https://www.youtube.com/playlist?list=LL'
     ])
-    await run(cmd, args, { maxBuffer: 10 * 1024 * 1024, env: ytdlpEnv })
+    await run(cmd, args, { maxBuffer: 10 * 1024 * 1024, env: { ...ytdlpEnv, ...extraEnv } })
     if (!stillCurrent()) {
       console.warn('[verifyBrowserLogin] superseded by connect/disconnect; cookies not saved')
       return 'read-failed'

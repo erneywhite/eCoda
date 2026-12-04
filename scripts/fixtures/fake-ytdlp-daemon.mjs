@@ -6,10 +6,13 @@
 //   crash — exits with code 1 right away
 //   hang  — reads requests and never answers
 //   slow  — answers like ok, one request at a time, 150 ms each
+//   account — prints the startup banner (patch_ok true), then answers like
+//             ok with title 't-<videoId>-a<authuser>'
 import { createInterface } from 'node:readline'
 
 const mode = process.argv[2] ?? 'ok'
 if (mode === 'crash') process.exit(1)
+if (mode === 'account') process.stdout.write(JSON.stringify({ id: 0, hello: true, patch_ok: true }) + '\n')
 
 // The real daemon handles requests strictly in order.
 let chain = Promise.resolve()
@@ -32,10 +35,11 @@ function handle(line) {
   if (req.cmd === 'exit') process.exit(0)
   if (req.cmd !== 'resolve') return
   if (mode === 'hang') return
+  const title = mode === 'account' ? `t-${req.videoId}-a${req.authuser}` : `t-${req.videoId}`
   const reply =
     mode === 'fail'
       ? { id: req.id, ok: false, error: 'ERROR: [youtube] x: Video unavailable' }
-      : { id: req.id, ok: true, title: `t-${req.videoId}`, ext: 'webm', url: `u-${req.videoId}` }
+      : { id: req.id, ok: true, title, ext: 'webm', url: `u-${req.videoId}` }
   process.stdout.write(JSON.stringify(reply) + '\n')
 }
 // Like the real daemon, EOF is seen only after the queued requests.

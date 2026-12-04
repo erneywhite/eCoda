@@ -68,6 +68,9 @@ export interface YtdlpDaemonOptions {
   now?: () => number
   timeoutMs?: number
   maxFailures?: number
+  // Called with the worker's startup banner: whether the account patch
+  // (resources/yt-dlp-patch.py) could be installed.
+  onHello?: (patchOk: boolean) => void
 }
 
 interface PendingRequest {
@@ -82,6 +85,8 @@ interface PendingRequest {
 interface DaemonResponse {
   id: number
   ok: boolean
+  hello?: boolean
+  patch_ok?: boolean
   title?: string
   ext?: string
   url?: string
@@ -103,6 +108,7 @@ export class YtdlpDaemon {
   private readonly now: () => number
   private readonly timeoutMs: number
   private readonly maxFailures: number
+  private readonly onHello: ((patchOk: boolean) => void) | null
 
   private proc: ChildProcess | null = null
   private stdoutReader: ReadlineInterface | null = null
@@ -132,6 +138,7 @@ export class YtdlpDaemon {
     this.now = opts.now ?? Date.now
     this.timeoutMs = opts.timeoutMs ?? 45_000
     this.maxFailures = opts.maxFailures ?? 6
+    this.onHello = opts.onHello ?? null
   }
 
   start(): void {
@@ -281,7 +288,15 @@ export class YtdlpDaemon {
   // DaemonTransportError if the daemon is unavailable, exits before
   // answering, or doesn't respond within timeoutMs (covers a hang on a
   // stuck network call and a reply line our parser never matched).
-  resolve(videoId: string, browser: string, denoPath: string): Promise<DaemonResolveResult> {
+  //
+  // `authUser` is the Google account index (X-Goog-AuthUser) for this one
+  // request; 0 = the browser's default account.
+  resolve(
+    videoId: string,
+    browser: string,
+    denoPath: string,
+    authUser = 0
+  ): Promise<DaemonResolveResult> {
     if (this.broken) {
       if (this.brokenNow()) {
         return Promise.reject(new DaemonTransportError('daemon unavailable'))
@@ -335,7 +350,7 @@ export class YtdlpDaemon {
         }
       })
       if (this.pending.size === 1) this.pending.get(id)!.startTimer()
-      const payload = { id, cmd: 'resolve', videoId, browser, denoPath }
+      const payload = { id, cmd: 'resolve', videoId, browser, denoPath, authuser: authUser }
       const fail = (err: unknown): void => {
         const req = this.pending.get(id)
         if (!req) return
@@ -373,6 +388,14 @@ export class YtdlpDaemon {
     }
     // The worker is alive and talking: the failure streak is over.
     this.consecutiveFailures = 0
+    if (resp.hello === true) {
+      try {
+        this.onHello?.(resp.patch_ok === true)
+      } catch {
+        // A listener failure must not break the reader.
+      }
+      return
+    }
     const req = this.pending.get(resp.id)
     if (!req) {
       console.warn(`[yt-dlp-daemon] response for unknown id=${resp.id}`)
@@ -440,11 +463,16 @@ export class YtdlpDaemonPool {
     return this.daemons.reduce((n, d) => n + d.pendingCount(), 0)
   }
 
-  resolve(videoId: string, browser: string, denoPath: string): Promise<DaemonResolveResult> {
+  resolve(
+    videoId: string,
+    browser: string,
+    denoPath: string,
+    authUser = 0
+  ): Promise<DaemonResolveResult> {
     if (this.daemons.length === 0) this.start()
     const d = this.pickFreest()
     if (!d) return Promise.reject(new DaemonTransportError('no daemon available'))
-    return d.resolve(videoId, browser, denoPath)
+    return d.resolve(videoId, browser, denoPath, authUser)
   }
 
   // Least-loaded daemon among those that can take a request now.

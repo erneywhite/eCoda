@@ -5,6 +5,7 @@ import type { Innertube } from 'youtubei.js'
 import { getCookiesFilePath, getLocale } from './auth'
 import { readYouTubeCookies } from './cookie-file'
 import { harvestTokens, innertubeFetch } from './token-harvest'
+import { getActiveAuthUser } from './auth-user'
 
 let innertube: Innertube | null = null
 let innertubeCreatedAt = 0
@@ -44,10 +45,19 @@ async function getInnertube(): Promise<Innertube> {
     const opts: Record<string, unknown> = { lang: hl, location: gl }
     if (cookie) opts.cookie = cookie
     if (tokens?.visitorData) opts.visitor_data = tokens.visitorData
+    // Same Google account as the page proxy and yt-dlp (X-Goog-AuthUser).
+    // An index change calls resetInnertube, so this instance never outlives
+    // its index.
+    const accountIndex = getActiveAuthUser()
+    if (accountIndex > 0) opts.account_index = accountIndex
     console.log(
-      `[metadata] creating Innertube cookie=${!!cookie} visitor_data=${!!tokens?.visitorData} lang=${hl} gl=${gl}`
+      `[metadata] creating Innertube cookie=${!!cookie} visitor_data=${!!tokens?.visitorData} lang=${hl} gl=${gl} authuser=${accountIndex}`
     )
-    innertube = await mod.Innertube.create(opts)
+    const created = await mod.Innertube.create(opts)
+    // The account switched while this was being built: serve this call, but
+    // don't keep an instance bound to the old index.
+    if (getActiveAuthUser() !== accountIndex) return created
+    innertube = created
     innertubeCreatedAt = Date.now()
   }
   return innertube

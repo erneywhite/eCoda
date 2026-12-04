@@ -77,8 +77,10 @@ async function runYtdlp(
   videoId?: string
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const [cmd, spawnArgs] = ytdlpInvocation(args)
-    const proc = spawn(cmd, spawnArgs, { env: ytdlpEnv })
+    // The account index is fixed here for the whole download: switching
+    // accounts mid-download doesn't move it to the other account.
+    const [cmd, spawnArgs, extraEnv] = ytdlpInvocation(args)
+    const proc = spawn(cmd, spawnArgs, { env: { ...ytdlpEnv, ...extraEnv } })
     let stderr = ''
     let stdout = ''
     let lastPct = -1

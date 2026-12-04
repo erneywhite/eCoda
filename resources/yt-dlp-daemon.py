@@ -4,10 +4,12 @@
 # (~1.5-2s) out of the hot path — only network time remains.
 #
 # Protocol:
-#   stdin  → {"id": <int>, "cmd": "resolve", "videoId": "...", "browser": "...", "denoPath": "..."}
+#   stdout ← {"id": 0, "hello": true, "patch_ok": <bool>}   (first line, once)
+#   stdin  → {"id": <int>, "cmd": "resolve", "videoId": "...", "browser": "...", "denoPath": "...",
+#             "authuser": <int, optional, default 0>}
 #   stdout ← {"id": <int>, "ok": true, "title": "...", "ext": "...", "url": "..."}
 #          | {"id": <int>, "ok": false, "error": "..."}
-#   stdin  → {"id": <int>, "cmd": "ping"}        → {"id": ..., "ok": true}
+#   stdin  → {"id": <int>, "cmd": "ping"}        → {"id": ..., "ok": true, "patch_ok": <bool>}
 #   stdin  → {"id": <int>, "cmd": "exit"}        → process exits 0
 #
 # Argv: sys.argv[1] = absolute path to the yt-dlp zipapp (so we can
@@ -22,6 +24,7 @@ import os
 import io
 import json
 import contextlib
+import importlib.util
 import traceback
 
 if len(sys.argv) < 2:
@@ -32,6 +35,31 @@ ZIPAPP_PATH = sys.argv[1]
 sys.path.insert(0, ZIPAPP_PATH)
 
 import yt_dlp  # noqa: E402
+
+# Google account index for the request being processed (X-Goog-AuthUser).
+# Requests are handled one at a time, so a module global is enough; the
+# patch reads it on every webpage / InnerTube call.
+_current_authuser = 0
+
+
+def _load_patch_and_apply() -> bool:
+    """Installs yt-dlp-patch.py (next to this file). False when the hooks
+    could not be installed: resolves then use the browser's default account
+    whatever index is asked for."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yt-dlp-patch.py")
+    try:
+        spec = importlib.util.spec_from_file_location("ecoda_ytdlp_patch", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return bool(mod.apply(lambda: _current_authuser))
+    except Exception as err:  # noqa: BLE001
+        sys.stderr.write(f"[yt-dlp-daemon] account patch not applied: {err}\n")
+        return False
+
+
+PATCH_OK = _load_patch_and_apply()
 
 
 class _QuietLogger:
@@ -77,7 +105,11 @@ _BASE_OPTS = {
 
 # YoutubeDL instances are expensive to construct (loading 1864 extractors,
 # spinning up the requests session, parsing cookies). Cache one per
-# (browser, denoPath) combination so subsequent resolves reuse it.
+# (browser, denoPath, authuser) combination so subsequent resolves reuse it.
+# The account index is part of the key so nothing an extractor keeps between
+# calls (ytcfg, session data) can carry over from one account to another;
+# instances for other indices are dropped when a new one is built, since the
+# app uses one account at a time.
 #
 # The instance reads the browser's cookies once, at construction, and eCoda
 # can run for days. The browser rotates its YouTube session meanwhile, the
@@ -87,10 +119,19 @@ _BASE_OPTS = {
 _ydl_cache: dict = {}
 
 
-def _get_ydl(browser: str | None, deno_path: str | None) -> yt_dlp.YoutubeDL:
-    key = (browser, deno_path)
+def _parse_authuser(raw) -> int:
+    # bool is an int subclass: reject it explicitly.
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return raw if 0 < raw < 100 else 0
+
+
+def _get_ydl(browser: str | None, deno_path: str | None, authuser: int = 0) -> yt_dlp.YoutubeDL:
+    key = (browser, deno_path, authuser)
     if key in _ydl_cache:
         return _ydl_cache[key]
+    for other in [k for k in _ydl_cache if k[2] != authuser]:
+        _ydl_cache.pop(other, None)
     opts = dict(_BASE_OPTS)
     if browser:
         # cookiesfrombrowser is a tuple: (BROWSER, PROFILE, KEYRING, CONTAINER)
@@ -126,14 +167,17 @@ def _extract(ydl: yt_dlp.YoutubeDL, url: str) -> dict:
 
 
 def _resolve(payload: dict) -> dict:
+    global _current_authuser
     video_id = payload["videoId"]
     browser = payload.get("browser")
     deno_path = payload.get("denoPath")
+    authuser = _parse_authuser(payload.get("authuser"))
+    _current_authuser = authuser
     url = f"https://music.youtube.com/watch?v={video_id}"
-    key = (browser, deno_path)
+    key = (browser, deno_path, authuser)
     reused = key in _ydl_cache
     try:
-        return _extract(_get_ydl(browser, deno_path), url)
+        return _extract(_get_ydl(browser, deno_path, authuser), url)
     except Exception as err:  # noqa: BLE001
         # A freshly built instance already has current cookies, so retrying
         # would only repeat the same failure. The cost for a track that is
@@ -142,7 +186,7 @@ def _resolve(payload: dict) -> dict:
             raise
         sys.stderr.write(f"[yt-dlp-daemon] {video_id} failed, re-reading cookies and retrying: {err}\n")
         _ydl_cache.pop(key, None)
-        return _extract(_get_ydl(browser, deno_path), url)
+        return _extract(_get_ydl(browser, deno_path, authuser), url)
 
 
 def _write(obj: dict) -> None:
@@ -152,6 +196,9 @@ def _write(obj: dict) -> None:
 
 
 def main() -> int:
+    # Banner: tells the app right away whether audio can follow the chosen
+    # account (see yt-dlp-patch.py).
+    _write({"id": 0, "hello": True, "patch_ok": PATCH_OK})
     for raw in sys.stdin:
         raw = raw.strip()
         if not raw:
@@ -165,7 +212,7 @@ def main() -> int:
                 result = _resolve(req)
                 _write({"id": req_id, "ok": True, **result})
             elif cmd == "ping":
-                _write({"id": req_id, "ok": True})
+                _write({"id": req_id, "ok": True, "patch_ok": PATCH_OK})
             elif cmd == "exit":
                 _write({"id": req_id, "ok": True})
                 return 0

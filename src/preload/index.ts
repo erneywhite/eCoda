@@ -21,11 +21,14 @@ const api = {
     openAccessSettings: () => ipcRenderer.invoke('auth:open-access-settings'),
     relaunch: () => ipcRenderer.invoke('app:relaunch'),
     // Fires after the main process refreshed cookies: on launch
-    // ('startup') or after an auth error ('auth-error'). The renderer
-    // should drop any auth-bound caches and re-fetch what it needs.
-    onRefreshed: (cb: (info: { reason: 'startup' | 'auth-error' }) => void) => {
-      const wrapped = (_e: unknown, info?: { reason: 'startup' | 'auth-error' }): void =>
-        cb(info ?? { reason: 'startup' })
+    // ('startup') or after an auth error ('auth-error'), and when the
+    // active YouTube account changed ('account'). The renderer should drop
+    // any auth-bound caches and re-fetch what it needs.
+    onRefreshed: (cb: (info: { reason: 'startup' | 'auth-error' | 'account' }) => void) => {
+      const wrapped = (
+        _e: unknown,
+        info?: { reason: 'startup' | 'auth-error' | 'account' }
+      ): void => cb(info ?? { reason: 'startup' })
       ipcRenderer.on('auth:refreshed', wrapped)
       return () => ipcRenderer.removeListener('auth:refreshed', wrapped)
     },
@@ -35,6 +38,17 @@ const api = {
       const wrapped = (_e: unknown, info: { reason: 'logged-out' | 'rejected' }): void => cb(info)
       ipcRenderer.on('auth:expired', wrapped)
       return () => ipcRenderer.removeListener('auth:expired', wrapped)
+    }
+  },
+  // YouTube account picker. State pushes come as 'account:state'.
+  account: {
+    getState: () => ipcRenderer.invoke('account:getState'),
+    select: (channelId: string) => ipcRenderer.invoke('account:select', channelId),
+    refresh: () => ipcRenderer.invoke('account:refresh'),
+    onState: (cb: (s: unknown) => void) => {
+      const wrapped = (_e: unknown, s: unknown): void => cb(s)
+      ipcRenderer.on('account:state', wrapped)
+      return () => ipcRenderer.removeListener('account:state', wrapped)
     }
   },
   metadata: {

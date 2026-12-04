@@ -45,6 +45,16 @@
   import { isDownloadable, pendingDownloads } from './lib/track-filters'
   import { normalizeStartTab, startEntry, type StartTab } from './lib/start-tab'
   import { updateDot, updateView, type UpdateAction } from './lib/update-view'
+  import {
+    accountView,
+    chooserTrigger,
+    initialOf,
+    premiumChipKey,
+    settledStatus,
+    type AccountInfo,
+    type AccountState,
+    type AccountStatus
+  } from './lib/account-view'
   import type {
     ArtistView,
     CacheVerifyResult,
@@ -2755,6 +2765,19 @@
         openArtistId = null
       }
     })
+    // Account state: pushes from main, plus one initial read. A push that
+    // lands before the read resolves is newer, so the read is dropped then.
+    let accountPushed = false
+    const unsubAccount = window.api.account.onState((s) => {
+      accountPushed = true
+      applyAccountState(s)
+    })
+    void window.api.account
+      .getState()
+      .then((s) => {
+        if (!accountPushed) applyAccountState(s)
+      })
+      .catch((err) => console.warn('[account] getState failed:', err))
     const unsubExpired = window.api.auth.onExpired((info) => {
       console.warn('[renderer] auth expired:', info.reason)
       authExpired = info.reason
@@ -2824,7 +2847,8 @@
         topSearchEl &&
         !confirmDialog &&
         !addModal &&
-        !accessDialog
+        !accessDialog &&
+        !accountChooser
       ) {
         e.preventDefault()
         topSearchEl.focus()
@@ -2836,7 +2860,16 @@
       // Tab, the control keeps its own keys (see lib/hotkeys).
       const info = describeKeyTarget(e.target)
       const kind = targetKind(info)
-      if (kind !== 'text' && !confirmDialog && !addModal && !accessDialog && playing && !e.altKey && !miniMode) {
+      if (
+        kind !== 'text' &&
+        !confirmDialog &&
+        !addModal &&
+        !accessDialog &&
+        !accountChooser &&
+        playing &&
+        !e.altKey &&
+        !miniMode
+      ) {
         const mod = e.ctrlKey || e.metaKey
         // preventDefault on keydown also stops the keyup "click" on a
         // pointer-focused button or row, so the row doesn't restart.
@@ -2884,6 +2917,10 @@
         }
         if (accessDialog) {
           accessDialog = null
+          return
+        }
+        if (accountChooser && !miniMode) {
+          closeAccountChooser()
           return
         }
         if (addModal) {
@@ -2999,6 +3036,7 @@
       unsubReveal()
       unsubAuth()
       unsubExpired()
+      unsubAccount()
       unsubAccess()
       unsubWin()
       unsubMini()
@@ -3052,6 +3090,103 @@
     return errText(f.error, f.kind === 'skipLimit' ? 'err.lead.skipLimit' : undefined)
   }
 
+  // ---- YouTube account (browser may hold several) -------------------------
+  // Main discovers the accounts signed in to the connected browser and keeps
+  // the choice by channel id; the renderer shows it and asks when there's
+  // a choice to make. A switch that changes the active account also fires
+  // auth:refreshed, whose handler reloads the views and drops caches.
+  let accountState = $state<AccountState | null>(null)
+  // Humanized once per state (presentError logs), translated at render time.
+  let accountError = $state<HumanError | null>(null)
+  let accountBusyId = $state<string | null>(null)
+  let accountRefreshing = $state(false)
+  // Avatar URLs that failed to load: the letter fallback shows instead.
+  let failedPhotos = $state<Set<string>>(new Set())
+  // Chooser dialog: `chooserPending` is requested by a state change and
+  // waits out mini mode and other dialogs; `accountChooser` is on screen.
+  let chooserPending = $state<'needs-choice' | 'missing' | null>(null)
+  let accountChooser = $state<'needs-choice' | 'missing' | null>(null)
+  let accountSettled: AccountStatus | null = null
+  let missingChooserShown = false
+  const acctView = $derived(accountView(accountState, browserName(connectedBrowser)))
+
+  function applyAccountState(s: AccountState): void {
+    const trigger = chooserTrigger(accountSettled, s, missingChooserShown)
+    accountSettled = settledStatus(accountSettled, s)
+    accountState = s
+    accountError = s.status === 'error' ? presentError(s.error ?? '', 'account') : null
+    if (trigger) chooserPending = trigger
+    // Nothing left to choose: the open prompt is moot.
+    if (s.status === 'ok' || s.status === 'not-connected' || s.accounts.length === 0) {
+      chooserPending = null
+      accountChooser = null
+    }
+    if (s.status === 'not-connected') {
+      accountSettled = null
+      missingChooserShown = false
+    }
+  }
+
+  $effect(() => {
+    if (
+      chooserPending &&
+      !accountChooser &&
+      !miniMode &&
+      connectedBrowser &&
+      !confirmDialog &&
+      !addModal &&
+      !accessDialog
+    ) {
+      if (chooserPending === 'missing') missingChooserShown = true
+      accountChooser = chooserPending
+      chooserPending = null
+    }
+  })
+
+  function closeAccountChooser(): void {
+    accountChooser = null
+  }
+
+  async function selectAccount(a: AccountInfo): Promise<void> {
+    if (accountBusyId) return
+    if (accountState?.status === 'ok' && accountState.selectedChannelId === a.channelId) {
+      closeAccountChooser()
+      return
+    }
+    accountBusyId = a.channelId
+    try {
+      const res = await window.api.account.select(a.channelId)
+      if (res.ok) {
+        closeAccountChooser()
+      } else {
+        showToast(errText(presentError(res.error ?? '', 'account'), 'account.selectFailed'))
+      }
+    } catch (err) {
+      showToast(errText(presentError(err, 'account'), 'account.selectFailed'))
+    } finally {
+      accountBusyId = null
+    }
+  }
+
+  async function refreshAccounts(): Promise<void> {
+    if (accountRefreshing) return
+    accountRefreshing = true
+    try {
+      applyAccountState(await window.api.account.refresh())
+    } catch (err) {
+      showToast(errText(presentError(err, 'account')))
+    } finally {
+      accountRefreshing = false
+    }
+  }
+
+  function markPhotoFailed(url: string): void {
+    if (failedPhotos.has(url)) return
+    const next = new Set(failedPhotos)
+    next.add(url)
+    failedPhotos = next
+  }
+
   async function connect(browser: { id: string; name: string }): Promise<void> {
     connecting = browser.id
     connectError = ''
@@ -3081,6 +3216,8 @@
     resetAccountCaches()
     connectedBrowser = null
     authExpired = null
+    chooserPending = null
+    accountChooser = null
     homeSections = null
     searchResults = []
     searched = false
@@ -4626,6 +4763,57 @@
     </div>
   {/snippet}
 
+  <!-- Account avatar: the channel photo, or the first letter of the name on
+       an accent circle when there is no photo or it fails to load. -->
+  {#snippet accountAvatar(a: AccountInfo, big: boolean)}
+    <span class="acct-avatar" class:big aria-hidden="true">
+      {#if a.photo && !failedPhotos.has(a.photo)}
+        {@const url = a.photo}
+        <img src={url} alt="" referrerpolicy="no-referrer" onerror={() => markPhotoFailed(url)} />
+      {:else}
+        <span class="acct-initial">{initialOf(a.name)}</span>
+      {/if}
+    </span>
+  {/snippet}
+  {#snippet premiumChip(premium: boolean | null)}
+    {@const key = premiumChipKey(premium)}
+    {#if key}
+      <span class="acct-chip" class:premium={premium === true}>{t(key)}</span>
+    {/if}
+  {/snippet}
+  <!-- One account as a pressable row; shared by Settings and the chooser. -->
+  {#snippet accountRow(a: AccountInfo, selectedId: string | null)}
+    {@const busy = accountBusyId === a.channelId}
+    <button
+      class="acct-row"
+      class:selected={selectedId === a.channelId}
+      aria-pressed={selectedId === a.channelId}
+      aria-busy={busy}
+      disabled={accountBusyId != null}
+      title={busy ? t('account.switching') : undefined}
+      onclick={() => void selectAccount(a)}
+    >
+      {@render accountAvatar(a, false)}
+      <span class="acct-row-text">
+        <span class="acct-row-name">{a.name}</span>
+        <!-- Email only stands in when there is no handle to tell rows apart. -->
+        {#if a.handle || a.email}
+          <span class="acct-row-sub">{a.handle ?? a.email}</span>
+        {/if}
+      </span>
+      {@render premiumChip(a.premium)}
+      <span class="acct-row-mark" aria-hidden="true">
+        {#if busy}
+          <span class="spinner spinner-inline"></span>
+        {:else if selectedId === a.channelId}
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12.5l4.5 4.5L19 7.5" />
+          </svg>
+        {/if}
+      </span>
+    </button>
+  {/snippet}
+
   <!-- On/off switch. A native button, so Space and Enter toggle it. -->
   {#snippet switchBtn(on: boolean, label: string, disabled: boolean, toggle: () => void)}
     <button
@@ -6009,18 +6197,87 @@
                   {@render setRow(t('settings.mediaKeys.title'), t('settings.mediaKeys.hint'), mediaKeysCtl)}
                 </section>
               {:else if settingsSection === 'account'}
-                {#snippet disconnectCtl()}
-                  <button class="settings-btn" onclick={disconnect}>
-                    {t('settings.account.disconnect')}
-                  </button>
-                {/snippet}
+                {@const av = acctView}
+                {@const busyRefresh = accountRefreshing || av.busy}
                 <section class="set-group">
-                  {@render setRow(
-                    t('settings.account.connected', { browser: browserName(connectedBrowser) }),
-                    t('settings.account.hint'),
-                    disconnectCtl
-                  )}
+                  <div class="set-row acct-main">
+                    {#if av.card === 'loading'}
+                      <span class="skel acct-avatar big" aria-hidden="true"></span>
+                      <div class="set-row-text" role="status" aria-busy="true">
+                        <span class="sr-only">{t('common.loading')}</span>
+                        <span class="skel skel-line acct-skel-name" aria-hidden="true"></span>
+                        <span class="skel skel-line short acct-skel-sub" aria-hidden="true"></span>
+                      </div>
+                    {:else if av.card === 'account' && av.current}
+                      {@const cur = av.current}
+                      {@render accountAvatar(cur, true)}
+                      <div class="set-row-text">
+                        <div class="acct-name-line">
+                          <span class="set-row-title acct-name">{cur.name}</span>
+                          {@render premiumChip(cur.premium)}
+                        </div>
+                        {#if cur.handle || cur.email}
+                          <p class="settings-hint acct-ids">
+                            {[cur.handle, cur.email].filter(Boolean).join(' · ')}
+                          </p>
+                        {/if}
+                        <p class="settings-hint">
+                          {t('settings.account.via', { browser: browserName(connectedBrowser) })}
+                        </p>
+                      </div>
+                    {:else}
+                      <div class="set-row-text">
+                        <div class="set-row-title">
+                          {t('settings.account.connected', { browser: browserName(connectedBrowser) })}
+                        </div>
+                        {#if av.card === 'error' && accountError}
+                          <p class="settings-hint upd-error">{errText(accountError)}</p>
+                        {:else if av.card === 'empty'}
+                          <p class="settings-hint">
+                            {t('settings.account.empty', { browser: browserName(connectedBrowser) })}
+                          </p>
+                        {:else}
+                          <p class="settings-hint">{t('settings.account.hint')}</p>
+                        {/if}
+                      </div>
+                    {/if}
+                    <div class="set-row-ctl acct-btns">
+                      <button
+                        class="settings-btn"
+                        disabled={busyRefresh}
+                        onclick={() => void refreshAccounts()}
+                      >
+                        {#if busyRefresh}
+                          {t('settings.account.refreshing')}
+                        {:else if av.card === 'error'}
+                          {t('settings.account.retry')}
+                        {:else}
+                          {t('settings.account.refresh')}
+                        {/if}
+                      </button>
+                      <button class="settings-btn" onclick={disconnect}>
+                        {t('settings.account.disconnect')}
+                      </button>
+                    </div>
+                  </div>
+                  {#if av.notes.length > 0}
+                    <div class="acct-notes">
+                      {#each av.notes as n (n.key)}
+                        <p class="acct-note" class:warn={n.key !== 'account.needsChoice'}>
+                          {t(n.key, n.vars)}
+                        </p>
+                      {/each}
+                    </div>
+                  {/if}
                 </section>
+                {#if av.list.length > 0}
+                  <h4 class="set-group-label">{t('settings.account.others')}</h4>
+                  <section class="set-group acct-list">
+                    {#each av.list as a (a.channelId)}
+                      {@render accountRow(a, av.selectedId)}
+                    {/each}
+                  </section>
+                {/if}
               {:else if settingsSection === 'about'}
                 <section class="set-group">
                   <div class="set-row upd-row">
@@ -7113,6 +7370,46 @@
           </button>
           <button class="confirm-btn ok" onclick={openAccessSettings}>
             {t('access.openSettings')}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Account chooser: opens when the browser holds several accounts and
+       none is chosen yet, or (once per run) when the chosen one is gone.
+       Never over the mini-player; it waits until mini mode ends. -->
+  {#if accountChooser && accountState && !miniMode}
+    {@const browser = browserName(connectedBrowser)}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="confirm-backdrop"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) closeAccountChooser()
+      }}
+    >
+      <div
+        class="confirm-card acct-chooser"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="acct-chooser-title"
+        tabindex="-1"
+      >
+        <h3 class="access-title" id="acct-chooser-title">{t('account.chooser.title')}</h3>
+        <div class="confirm-message">
+          {accountChooser === 'missing'
+            ? t('account.chooser.missingBody', { name: accountState.selectedName ?? '?', browser })
+            : t('account.chooser.body', { browser })}
+        </div>
+        <div class="acct-chooser-list">
+          {#each accountState.accounts as a (a.channelId)}
+            {@render accountRow(a, acctView.selectedId)}
+          {/each}
+        </div>
+        <div class="confirm-actions">
+          <button class="confirm-btn cancel" onclick={closeAccountChooser}>
+            {t('account.chooser.later')}
           </button>
         </div>
       </div>
@@ -10455,6 +10752,177 @@
   .access-title {
     margin: 0 0 0.6rem;
     font-size: 1.05rem;
+  }
+
+  /* ---- YouTube account: card, switcher rows, chooser ---- */
+  .acct-avatar {
+    flex: 0 0 auto;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--accent);
+  }
+  .acct-avatar.big {
+    width: 56px;
+    height: 56px;
+  }
+  .acct-avatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .acct-initial {
+    color: #150b18;
+    font-family: var(--font-display);
+    font-size: 1rem;
+    font-weight: 700;
+    line-height: 1;
+  }
+  .acct-avatar.big .acct-initial {
+    font-size: 1.5rem;
+  }
+  .acct-skel-name {
+    width: min(220px, 70%);
+    height: 14px;
+  }
+  .acct-skel-sub {
+    width: min(160px, 50%);
+  }
+  .acct-name-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+  }
+  .acct-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .acct-ids {
+    overflow-wrap: anywhere;
+  }
+  .acct-chip {
+    flex: 0 0 auto;
+    padding: 2px 8px;
+    border: 1px solid var(--outline);
+    border-radius: 999px;
+    color: var(--ink-2);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .acct-chip.premium {
+    border-color: transparent;
+    background: rgba(var(--accent-rgb), 0.18);
+    color: var(--accent);
+  }
+  .acct-btns {
+    flex-wrap: wrap;
+  }
+  .acct-notes {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 0 14px;
+  }
+  .acct-note {
+    margin: 0;
+    color: var(--ink-1);
+    font-size: var(--text-sm);
+    line-height: 1.5;
+  }
+  .acct-note.warn {
+    color: #ffc58a;
+  }
+  .acct-list {
+    padding: 4px 8px;
+  }
+  /* Overrides the scoped generic `button {}` accent pill. */
+  .acct-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-width: 0;
+    padding: 10px 12px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--ink-1);
+    font-size: var(--text-md);
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--dur-fast) var(--ease-out);
+  }
+  .acct-row:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.06);
+    color: #ffffff;
+  }
+  .acct-row.selected {
+    color: #ffffff;
+  }
+  .acct-row:disabled {
+    opacity: 1;
+    cursor: default;
+  }
+  .acct-row:disabled:not([aria-busy='true']) {
+    opacity: 0.6;
+  }
+  .acct-row-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .acct-row-name,
+  .acct-row-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .acct-row-name {
+    font-weight: 600;
+  }
+  .acct-row-sub {
+    color: var(--ink-2);
+    font-size: var(--text-sm);
+  }
+  .acct-row-mark {
+    flex: 0 0 18px;
+    display: inline-flex;
+    justify-content: center;
+    color: var(--accent);
+  }
+  .acct-chooser {
+    width: min(460px, 92vw);
+    min-width: 0;
+    max-height: 86vh;
+    display: flex;
+    flex-direction: column;
+    -webkit-app-region: no-drag;
+  }
+  .acct-chooser .confirm-message {
+    margin-bottom: 0.8rem;
+  }
+  .acct-chooser-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    margin: 0 -0.6rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
   @keyframes confirm-bg-in {
     from { opacity: 0; }

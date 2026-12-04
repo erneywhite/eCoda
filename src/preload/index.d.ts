@@ -26,6 +26,27 @@ export interface DetectedBrowser {
   name: string
 }
 
+// One Google account signed in to the connected browser.
+export interface AccountInfo {
+  index: number            // X-Goog-AuthUser index at discovery time
+  channelId: string        // UC…; stable key
+  name: string
+  handle: string | null    // '@…'
+  photo: string | null     // https URL, upsized to ~176px when the suffix allows
+  email: string | null
+  premium: boolean | null  // null = unknown
+}
+export type AccountStatus = 'loading' | 'ok' | 'needs-choice' | 'missing' | 'error' | 'not-connected'
+export interface AccountState {
+  status: AccountStatus
+  accounts: AccountInfo[]
+  selectedChannelId: string | null
+  selectedName: string | null      // from config, so 'missing' can name it
+  activeIndex: number              // index currently used for all requests
+  audioFollowsAccount: boolean | null // false = yt-dlp patch failed to apply; null = unknown yet
+  error: string | null             // ECODA_ERR-coded message on 'error'
+}
+
 export interface SearchResult {
   id: string
   title: string
@@ -280,8 +301,16 @@ export interface EcodaApi {
     onNeedsAccess: (cb: (browser: string) => void) => () => void
     openAccessSettings: () => Promise<boolean>
     relaunch: () => Promise<boolean>
-    onRefreshed: (cb: (info: { reason: 'startup' | 'auth-error' }) => void) => () => void
+    // 'account': the active YouTube account changed (picked in Settings, or
+    // its browser index moved).
+    onRefreshed: (cb: (info: { reason: 'startup' | 'auth-error' | 'account' }) => void) => () => void
     onExpired: (cb: (info: { reason: 'logged-out' | 'rejected' }) => void) => () => void
+  }
+  account: {
+    getState: () => Promise<AccountState>
+    select: (channelId: string) => Promise<{ ok: boolean; error?: string }>
+    refresh: () => Promise<AccountState>          // re-discover
+    onState: (cb: (s: AccountState) => void) => () => void   // 'account:state' event
   }
   metadata: {
     search: (query: string) => Promise<SearchResult[]>
