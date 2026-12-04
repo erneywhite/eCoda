@@ -536,6 +536,33 @@ async function createWindow(): Promise<void> {
   }
   mainWindow.on('unmaximize', refitIfPending)
   mainWindow.on('restore', refitIfPending)
+  // Mini-player stays on top. On Windows the topmost flag is lost after a
+  // hide()/show() round trip (close-to-tray and back from the tray in mini
+  // mode) while isAlwaysOnTop() still reports true, so the mini window
+  // drops behind other windows for good. Re-assert it whenever the window
+  // shows, restores or loses focus, and when something clears it.
+  // Our own off/on below fires always-on-top-changed(false) too; the guard
+  // keeps that from re-entering.
+  let reassertingTop = false
+  const keepMiniOnTop = (why: string): void => {
+    if (!mainWindow || mainWindow.isDestroyed() || !miniActive || reassertingTop) return
+    reassertingTop = true
+    try {
+      // Off then on: setAlwaysOnTop(true) is a no-op while Electron believes
+      // the flag is already set.
+      mainWindow.setAlwaysOnTop(false)
+      mainWindow.setAlwaysOnTop(true, TOPMOST_LEVEL)
+    } finally {
+      reassertingTop = false
+    }
+    if (why !== 'blur') console.log(`[mini] on top re-asserted (${why})`)
+  }
+  mainWindow.on('show', () => keepMiniOnTop('show'))
+  mainWindow.on('restore', () => keepMiniOnTop('restore'))
+  mainWindow.on('blur', () => keepMiniOnTop('blur'))
+  mainWindow.on('always-on-top-changed', (_e, isOnTop) => {
+    if (!isOnTop && miniActive && !reassertingTop) setImmediate(() => keepMiniOnTop('cleared'))
+  })
   mainWindow.on('leave-full-screen', refitIfPending)
   // Renderer warnings and errors go to main.log too: playback recovery
   // (stream errors, re-resolves, skips) is driven from the renderer, and the
@@ -738,7 +765,7 @@ app.whenReady().then(async () => {
     if (!m) {
       return new Response('invalid range', {
         status: 416,
-        headers: { 'Content-Range': `bytes */${fileSize}` }
+        headers: { 'Content-Range': `bytes */${fileSize}`, 'Access-Control-Allow-Origin': '*' }
       })
     }
     const start = Number(m[1])
@@ -746,7 +773,7 @@ app.whenReady().then(async () => {
     if (Number.isNaN(start) || start >= fileSize || start > end) {
       return new Response('range not satisfiable', {
         status: 416,
-        headers: { 'Content-Range': `bytes */${fileSize}` }
+        headers: { 'Content-Range': `bytes */${fileSize}`, 'Access-Control-Allow-Origin': '*' }
       })
     }
     const chunkSize = end - start + 1
@@ -2142,7 +2169,7 @@ function bringWindowToFront(): void {
   const lift = (): void => {
     if (!mainWindow || mainWindow.isDestroyed()) return
     showAndFocusWindow()
-    mainWindow.setAlwaysOnTop(true)
+    mainWindow.setAlwaysOnTop(true, TOPMOST_LEVEL)
     mainWindow.focus()
     setTimeout(() => {
       if (mainWindow && !mainWindow.isDestroyed() && !miniActive) mainWindow.setAlwaysOnTop(false)
@@ -2184,6 +2211,14 @@ const MINI_SIZES = {
 let preMiniBounds: { x: number; y: number; width: number; height: number } | null = null
 let miniActive = false
 
+// Level for "always on top". On Windows (checked on Electron 45.6.1) the
+// default 'floating' level, like a bare setAlwaysOnTop(true), leaves the
+// window NOT topmost (isAlwaysOnTop() false, no WS_EX_TOPMOST): Electron
+// treats the macOS-style levels up to 'status' as "behind the taskbar".
+// 'screen-saver' sets HWND_TOPMOST. macOS keeps 'floating', the palette
+// level the mini-player was tuned for (see CLAUDE.md).
+const TOPMOST_LEVEL = process.platform === 'win32' ? 'screen-saver' : 'floating'
+
 function enterMiniMode(layout: 'compact' | 'square'): void {
   if (!mainWindow || miniActive) {
     if (mainWindow && miniActive) setMiniLayout(layout)
@@ -2208,7 +2243,7 @@ function enterMiniMode(layout: 'compact' | 'square'): void {
   // looked always-on-top until you clicked another window. 'floating'
   // is the level meant for palettes / mini-players. On Windows the
   // level argument is effectively ignored, so this is safe everywhere.
-  mainWindow.setAlwaysOnTop(true, 'floating')
+  mainWindow.setAlwaysOnTop(true, TOPMOST_LEVEL)
   // Keep it visible across Spaces + over fullscreen apps on macOS —
   // otherwise switching to a fullscreen window hides the mini-player.
   // No-op on Windows.

@@ -1782,7 +1782,14 @@
   }
 
   // blob: URL of the current downloaded track's cover for MediaSession artwork.
-  let mediaArtworkUrl: string | null = null
+  // Cached per track: the metadata effect below reruns on every playing
+  // object change, and re-fetching would blank the OS cover each time.
+  let mediaArtwork: { id: string; url: string } | null = null
+  let mediaArtworkGen = 0
+  function dropMediaArtwork(): void {
+    if (mediaArtwork) URL.revokeObjectURL(mediaArtwork.url)
+    mediaArtwork = null
+  }
 
   // Keep navigator.mediaSession in sync with the current track + play
   // state. Chromium forwards this to OS-level media controls (Windows
@@ -1790,11 +1797,12 @@
   // and dedicated keyboard media keys both "just work" without any
   // native modules. The action handlers themselves are wired once in
   // onMount; only the metadata + playbackState change per track.
+  // Metadata only: no isPlaying read here, so play/pause doesn't rebuild it.
   $effect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return
     if (!playing) {
       navigator.mediaSession.metadata = null
-      navigator.mediaSession.playbackState = 'none'
+      dropMediaArtwork()
       return
     }
     const meta = { title: playing.title, artist: playing.artist, album: playing.sourceListTitle ?? '' }
@@ -1805,23 +1813,41 @@
     ]
     if (thumb && thumb.startsWith('media:')) {
       // MediaImage only accepts http(s)/data/blob, so a downloaded track's
-      // cached cover (media://thumb/…) goes to the OS as a blob: URL.
-      navigator.mediaSession.metadata = new MediaMetadata({ ...meta, artwork: [] })
+      // cached cover (media://thumb/…) goes to the OS as a blob: URL,
+      // fetched once per track.
       const trackId = playing.id
+      if (mediaArtwork?.id === trackId) {
+        navigator.mediaSession.metadata = new MediaMetadata({ ...meta, artwork: art(mediaArtwork.url) })
+        return
+      }
+      dropMediaArtwork()
+      navigator.mediaSession.metadata = new MediaMetadata({ ...meta, artwork: [] })
+      const gen = ++mediaArtworkGen
       void fetch(thumb)
         .then((r) => (r.ok ? r.blob() : null))
         .then((b) => {
-          if (!b || playing?.id !== trackId) return
-          if (mediaArtworkUrl) URL.revokeObjectURL(mediaArtworkUrl)
-          mediaArtworkUrl = URL.createObjectURL(b)
-          navigator.mediaSession.metadata = new MediaMetadata({ ...meta, artwork: art(mediaArtworkUrl) })
+          // A newer run (another track, or this one again) owns the artwork.
+          if (!b || gen !== mediaArtworkGen || playing?.id !== trackId) return
+          mediaArtwork = { id: trackId, url: URL.createObjectURL(b) }
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: playing.title,
+            artist: playing.artist,
+            album: playing.sourceListTitle ?? '',
+            artwork: art(mediaArtwork.url)
+          })
         })
         .catch(() => undefined)
     } else {
       // A remote YT thumbnail: Chromium fetches it and hands the bitmap to the OS.
+      mediaArtworkGen++
+      dropMediaArtwork()
       navigator.mediaSession.metadata = new MediaMetadata({ ...meta, artwork: thumb ? art(thumb) : [] })
     }
-    navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused'
+  })
+
+  $effect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return
+    navigator.mediaSession.playbackState = !playing ? 'none' : isPlaying ? 'playing' : 'paused'
   })
 
   // Push the current position/duration into the OS media session. A session
