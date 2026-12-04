@@ -5,7 +5,12 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { readFile, writeFile, rename } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { normalizeDefaultTab, type DefaultTab } from './settings-logic'
+import {
+  normalizeAutoContinue,
+  normalizeDefaultTab,
+  readAutoContinue,
+  type DefaultTab
+} from './settings-logic'
 import { addAnnounced } from './update-logic'
 
 // `kind` decides how the browser is handed to yt-dlp:
@@ -669,11 +674,11 @@ export async function setDefaultTab(tab: unknown): Promise<void> {
 
 // Similar tracks after the end of the list. On unless turned off.
 export async function getAutoContinue(): Promise<boolean> {
-  return (await readConfig()).autoContinue !== false
+  return readAutoContinue((await readConfig()).autoContinue)
 }
 
 export async function setAutoContinue(on: unknown): Promise<void> {
-  await writeConfig({ ...(await readConfig()), autoContinue: on === true })
+  await writeConfig({ ...(await readConfig()), autoContinue: normalizeAutoContinue(on) })
 }
 
 // App auto-update: download in the background and install on quit.

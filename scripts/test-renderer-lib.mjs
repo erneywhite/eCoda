@@ -21,7 +21,8 @@ import {
 } from '../src/renderer/src/lib/hotkeys.ts'
 import { isDownloadable, pendingDownloads } from '../src/renderer/src/lib/track-filters.ts'
 import { pluralForm, pluralRu, translate, translateCount } from '../src/renderer/src/i18n.ts'
-import { fallbackIndex, menuNavIndex, toastDuration } from '../src/renderer/src/lib/dialog-focus.ts'
+import { fallbackIndex, menuNavIndex, toastDuration, topmostIndex } from '../src/renderer/src/lib/dialog-focus.ts'
+import { emptyPlaylistKind } from '../src/renderer/src/lib/empty-playlist.ts'
 
 // ---- latest ----
 {
@@ -267,12 +268,60 @@ const kindOf = (msg, opts) => humanizeError(msg, 'playback', opts).kind
   assert.equal(fallbackIndex(0, 0), -1)
 }
 
+// ---- topmost dialog: DOM (paint) order, not open order ----
+{
+  // Items are DOM positions; isAfter compares them.
+  const after = (a, b) => a > b
+  assert.equal(topmostIndex([], after), -1)
+  // A chooser (DOM 1) opened after a confirm (DOM 3): the confirm is on top.
+  assert.equal(topmostIndex([3, 1], after), 0)
+  assert.equal(topmostIndex([1, 3], after), 1)
+  assert.equal(topmostIndex([1, 3, 2], after), 1)
+  // Same position (no order between them): the later-opened one wins.
+  assert.equal(topmostIndex([2, 2], () => false), 1)
+}
+
+// ---- empty playlist screen: no flip from "can't add" to "add here" ----
+{
+  const base = { id: 'VLPLmine', editableIds: null, editableFailed: false, library: null }
+  // Unknown yet: neutral.
+  assert.equal(emptyPlaylistKind(base), 'neutral')
+  // Known.
+  assert.equal(emptyPlaylistKind({ ...base, editableIds: new Set(['PLmine']) }), 'editable')
+  assert.equal(emptyPlaylistKind({ ...base, editableIds: new Set(['PLother']) }), 'neutral')
+  // Albums by flag or by id.
+  assert.equal(emptyPlaylistKind({ ...base, isAlbum: true }), 'album')
+  assert.equal(emptyPlaylistKind({ ...base, id: 'MPREb_x' }), 'album')
+  assert.equal(emptyPlaylistKind({ ...base, id: 'OLAK5uy_x' }), 'album')
+  // The editable list failed: the library's own playlists still count.
+  const library = [
+    { id: 'VLPLmine', type: 'playlist' },
+    { id: 'VLLM', type: 'playlist' },
+    { id: 'MPREb_a', type: 'album' }
+  ]
+  assert.equal(emptyPlaylistKind({ ...base, editableFailed: true, library }), 'editable')
+  assert.equal(emptyPlaylistKind({ ...base, id: 'PLnot', editableFailed: true, library }), 'neutral')
+  assert.equal(emptyPlaylistKind({ ...base, id: 'VLLM', editableFailed: true, library }), 'neutral')
+  assert.equal(emptyPlaylistKind({ ...base, editableFailed: true, library: null }), 'neutral')
+  // Before the failure the library alone doesn't decide.
+  assert.equal(emptyPlaylistKind({ ...base, library }), 'neutral')
+  assert.equal(emptyPlaylistKind({ ...base, id: null }), 'neutral')
+}
+
+// ---- copy: bulk download label, album empty state ----
+{
+  assert.equal(translate('ru', 'playlist.download.bulk', { n: 21 }), 'Скачать все (21)')
+  assert.equal(translate('en', 'playlist.download.bulk', { n: 1 }), 'Download all (1)')
+  assert.match(translate('ru', 'empty.album'), /альбом/i)
+  assert.match(translate('en', 'empty.album'), /album/i)
+}
+
 // ---- empty-state and a11y copy exists in both locales ----
 {
   const keys = [
     'home.empty', 'home.emptyText', 'home.offline', 'home.offlineText', 'home.retry', 'common.refresh',
     'empty.openHome', 'empty.openDownloaded', 'empty.openLibrary', 'empty.liked', 'empty.likedText',
-    'empty.playlist', 'empty.playlistText', 'empty.playlistReadOnly', 'empty.findTracks', 'empty.radio', 'empty.radioText',
+    'empty.playlist', 'empty.playlistText', 'empty.album', 'empty.findTracks', 'empty.radio', 'empty.radioText',
     'playlist.untitled',
     'downloaded.empty', 'downloaded.emptyText', 'library.empty', 'library.emptyText', 'library.openYtm',
     'search.empty', 'search.emptyText', 'search.clear', 'artist.empty',

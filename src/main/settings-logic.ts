@@ -8,3 +8,14 @@ export type DefaultTab = 'home' | 'library' | 'downloaded'
 export function normalizeDefaultTab(raw: unknown): DefaultTab {
   return raw === 'library' || raw === 'downloaded' ? raw : 'home'
 }
+
+// «Продолжать похожими треками». On unless explicitly turned off, so a
+// config written before 1.10 (no key) reads as on.
+export function readAutoContinue(raw: unknown): boolean {
+  return raw !== false
+}
+
+// Only a real `true` turns it on; anything else stored is off.
+export function normalizeAutoContinue(raw: unknown): boolean {
+  return raw === true
+}

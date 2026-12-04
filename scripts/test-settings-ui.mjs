@@ -268,6 +268,15 @@ assert.deepEqual(startEntry('library', 'DOWNLOADED'), { kind: 'library' })
     assert.ok(!/удаляются из плейлистов|from playlists/i.test(v), `${lang} cache hint: ${v}`)
   }
   assert.match(translate('ru', 'settings.cache.hint'), /с диска.*значок загрузки/)
+  // One name for the row's download control, in the settings hint and on
+  // the empty Downloaded screen alike.
+  assert.match(translate('ru', 'downloaded.emptyText'), /значок загрузки/)
+  assert.match(translate('en', 'settings.cache.hint'), /download icon/)
+  assert.match(translate('en', 'downloaded.emptyText'), /download icon/)
+  // The Downloaded subtitle reads the same on the Home tile and in the view.
+  for (const lang of ['ru', 'en']) {
+    assert.equal(translate(lang, 'downloaded.subtitle'), translate(lang, 'home.downloadedSub'))
+  }
 }
 
 console.log('test-settings-ui: all passed')

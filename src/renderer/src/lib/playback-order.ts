@@ -148,6 +148,10 @@ export interface PickInput<T extends OrderRow> {
   played?: ReadonlySet<string>
   // Autoplay tail: plays after the list ends, only with repeat 'off'.
   tail?: readonly T[]
+  // Shuffle with repeat 'off' when no similar tracks can follow (offline,
+  // setting off, the fetch failed or came back empty): once every row has
+  // played, keep drawing random rows instead of stopping.
+  endless?: boolean
 }
 
 function listPick<T extends OrderRow>(list: readonly T[], i: number): Pick<T> {
@@ -158,8 +162,10 @@ function tailPick<T extends OrderRow>(tail: readonly T[], i: number): Pick<T> {
   return { source: 'tail', track: tail[i], cursor: { key: rowKeyOf(tail[i]), index: i, tail: true } }
 }
 
-// Position of a tail cursor in the tail: exact when its row is found,
-// otherwise the index the next row would have.
+// Position of a tail cursor in the tail: exact when its row is found.
+// Tail rows are only ever appended, so a missing row means the tail was
+// dropped and fetched anew under the cursor: the new batch starts at 0
+// (its rows exclude what was already heard).
 export function locateInTail<T extends OrderRow>(
   tail: readonly T[],
   cursor: ListCursor
@@ -168,7 +174,7 @@ export function locateInTail<T extends OrderRow>(
   if (at && rowKeyOf(at) === cursor.key) return { index: cursor.index, exact: true }
   const i = nearest(tail, cursor.index, (r) => rowKeyOf(r) === cursor.key)
   if (i >= 0) return { index: i, exact: true }
-  return { index: Math.min(Math.max(cursor.index, 0), tail.length), exact: false }
+  return { index: 0, exact: false }
 }
 
 function firstInTail<T extends OrderRow>(
@@ -230,7 +236,10 @@ export function pickNext<T extends OrderRow>(inp: PickInput<T>): Pick<T> | null 
       // Only the current track is left: replay it.
       return firstInList(list, skipKeys)
     }
-    return intoTail()
+    const t = intoTail()
+    if (t || !inp.endless || !played) return t
+    const k = pickShuffleIndex(list, currentId, skipKeys, random)
+    return k >= 0 ? listPick(list, k) : null
   }
 
   // Explicit Next ignores repeat-one; the ended handler replays instead.

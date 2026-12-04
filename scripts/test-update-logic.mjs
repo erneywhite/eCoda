@@ -16,7 +16,11 @@ import {
   progressShouldEmit,
   updateNotificationText
 } from '../src/main/update-logic.ts'
-import { normalizeDefaultTab } from '../src/main/settings-logic.ts'
+import {
+  normalizeAutoContinue,
+  normalizeDefaultTab,
+  readAutoContinue
+} from '../src/main/settings-logic.ts'
 
 // compareVersions
 assert.equal(compareVersions('1.10.0', '1.9.0'), 1)
@@ -193,5 +197,18 @@ assert.equal(normalizeDefaultTab('downloaded'), 'downloaded')
 assert.equal(normalizeDefaultTab('library'), 'library')
 assert.equal(normalizeDefaultTab(42), 'home')
 assert.equal(normalizeDefaultTab('home'), 'home')
+
+// autoContinue: a config from before 1.10 (no key) reads as on; only an
+// explicit false turns it off. The setter stores only a real true.
+assert.equal(readAutoContinue(undefined), true)
+assert.equal(readAutoContinue(null), true)
+assert.equal(readAutoContinue(true), true)
+assert.equal(readAutoContinue(false), false)
+assert.equal(readAutoContinue({}.autoContinue), true)
+assert.equal(normalizeAutoContinue(true), true)
+assert.equal(normalizeAutoContinue('yes'), false)
+assert.equal(normalizeAutoContinue(1), false)
+assert.equal(normalizeAutoContinue(undefined), false)
+assert.equal(readAutoContinue(normalizeAutoContinue(false)), false)
 
 console.log('test-update-logic: all passed')

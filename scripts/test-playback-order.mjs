@@ -374,6 +374,15 @@ const next = (list, cursor, extra = {}) =>
   }
   assert.notEqual(translate('en', 'np.similar'), translate('ru', 'np.similar'))
   assert.equal(translate('ru', 'np.labelFromSimilar', { title: 'X' }), 'Сейчас играет · из «X» · похожие')
+  // Similar tracks follow albums, search results and radios too: the copy
+  // says "list", never "playlist", and doesn't name the list's last track.
+  for (const lang of ['ru', 'en']) {
+    for (const k of ['np.similarAfterList', 'np.similarHint', 'settings.autoContinue.hint']) {
+      assert.ok(!/плейлист|playlist/i.test(translate(lang, k)), `${lang} ${k}`)
+    }
+  }
+  assert.equal(translate('ru', 'np.similarAfterList'), 'после конца списка')
+  assert.match(translate('ru', 'np.similarHint'), /по последнему треку\./)
 }
 
 // 22. Failed tail rows don't count as upcoming: a new batch is still asked
@@ -476,6 +485,73 @@ const next = (list, cursor, extra = {}) =>
   const p = pickNext({ list: [A, B], cursor: c, currentId: 'S1', queue: [], shuffle: false, repeat: 'off', tail: [S1, S2] })
   assert.equal(p.source, 'tail')
   assert.equal(p.track, S2)
+}
+
+// 27. The tail is dropped and fetched anew under a tail cursor (the setting
+// toggled off and on, a list reset while a similar track plays): the cursor
+// row is gone, so the new batch plays from its first row and is listed whole.
+{
+  const N = ['N0', 'N1', 'N2', 'N3', 'N4'].map((id) => ({ id }))
+  const old = { key: 'T7', index: 7, tail: true }
+  const p = pickNext({ list: [A, B], cursor: old, currentId: 'T7', queue: [], shuffle: false, repeat: 'off', tail: N })
+  assert.equal(p.source, 'tail')
+  assert.equal(p.track.id, 'N0')
+  assert.deepEqual(p.cursor, { key: 'N0', index: 0, tail: true })
+  assert.deepEqual(
+    tailUpcoming(N, old, 'T7', 10).map((x) => x.track.id),
+    ['N0', 'N1', 'N2', 'N3', 'N4']
+  )
+  // Not due yet: five new rows are ahead.
+  assert.equal(
+    tailSeed({ list: [A, B], cursor: old, currentId: 'T7', shuffle: false, repeat: 'off', tail: N }),
+    null
+  )
+  // Prev from there goes back into the list.
+  assert.equal(pickPrevInList([A, B], old, 'T7', undefined, N).track, B)
+  // A cursor re-keyed to the playing track with an empty tail waits for a
+  // batch: nothing next yet, and a seed from the playing track is due.
+  const rekeyed = { key: 'T7', index: 0, tail: true }
+  assert.equal(
+    pickNext({ list: [A, B], cursor: rekeyed, currentId: 'T7', queue: [], shuffle: false, repeat: 'off', tail: [] }),
+    null
+  )
+  assert.equal(
+    tailSeed({ list: [A, B], cursor: rekeyed, currentId: 'T7', shuffle: false, repeat: 'off', tail: [] }),
+    'T7'
+  )
+}
+
+// 28. Shuffle with repeat 'off' when no similar tracks can follow: after
+// one pass it keeps drawing random rows (the pre-1.10 behaviour) instead
+// of stopping. With a tail, the tail still wins.
+{
+  const list = [A, B, C]
+  const all = new Set(['A', 'B', 'C'])
+  const sh = (extra) =>
+    pickNext({
+      list,
+      cursor: cur('A', 0),
+      currentId: 'A',
+      queue: [],
+      shuffle: true,
+      repeat: 'off',
+      random: () => 0,
+      played: all,
+      ...extra
+    })
+  assert.equal(sh({}), null)
+  const p = sh({ endless: true })
+  assert.equal(p.source, 'list')
+  assert.equal(p.track, B)
+  const S1 = { id: 'S1' }
+  assert.equal(sh({ endless: true, tail: [S1] }).track, S1)
+  // Rows left in the round still come first.
+  assert.equal(sh({ endless: true, played: new Set(['A', 'B']) }).track, C)
+  // A one-row list has nothing else to draw.
+  assert.equal(
+    pickNext({ list: [A], cursor: cur('A', 0), currentId: 'A', queue: [], shuffle: true, repeat: 'off', played: new Set(['A']), endless: true }),
+    null
+  )
 }
 
 console.log('playback-order: all tests passed')

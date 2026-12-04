@@ -17,8 +17,10 @@
     menuNavIndex,
     rememberFocus,
     toastDuration,
+    topDialog,
     type FocusReturn
   } from './lib/dialog-focus'
+  import { emptyPlaylistKind, type EmptyPlaylistKind } from './lib/empty-playlist'
   import {
     cursorFor,
     cursorForAny,
@@ -273,6 +275,8 @@
     const onOnline = (): void => {
       online = true
       if (view === 'home' && homeError?.kind === 'offline') void loadHome({ force: true })
+      // Ask for the editable list again (the empty-playlist screen).
+      if (editableFailed && editablePlaylistIds === null) editableFailed = false
     }
     const onOffline = (): void => {
       online = false
@@ -1161,12 +1165,14 @@
       })
     const base = { queued, similar, inTail, similarSoon }
     if (repeatMode === 'one') return { ...base, next: none, similar: none, mode: 'repeatOne' }
-    // Shuffle with every row already played (similar tracks follow): no
-    // random pick is left, so the list part shows as ended.
+    // Shuffle with every row already played and similar tracks to follow:
+    // no random pick is left, so the list part shows as ended. Without
+    // similar tracks to follow, shuffle goes on endlessly instead.
     const shuffleDone =
       shuffleMode &&
       autoContinue &&
       repeatMode === 'off' &&
+      (similar.length > 0 || similarSoon) &&
       pickShuffleIndex(p.sourceList, p.id, failedKeys, () => 0, listPlayed) < 0
     if (shuffleMode && !inTail && !shuffleDone) return { ...base, next: none, mode: 'shuffle' }
     if (shuffleDone && !inTail) return { ...base, next: none, mode: 'list' }
@@ -1367,6 +1373,8 @@
   // same fade on every tick. Resets on natural-end-of-fade + on every
   // manual track switch (so the NEXT track's end can fade as well).
   let crossfadeTriggered = $state(false)
+  // The latch above was set because no next track existed yet.
+  let crossfadeNoPick = false
   let crossfadeRaf: number | null = null
 
   // Sync element volume with master + per-audio gain. Runs whenever
@@ -2214,12 +2222,19 @@
   async function toggleShuffle(): Promise<void> {
     shuffleMode = !shuffleMode
     shufflePlan = null
+    // Shuffle switched on mid-list starts a fresh round over the whole
+    // list, not just the rows not yet reached in order.
+    if (shuffleMode) restartShuffleRound()
     maybeFetchTail()
     await window.api.settings.setShuffleMode(shuffleMode)
   }
 
   async function cycleRepeat(): Promise<void> {
+    const was = repeatMode
     repeatMode = repeatMode === 'off' ? 'all' : repeatMode === 'all' ? 'one' : 'off'
+    // Rows played while looping don't count as this round's.
+    if (was === 'all') restartShuffleRound()
+    shufflePlan = null
     maybeFetchTail()
     await window.api.settings.setRepeatMode(repeatMode)
   }
@@ -2272,6 +2287,9 @@
   //   const ok = await askConfirm(t('playlist.resetConfirm'))
   //   if (!ok) return
   let confirmDialog = $state<{
+    // Per question: a new question remounts the card, so focus starts on
+    // Cancel again and the alertdialog is announced anew.
+    id: number
     message: string
     confirmLabel: string
     cancelLabel: string
@@ -2279,6 +2297,7 @@
     resolve: (value: boolean) => void
   } | null>(null)
 
+  let confirmSeq = 0
   function askConfirm(
     message: string,
     opts: { confirmLabel?: string; cancelLabel?: string; danger?: boolean } = {}
@@ -2288,6 +2307,7 @@
     if (confirmDialog) confirmDialog.resolve(false)
     return new Promise<boolean>((resolve) => {
       confirmDialog = {
+        id: ++confirmSeq,
         message,
         confirmLabel: opts.confirmLabel ?? t('confirm.ok'),
         cancelLabel: opts.cancelLabel ?? t('confirm.cancel'),
@@ -2336,14 +2356,20 @@
   // moves again (see the .ctx-menu.kbd CSS).
   let ctxKbd = $state(false)
 
-  // Focus the first enabled item on every open (node reuse included, same
-  // reason as the clamp effect below), so arrows and Enter work right away.
+  // The menu was opened from the keyboard (ContextMenu key, Shift+F10).
+  let ctxFromKeyboard = false
+
+  // Focus on every open (node reuse included, same reason as the clamp
+  // effect below). From the keyboard: the first enabled item, so Enter
+  // works right away. From the mouse: the menu itself, so a stray Space or
+  // Enter activates nothing; the arrow keys move into the items.
   $effect(() => {
     const menu = ctxMenu
     const node = ctxMenuEl
     if (!menu || !node) return
     const raf = requestAnimationFrame(() => {
-      node.querySelector<HTMLElement>('.ctx-item:not(:disabled)')?.focus({ preventScroll: true })
+      const first = ctxFromKeyboard ? node.querySelector<HTMLElement>('.ctx-item:not(:disabled)') : null
+      ;(first ?? node).focus({ preventScroll: true })
     })
     return () => cancelAnimationFrame(raf)
   })
@@ -2354,6 +2380,13 @@
     if (e.key === 'Tab') {
       e.preventDefault()
       closeCtxMenu(true)
+      return
+    }
+    // Space or Enter on the menu itself (opened by the mouse): nothing to
+    // activate, and no playback hotkey either.
+    if ((e.key === ' ' || e.key === 'Enter') && e.target === node) {
+      e.preventDefault()
+      e.stopPropagation()
       return
     }
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return
@@ -2444,20 +2477,24 @@
   // Ids (without the VL prefix) of the playlists the user can edit, once
   // known: the empty-playlist screen only suggests adding tracks to those.
   let editablePlaylistIds = $state<ReadonlySet<string> | null>(null)
+  // The last ask for the editable list failed; asked again once the
+  // connection comes back.
+  let editableFailed = $state(false)
   function setAddablePlaylists(list: HomeItem[] | null): void {
     addablePlaylistsCache = list
     editablePlaylistIds = list ? new Set(list.map((p) => p.id.replace(/^VL/, ''))) : null
+    editableFailed = false
   }
   let editableLoadStarted = false
-  // True only for a playlist known to be the user's own (editable). Albums
-  // and saved playlists of other users can't take tracks; until the
-  // editable list is known the answer is false, so the empty screen never
-  // suggests adding where it can't be done.
-  function canAddToPlaylist(id: string | null, view: PlaylistView | null): boolean {
-    if (!id || view?.isAlbum) return false
-    const raw = id.replace(/^VL/, '')
-    if (raw.startsWith('MPREb_') || raw.startsWith('OLAK5uy_')) return false
-    return editablePlaylistIds !== null && editablePlaylistIds.has(raw)
+  // Empty-screen variant for a playlist (see lib/empty-playlist.ts).
+  function playlistEmptyKind(id: string | null, view: PlaylistView | null): EmptyPlaylistKind {
+    return emptyPlaylistKind({
+      id,
+      isAlbum: view?.isAlbum,
+      editableIds: editablePlaylistIds,
+      editableFailed,
+      library: libraryPlaylists?.items ?? null
+    })
   }
   // An empty ordinary playlist on screen: learn whether it is editable.
   $effect(() => {
@@ -2465,7 +2502,7 @@
     if (view !== 'playlist' || !id || playlistLoading || playlistError) return
     if (!playlistView || playlistView.tracks.length > 0 || playlistView.isAlbum) return
     if (isDownloadedId(id) || isLikedMusicId(id) || isRadioId(id)) return
-    if (editablePlaylistIds !== null) return
+    if (editablePlaylistIds !== null || editableFailed) return
     untrack(ensureEditableIds)
   })
   // Learns the editable list for an empty playlist screen (once per account).
@@ -2478,7 +2515,10 @@
       .then((list) => {
         if (gen === accountGen) setAddablePlaylists(list)
       })
-      .catch((err) => console.warn('[playlist] editable list failed:', err))
+      .catch((err) => {
+        console.warn('[playlist] editable list failed:', err)
+        if (gen === accountGen) editableFailed = true
+      })
       .finally(() => {
         editableLoadStarted = false
       })
@@ -2693,7 +2733,12 @@
         }
         return t
       })
-      if (changed) playing = { ...playing, sourceList: next }
+      if (changed) {
+        const old = playing.sourceList
+        playing = { ...playing, sourceList: next }
+        // Read back: $state hands out its own proxy of the new array.
+        if (latestList(playing.sourceList) !== old) listSuccessor.set(old, playing.sourceList)
+      }
     }
   }
 
@@ -2888,6 +2933,9 @@
       )
     }
     ctxKbd = false
+    // A right click reports button 2; the keyboard's context-menu event
+    // does not.
+    ctxFromKeyboard = event.button !== 2
     ctxMenu = {
       x: event.clientX,
       y: event.clientY,
@@ -3230,38 +3278,43 @@
         }
       }
       if (e.key === 'Escape') {
-        // Confirm dialog wins over context menu — both shouldn't be
-        // open at the same time, but if they are, dismissing the
-        // modal first matches user expectation.
-        if (confirmDialog) {
-          closeConfirm(false)
-          return
-        }
-        if (accessDialog) {
+        // The dialog painted on top closes first: the same one that holds
+        // focus and traps Tab (see topDialog). Dialogs come before the
+        // queue popover and the context menu.
+        const top = topDialog()?.dataset.dialog
+        if (top === 'access' && accessDialog) {
           accessDialog = null
           return
         }
-        // The profile step sits on top of the account step.
-        if (profileChooser && !miniMode) {
+        if (top === 'confirm' && confirmDialog) {
+          closeConfirm(false)
+          return
+        }
+        if (top === 'profile' && profileChooser) {
           closeProfileChooser()
           return
         }
-        if (accountChooser && !miniMode) {
+        if (top === 'account' && accountChooser) {
           closeAccountChooser()
           return
         }
-        if (addModal) {
+        if (top === 'add' && addModal) {
           closeAddToPlaylist()
           return
         }
         if (queueOpen) {
+          // Focus inside the popover would drop to <body> when it closes:
+          // back to the button that opened it.
+          const inside = document.activeElement?.closest('.queue-pop')
           queueOpen = false
+          if (inside) document.querySelector<HTMLElement>('.queue-btn')?.focus({ preventScroll: true })
           return
         }
         if (ctxMenu) closeCtxMenu(true)
       } else if (
         e.key === 'Enter' &&
         confirmDialog &&
+        topDialog()?.dataset.dialog === 'confirm' &&
         !(e.target instanceof Element && e.target.closest('button, a, input, select, textarea'))
       ) {
         // Enter on the card itself confirms. On a focused button (the dialog
@@ -3485,21 +3538,10 @@
     }
   })
 
-  // Move focus into the chooser when it opens, so Tab/Enter stop acting on
-  // the controls behind the backdrop: the selected (or first) account row.
+  // The chooser card. dialogFocus moves focus into it when it opens (the
+  // selected, else the first account row), unless a dialog painted on top
+  // of it holds focus; then it gets focus once that one closes.
   let acctChooserEl = $state<HTMLElement | null>(null)
-  $effect(() => {
-    const el = acctChooserEl
-    if (!accountChooser || !el) return
-    const raf = requestAnimationFrame(() => {
-      const target =
-        el.querySelector<HTMLElement>('.acct-row[aria-pressed="true"]:not(:disabled)') ??
-        el.querySelector<HTMLElement>('.acct-row:not(:disabled)') ??
-        el
-      target.focus()
-    })
-    return () => cancelAnimationFrame(raf)
-  })
 
   function closeAccountChooser(): void {
     accountChooser = null
@@ -3607,20 +3649,8 @@
     }
   })
 
-  // Focus into the profile step when it opens (same as the account step).
+  // The profile step card (focus handled by dialogFocus, as the account step).
   let profChooserEl = $state<HTMLElement | null>(null)
-  $effect(() => {
-    const el = profChooserEl
-    if (!profileChooser || !el) return
-    const raf = requestAnimationFrame(() => {
-      const target =
-        el.querySelector<HTMLElement>('.acct-row[aria-pressed="true"]:not(:disabled)') ??
-        el.querySelector<HTMLElement>('.acct-row:not(:disabled)') ??
-        el
-      target.focus()
-    })
-    return () => cancelAnimationFrame(raf)
-  })
 
   function closeProfileChooser(): void {
     profileChooser = null
@@ -4031,8 +4061,8 @@
         }
       } catch (e) {
         if (!tk.isCurrent()) return false
-        // A failed radio shows the same empty state with Retry (the error
-        // text itself is not shown for radio, see the view).
+        // A failed radio sets playlistError: the view shows the real reason
+        // with Retry (the empty state is only for an empty result).
         console.warn('[radio] related tracks failed for', seedId, e)
         playlistError = presentError(e, 'playlist')
         if (playlistView) playlistView = { ...playlistView, tracks: [] }
@@ -4252,7 +4282,7 @@
     track: SearchResult,
     sourceList: SearchResult[],
     sourceContext?: { id?: string; title?: string },
-    opts: { origin?: PlayOrigin; cursor?: ListCursor | null; fresh?: boolean } = {}
+    opts: { origin?: PlayOrigin; cursor?: ListCursor | null; fresh?: boolean; intoTail?: boolean } = {}
   ): Promise<void> {
     // Refuse to start an unavailable row — the stream resolve would
     // fail with a hard 404 anyway. UI also disables the click handler on
@@ -4278,12 +4308,22 @@
     else if (opts.cursor !== undefined) cursor = opts.cursor
     // Without an explicit cursor a similar (tail) track keeps a tail
     // cursor, so its end continues the tail rather than the list start.
-    else if (playing && sourceList === playing.sourceList) cursor = cursorForAny(sourceList, autoTail, track)
+    else if (playing && latestList(sourceList) === playing.sourceList) cursor = cursorForAny(sourceList, autoTail, track)
     else cursor = cursorFor(sourceList, track)
     try {
       const r = await window.api.resolveAudio(track.id, { fresh })
       // A newer request owns the player now.
       if (!isCurrent(gen)) return
+      // «Продолжать похожими треками» turned off while a Next or an
+      // advance into the similar tracks was resolving: it doesn't play.
+      // Keyed on the pick, not the cursor: a queued track played while the
+      // cursor sits in the tail is not a similar track and must still play.
+      if (opts.intoTail && !autoContinue && (origin === 'next' || origin === 'auto')) {
+        endRequest(gen)
+        if (origin === 'auto') isPlaying = false
+        playStatus = playing?.streamUrl ? 'playing' : 'idle'
+        return
+      }
       await commitTrack(gen, track, r, { sourceList, context: sourceContext, cursor }, 'hard', origin)
     } catch (e) {
       onRequestFailed(gen, origin, track, sourceList, sourceContext, cursor, e)
@@ -4351,16 +4391,30 @@
     // Another list (another playlist, search, radio) drops the similar
     // tracks fetched for the old one.
     const prevP = playing
+    // A pick taken from an array that was replaced in place meanwhile (a
+    // like, a reorder) belongs to the same list: use its live array.
+    const liveList = latestList(src.sourceList)
+    let cursor = src.cursor
+    if (liveList !== src.sourceList && cursor && !cursor.tail) cursor = rebaseCursor(liveList, cursor, track.id)
     const sameList =
       !!prevP &&
-      (src.sourceList === prevP.sourceList ||
-        (!!src.context?.id && src.context.id === prevP.sourceListId))
+      (liveList === prevP.sourceList || (!!src.context?.id && src.context.id === prevP.sourceListId))
     // Replaying the same list (its Play button, a row click, Retry on a list
     // row) starts it over too: the similar tracks fetched at its last end
     // and the rows played so far are dropped, so the next end fetches a new
     // batch. Tracks heard this session stay excluded via sessionPlayed.
-    if (!sameList || (origin === 'user' && !!src.cursor && !src.cursor.tail)) resetAutoplay()
-    markPlayed(track, src.cursor, origin, src.sourceList)
+    // Leaving the similar tracks forward for the list start (repeat 'all'
+    // switched on in the tail) drops them as well: they were heard, and
+    // the list's next end brings a new batch.
+    const forward = origin === 'next' || origin === 'auto' || origin === 'crossfade'
+    const leftTail = forward && !!prevP?.cursor?.tail && !!cursor && !cursor.tail
+    if (!sameList || leftTail || (origin === 'user' && !!cursor && !cursor.tail)) {
+      resetAutoplay()
+      // A similar track committed right after the drop keeps a tail cursor
+      // at the start, so the next batch (seeded by it) plays from row 0.
+      if (cursor?.tail) cursor = { key: rowKeyOf(track), index: 0, tail: true }
+    }
+    markPlayed(track, cursor, origin, liveList)
     playing = {
       id: track.id,
       // Prefer the title we already have from InnerTube (full UTF-8 via
@@ -4371,10 +4425,10 @@
       format: r.format,
       streamUrl: r.streamUrl,
       thumbnail: track.thumbnail,
-      sourceList: src.sourceList,
+      sourceList: liveList,
       sourceListId: src.context?.id,
       sourceListTitle: src.context?.title,
-      cursor: src.cursor,
+      cursor,
       expiresAt: r.expiresAt ?? null
     }
     playStatus = 'playing'
@@ -4531,6 +4585,15 @@
     return autoContinue ? listPlayed : undefined
   }
 
+  // Shuffle with repeat 'off' falls back to the endless random order when
+  // no similar tracks can follow the pass (offline, the fetch failed or
+  // came back empty, the seed was already asked).
+  function shuffleEndless(): boolean {
+    if (!shuffleMode || repeatMode !== 'off' || !autoContinue || !playing) return false
+    if (tailUpcoming(autoTail, playing.cursor, playing.id, 1, failedKeys).length > 0) return false
+    return !tailCanArrive()
+  }
+
   function computeNextPick(): OrderPick<SearchResult> | null {
     if (!playing) return null
     return pickNext({
@@ -4543,7 +4606,8 @@
       skipKeys: failedKeys,
       shuffleHint: ensureShufflePlan(),
       played: shufflePlayed(),
-      tail: autoTail
+      tail: autoTail,
+      endless: shuffleEndless()
     })
   }
 
@@ -4563,7 +4627,11 @@
       await playTrack(pick.track, list, playingContext(), { origin, cursor: playing.cursor })
       return
     }
-    await playTrack(pick.track, list, playingContext(), { origin, cursor: pick.cursor })
+    await playTrack(pick.track, list, playingContext(), {
+      origin,
+      cursor: pick.cursor,
+      intoTail: pick.source === 'tail'
+    })
   }
 
   // Next button, hotkey, tray, SMTC. Ignores repeat-one (that only applies
@@ -4571,9 +4639,12 @@
   async function playNext(): Promise<void> {
     if (!playing) return
     let pick = computeNextPick()
-    // End of the list: similar tracks, once fetched.
-    if (!pick && (await waitForTail())) {
-      if (userRequestPending()) return
+    // End of the list: similar tracks, once fetched. Picked again after
+    // the wait even when the fetch failed: the queue may have changed.
+    if (!pick && tailCanArrive()) {
+      const gen = committedGen
+      await waitForTail()
+      if (!playing || committedGen !== gen || userRequestPending()) return
       pick = computeNextPick()
     }
     if (!pick) return
@@ -4606,16 +4677,18 @@
       const token = ++advanceToken
       advanceWaiting = true
       playStatus = 'resolving'
-      let fetched = false
       try {
-        fetched = await waitForTail()
+        await waitForTail()
       } finally {
         if (token === advanceToken) advanceWaiting = false
       }
       // A click, a Play press or a recovery during the wait owns the
       // player now.
       if (!playing || committedGen !== gen || token !== advanceToken || userRequestPending()) return
-      if (fetched) pick = computeNextPick()
+      // Picked again whether or not the fetch brought anything: a track
+      // queued during the wait still plays, and a failed fetch lets
+      // shuffle fall back to its endless order.
+      pick = computeNextPick()
     }
     if (!pick) {
       isPlaying = false
@@ -4711,14 +4784,43 @@
   const SESSION_PLAYED_CAP = 500
   let sessionPlayed = new Set<string>()
 
-  function resetAutoplay(): void {
+  // Drops the similar tracks. A similar track playing right now keeps a
+  // tail cursor re-keyed to itself at the start, so the next batch is
+  // seeded by it and plays from its first row (the old index would point
+  // past the new batch).
+  function dropTail(): void {
     tailGen++
     tailFetch = null
     tailFetching = false
     tailSeedsTried = new Set()
     autoTail = []
     tailExhausted = false
+    if (playing?.cursor?.tail) playing.cursor = { key: playing.id, index: 0, tail: true }
+  }
+
+  function resetAutoplay(): void {
+    dropTail()
     listPlayed = new Set()
+  }
+
+  // A new shuffle round: only the playing list row counts as played.
+  function restartShuffleRound(): void {
+    const c = playing?.cursor
+    listPlayed = c && !c.tail ? new Set([c.key]) : new Set()
+  }
+
+  // In-place list updates (a like, a reorder) replace the playing list's
+  // array. Each old array points at its replacement, so a pick taken from
+  // the old array still counts as the same list when it commits.
+  const listSuccessor = new WeakMap<SearchResult[], SearchResult[]>()
+  function latestList(list: SearchResult[]): SearchResult[] {
+    let l = list
+    for (let i = 0; i < 32; i++) {
+      const n = listSuccessor.get(l)
+      if (!n || n === l) break
+      l = n
+    }
+    return l
   }
 
   function markPlayed(
@@ -4819,8 +4921,16 @@
           tailFetching = false
         }
       }
+      if (gen !== tailGen) return
+      // The fade window may have opened while the fetch ran and found no
+      // next track: let it try again now (into the new rows, or into
+      // shuffle's endless fallback after a failure).
+      if (crossfadeTriggered && crossfadeNoPick && !crossfadeActive && !pending) {
+        crossfadeTriggered = false
+      }
+      crossfadeNoPick = false
       // Warm the first similar tracks now that they are known.
-      if (gen === tailGen) prefetchUpcoming()
+      prefetchUpcoming()
     })()
   }
 
@@ -4831,12 +4941,9 @@
       maybeFetchTail()
     } else {
       // Already playing a similar track: it finishes, nothing follows.
-      tailGen++
-      tailFetch = null
-      tailFetching = false
-      tailSeedsTried = new Set()
-      autoTail = []
-      tailExhausted = false
+      // A Next or a fade into the similar tracks still resolving is
+      // dropped when it lands (see playTrack / startCrossfade).
+      dropTail()
     }
     await window.api.settings.setAutoContinue(on)
   }
@@ -5146,6 +5253,9 @@
     // failed resolve) is not retried on every timeupdate.
     crossfadeTriggered = true
     const pick = computeNextPick()
+    // No next track (yet): a tail fetch landing in the window releases
+    // the latch (see maybeFetchTail).
+    crossfadeNoPick = !pick
     if (!pick || !playing) return
     const track = pick.track
     const cursorAtPick = pick.source === 'queue' ? playing.cursor : pick.cursor
@@ -5172,7 +5282,9 @@
           !seeking &&
           Number.isFinite(remaining) &&
           remaining <= crossfadeDuration + 1)
-      if (repeatMode === 'one' || !stillDue) {
+      // A fade into the similar tracks after the setting was turned off
+      // doesn't start either.
+      if (repeatMode === 'one' || !stillDue || (pick.source === 'tail' && !autoContinue)) {
         endRequest(gen)
         crossfadeTriggered = false
         return
@@ -5324,7 +5436,10 @@
     if (!playing || !playlistView || !openPlaylistId) return
     if (playing.sourceListId !== openPlaylistId) return
     const list = playlistView.tracks
+    const old = playing.sourceList
     playing = { ...playing, sourceList: list, cursor: rebaseCursor(list, playing.cursor, playing.id) }
+    // Skip a link that would close a cycle (A→B then B→A).
+    if (old !== playing.sourceList && latestList(playing.sourceList) !== old) listSuccessor.set(old, playing.sourceList)
     shufflePlan = null
     persistSessionFull()
   }
@@ -6343,16 +6458,17 @@
           {:else if playlistLoading}
             <div class="spinner"></div>
           {/if}
-          <!-- A radio that failed to load uses its empty state (with Retry)
-               below instead of the raw error. -->
-          {#if playlistError && !isRadioId(openPlaylistId)}
+          <!-- A failed load (radio included) shows the real reason with
+               Retry; the empty states below are only for a load that
+               succeeded with no tracks. -->
+          {#if playlistError}
             <p class="status error" role="alert">{errText(playlistError)}</p>
             {#if openPlaylistId}
               {@const retryId = openPlaylistId}
               <button onclick={() => void loadPlaylistData(retryId)}>{t('err.retry')}</button>
             {/if}
           {/if}
-          {#if !playlistLoading && (!playlistError || isRadioId(openPlaylistId)) && playlistView && playlistView.tracks.length === 0}
+          {#if !playlistLoading && !playlistError && playlistView && playlistView.tracks.length === 0}
             {#if isDownloadedId(openPlaylistId)}
               {@render emptyState(EMPTY_ICONS.download, t('downloaded.empty'), t('downloaded.emptyText'), [
                 { label: t('empty.openLibrary'), onClick: openLibrary, primary: true }
@@ -6366,14 +6482,19 @@
               {@render emptyState(EMPTY_ICONS.radio, t('empty.radio'), t('empty.radioText'), [
                 { label: t('home.retry'), onClick: () => { if (radioId) void loadPlaylistData(radioId) }, primary: true }
               ])}
-            {:else if canAddToPlaylist(openPlaylistId, playlistView)}
-              {@render emptyState(EMPTY_ICONS.playlist, t('empty.playlist'), t('empty.playlistText'), [
-                { label: t('empty.findTracks'), onClick: focusSearch, primary: true }
-              ])}
             {:else}
-              <!-- Albums, playlists the user can't edit (or not known yet):
-                   no add hint, no action. -->
-              {@render emptyState(EMPTY_ICONS.playlist, t('empty.playlistReadOnly'), null, [])}
+              {@const kind = playlistEmptyKind(openPlaylistId, playlistView)}
+              {#if kind === 'editable'}
+                {@render emptyState(EMPTY_ICONS.playlist, t('empty.playlist'), t('empty.playlistText'), [
+                  { label: t('empty.findTracks'), onClick: focusSearch, primary: true }
+                ])}
+              {:else if kind === 'album'}
+                {@render emptyState(EMPTY_ICONS.playlist, t('empty.album'), null, [])}
+              {:else}
+                <!-- Playlists of other users, or editability not known yet:
+                     same heading, no add hint, no action. -->
+                {@render emptyState(EMPTY_ICONS.playlist, t('empty.playlist'), null, [])}
+              {/if}
             {/if}
           {/if}
           {#if playlistView && playlistView.tracks.length > 0}
@@ -8182,6 +8303,7 @@
         aria-modal="true"
         aria-labelledby="add-modal-title"
         tabindex="-1"
+        data-dialog="add"
         bind:this={addCardEl}
         use:dialogFocus={{ initial: '.add-search, .add-tile:not(:disabled)', fallback: 'node' }}
       >
@@ -8304,8 +8426,9 @@
         aria-modal="true"
         aria-labelledby="prof-chooser-title"
         tabindex="-1"
+        data-dialog="profile"
         bind:this={profChooserEl}
-        use:dialogFocus={{ initial: null }}
+        use:dialogFocus={{ initial: ['.acct-row[aria-pressed="true"]:not(:disabled)', '.acct-row:not(:disabled)'], fallback: 'node' }}
       >
         <h3 class="access-title" id="prof-chooser-title">
           {t('profile.chooser.title', { browser: profBrowser })}
@@ -8349,8 +8472,9 @@
         aria-modal="true"
         aria-labelledby="acct-chooser-title"
         tabindex="-1"
+        data-dialog="account"
         bind:this={acctChooserEl}
-        use:dialogFocus={{ initial: null }}
+        use:dialogFocus={{ initial: ['.acct-row[aria-pressed="true"]:not(:disabled)', '.acct-row:not(:disabled)'], fallback: 'node' }}
       >
         <h3 class="access-title" id="acct-chooser-title">{t('account.chooser.title')}</h3>
         <div class="confirm-message">
@@ -8377,6 +8501,7 @@
        look. ESC = cancel (wired in onMount alongside the ctx-menu
        handler), click on backdrop also cancels. -->
   {#if confirmDialog}
+    {#key confirmDialog.id}
     <!-- Backdrop click cancels; ESC handled globally in onMount's
          onWindowKeyDown so the dialog itself only needs the visual
          shell, the buttons handle their own keyboard. -->
@@ -8394,6 +8519,7 @@
         aria-modal="true"
         aria-labelledby="confirm-message"
         tabindex="-1"
+        data-dialog="confirm"
         use:dialogFocus={{ initial: '.confirm-btn.cancel' }}
       >
         <div class="confirm-message" id="confirm-message">{confirmDialog.message}</div>
@@ -8411,6 +8537,7 @@
         </div>
       </div>
     </div>
+    {/key}
   {/if}
 
   <!-- macOS Full Disk Access prompt. macOS gives apps no way to request
@@ -8433,6 +8560,7 @@
         aria-labelledby="access-title"
         aria-describedby="access-body"
         tabindex="-1"
+        data-dialog="access"
         use:dialogFocus={{ initial: '.confirm-btn.ok' }}
       >
         <h3 class="access-title" id="access-title">{t('access.title')}</h3>
@@ -11863,6 +11991,11 @@
      Fixed-positioned at the user's cursor; dismissed on outside-click
      or ESC (wired in onMount). Renders at the document root so it can
      punch out of any overflow:hidden ancestor. */
+  /* Focused itself after a mouse open (see the ctx-menu focus effect): no
+     ring on the whole menu, the items show theirs. */
+  .ctx-menu:focus {
+    outline: none;
+  }
   .ctx-menu {
     position: fixed;
     z-index: 1000;

@@ -22,10 +22,10 @@ export function focusableIn(root: HTMLElement): HTMLElement[] {
 }
 
 export interface DialogFocusOptions {
-  // Selector of the element to focus on open. Missing: the first focusable
-  // element. `null`: leave the initial focus to the caller (the account and
-  // profile choosers pick their selected row themselves).
-  initial?: string | null
+  // Selector of the element to focus on open, or a list tried in order.
+  // Missing: the first focusable element. `null`: leave the initial focus
+  // to the caller.
+  initial?: string | readonly string[] | null
   // Where focus goes when `initial` matches nothing: the first focusable
   // element (default) or the card itself.
   fallback?: 'first' | 'node'
@@ -83,12 +83,63 @@ export function rememberFocus(el: HTMLElement | null): FocusReturn {
   }
 }
 
-// Open dialogs, topmost last. Only the topmost one traps Tab.
-const stack: HTMLElement[] = []
+// Index of the topmost item: the dialogs share one backdrop z-index, so
+// the one later in the DOM paints over the others. `isAfter(a, b)` says
+// whether a comes after b in the document; on a tie the later-opened item
+// wins. -1 for an empty list.
+export function topmostIndex<T>(items: readonly T[], isAfter: (a: T, b: T) => boolean): number {
+  let best = -1
+  for (let i = 0; i < items.length; i++) {
+    if (best < 0 || !isAfter(items[best], items[i])) best = i
+  }
+  return best
+}
+
+interface OpenDialog {
+  node: HTMLElement
+  opts: DialogFocusOptions
+  // Focus before this dialog opened, and, when that element sat inside
+  // another open dialog, that dialog's own return target.
+  previous: FocusReturn
+  previousEl: HTMLElement | null
+  outer: OpenDialog | null
+}
+
+// Open dialogs in the order they opened. The topmost one (by DOM order,
+// which is the paint order) traps Tab and takes focus.
+const stack: OpenDialog[] = []
+
+function domAfter(a: OpenDialog, b: OpenDialog): boolean {
+  if (a.node === b.node) return false
+  return !!(b.node.compareDocumentPosition(a.node) & Node.DOCUMENT_POSITION_FOLLOWING)
+}
+
+function topEntry(): OpenDialog | undefined {
+  const i = topmostIndex(stack, domAfter)
+  return i >= 0 ? stack[i] : undefined
+}
+
+// The topmost open dialog card, for the Escape handling outside.
+export function topDialog(): HTMLElement | null {
+  return topEntry()?.node ?? null
+}
+
+function focusInitial(d: OpenDialog): void {
+  const { node, opts } = d
+  if (opts.initial === null) return
+  const sels = opts.initial === undefined ? [] : typeof opts.initial === 'string' ? [opts.initial] : opts.initial
+  let picked: HTMLElement | null = null
+  for (const sel of sels) {
+    picked = node.querySelector<HTMLElement>(sel)
+    if (picked) break
+  }
+  const target = picked ?? (opts.fallback === 'node' ? node : (focusableIn(node)[0] ?? node))
+  target.focus()
+}
 
 function onDocumentKeyDown(e: KeyboardEvent): void {
   if (e.key !== 'Tab' || e.defaultPrevented) return
-  const node = stack[stack.length - 1]
+  const node = topEntry()?.node
   if (!node) return
   const items = focusableIn(node)
   const active = document.activeElement
@@ -109,31 +160,45 @@ function onDocumentKeyDown(e: KeyboardEvent): void {
   }
 }
 
+function restoreFrom(d: OpenDialog): void {
+  // The element focused before this dialog sat in a dialog that has
+  // closed since: give focus to what that dialog would have returned to.
+  if (d.previousEl && !d.previousEl.isConnected && d.outer) restoreFrom(d.outer)
+  else d.previous.restore()
+}
+
 export function dialogFocus(
   node: HTMLElement,
   opts: DialogFocusOptions = {}
 ): { destroy: () => void } {
-  const previous = rememberFocus(
+  const prevEl =
     document.activeElement instanceof HTMLElement && document.activeElement !== document.body
       ? document.activeElement
       : null
-  )
+  const entry: OpenDialog = {
+    node,
+    opts,
+    previous: rememberFocus(prevEl),
+    previousEl: prevEl,
+    outer: (prevEl && stack.find((d) => d.node.contains(prevEl))) || null
+  }
   if (stack.length === 0) document.addEventListener('keydown', onDocumentKeyDown, true)
-  stack.push(node)
+  stack.push(entry)
   let raf = 0
   if (opts.initial !== null) {
     raf = requestAnimationFrame(() => {
+      // Opened under another dialog (earlier in the DOM): it takes focus
+      // once the one on top closes.
+      if (topEntry() !== entry) return
       // Something inside already took focus (autofocus, a click): keep it.
       if (document.activeElement && node.contains(document.activeElement) && document.activeElement !== node) return
-      const picked = opts.initial ? node.querySelector<HTMLElement>(opts.initial) : null
-      const target = picked ?? (opts.fallback === 'node' ? node : (focusableIn(node)[0] ?? node))
-      target.focus()
+      focusInitial(entry)
     })
   }
   return {
     destroy() {
       cancelAnimationFrame(raf)
-      const i = stack.lastIndexOf(node)
+      const i = stack.lastIndexOf(entry)
       if (i >= 0) stack.splice(i, 1)
       if (stack.length === 0) document.removeEventListener('keydown', onDocumentKeyDown, true)
       // Give focus back only when it would otherwise be lost (still inside
@@ -142,13 +207,19 @@ export function dialogFocus(
       const active = document.activeElement
       const lost = !active || active === document.body || node.contains(active)
       if (!lost) return
-      previous.restore()
+      // Another dialog is still open: focus goes into the one now on top.
+      const top = topEntry()
+      if (top) {
+        focusInitial(top)
+        return
+      }
+      restoreFrom(entry)
       // The action that closed the dialog may still remove the opener (an
       // optimistic row removal lands on the next update): check once more
       // after it.
       requestAnimationFrame(() => {
         const now = document.activeElement
-        if (!now || now === document.body) previous.restore()
+        if (stack.length === 0 && (!now || now === document.body)) restoreFrom(entry)
       })
     }
   }
