@@ -102,13 +102,51 @@ export interface RecentPlaylist {
   thumbnail: string
 }
 
-export type UpdaterEvent =
-  | { kind: 'checking' }
-  | { kind: 'available'; version: string; releaseNotes?: string | null }
-  | { kind: 'not-available'; currentVersion: string }
-  | { kind: 'progress'; percent: number; transferred: number; total: number }
-  | { kind: 'downloaded'; version: string }
-  | { kind: 'error'; message: string }
+export type UpdatePhase =
+  | 'disabled'
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'error'
+
+export interface UpdateState {
+  // app.getVersion()
+  currentVersion: string
+  phase: UpdatePhase
+  // Set only when phase === 'disabled'.
+  disabledReason: 'dev' | 'unsupported' | null
+  // Newest version found; always null when phase is idle / up-to-date / disabled.
+  version: string | null
+  // === (version !== null); drives the sidebar and «О программе» dot.
+  hasUpdate: boolean
+  // 0..100 float while downloading, else null.
+  percent: number | null
+  // Bytes, while downloading.
+  transferred: number | null
+  total: number | null
+  recommended: boolean
+  // Text after `recommended:`; null if none. Plain text, max 200 chars.
+  recommendedReason: string | null
+  // This version failed to install before, so it is never automatic.
+  failed: boolean
+  // «Обновляться автоматически», default true.
+  autoUpdate: boolean
+  // Downloaded (or staged on macOS) and WILL install on quit.
+  installOnQuit: boolean
+  // The user asked to install; the app restarts when the download ends.
+  installAfterDownload: boolean
+  // ms epoch of the last successful check.
+  checkedAt: number | null
+  // Raw message; the renderer shows it via presentError(error, 'updater').
+  error: string | null
+  errorStage: 'check' | 'download' | 'install' | null
+}
+
+export type DefaultTab = 'home' | 'library' | 'downloaded'
 
 export interface YtdlpVersionInfo {
   active: string | null
@@ -311,14 +349,21 @@ export interface EcodaApi {
     check: () => Promise<{ result: YtdlpCheckResult; info: YtdlpVersionInfo }>
   }
   updater: {
-    check: () => Promise<boolean>
-    download: () => Promise<void>
-    install: () => Promise<boolean>
-    onEvent: (cb: (e: UpdaterEvent) => void) => () => void
+    getState: () => Promise<UpdateState>
+    // Manual check. Never rejects; a no-op while downloading / installing / busy.
+    check: () => Promise<UpdateState>
+    // downloaded: restart and install now. available, or error with a
+    // version: download, then restart. downloading: restart when it ends.
+    install: () => Promise<{ ok: boolean }>
+    setAutoUpdate: (on: boolean) => Promise<UpdateState>
+    // Full snapshot on every change (progress at most once per integer % or 500 ms).
+    onState: (cb: (s: UpdateState) => void) => () => void
+    onReveal: (cb: () => void) => () => void
   }
   settings: {
-    getDefaultTab: () => Promise<'home' | 'search' | 'library'>
-    setDefaultTab: (tab: 'home' | 'search' | 'library') => Promise<void>
+    // A stored 'search' or unknown value reads as 'home'.
+    getDefaultTab: () => Promise<DefaultTab>
+    setDefaultTab: (tab: DefaultTab) => Promise<void>
     getPinned: () => Promise<PinnedPlaylist[]>
     togglePin: (item: PinnedPlaylist) => Promise<boolean>
     updatePinSnapshot: (item: PinnedPlaylist) => Promise<void>

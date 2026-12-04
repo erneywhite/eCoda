@@ -148,6 +148,13 @@ export function stopYtdlpDaemon(): void {
   daemonPool = null
 }
 
+// Synchronous hard kill of the daemon pool, for the moment before the app
+// installer starts.
+export function killYtdlpDaemonNow(): void {
+  daemonPool?.killNow()
+  daemonPool = null
+}
+
 // A newer yt-dlp was just installed. Daemons have the old zipapp imported,
 // so they need a restart — but killing one mid-resolve would fail the
 // user's click. Wait until the pool is idle, then drop it; the next

@@ -3,6 +3,8 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { readFile, writeFile, rename } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { normalizeDefaultTab, type DefaultTab } from './settings-logic'
+import { addAnnounced } from './update-logic'
 
 // `kind` decides how the browser is handed to yt-dlp:
 //  - 'native'       — yt-dlp knows this browser; pass the id directly
@@ -305,7 +307,7 @@ export function checkBrowserAccess(id: string): BrowserAccess {
   }
 }
 
-export type DefaultTab = 'home' | 'search' | 'library'
+export type { DefaultTab } from './settings-logic'
 export type Lang = 'ru' | 'en'
 // Audio quality preset for new downloads. Maps to a yt-dlp `-f` format
 // selector at download time — the picker reaches into YouTube's own
@@ -442,7 +444,15 @@ export interface EqualizerState {
 
 interface Config {
   browser?: string
-  defaultTab?: DefaultTab
+  // Raw stored value; read through normalizeDefaultTab ('search' from
+  // older versions becomes 'home').
+  defaultTab?: string
+  // «Обновляться автоматически». Missing = true.
+  autoUpdate?: boolean
+  // Version whose install failed once; never installed automatically again.
+  updateFailedVersion?: string
+  // Recommended versions already announced by a notification, newest first.
+  updateAnnouncedRecommended?: string[]
   lang?: Lang
   audioQuality?: AudioQuality
   shuffleMode?: boolean
@@ -537,11 +547,43 @@ export async function disconnect(): Promise<void> {
 // Preference for which view eCoda opens on startup. 'home' by default
 // when nothing is set yet.
 export async function getDefaultTab(): Promise<DefaultTab> {
-  return (await readConfig()).defaultTab ?? 'home'
+  return normalizeDefaultTab((await readConfig()).defaultTab)
 }
 
-export async function setDefaultTab(tab: DefaultTab): Promise<void> {
-  await writeConfig({ ...(await readConfig()), defaultTab: tab })
+export async function setDefaultTab(tab: unknown): Promise<void> {
+  await writeConfig({ ...(await readConfig()), defaultTab: normalizeDefaultTab(tab) })
+}
+
+// App auto-update: download in the background and install on quit.
+export async function getAutoUpdate(): Promise<boolean> {
+  return (await readConfig()).autoUpdate !== false
+}
+
+export async function setAutoUpdate(on: boolean): Promise<void> {
+  await writeConfig({ ...(await readConfig()), autoUpdate: on === true })
+}
+
+export async function getUpdateFailedVersion(): Promise<string | null> {
+  const v = (await readConfig()).updateFailedVersion
+  return typeof v === 'string' && v !== '' ? v : null
+}
+
+export async function setUpdateFailedVersion(v: string | null): Promise<void> {
+  const cfg = { ...(await readConfig()) }
+  if (v === null || v === '') delete cfg.updateFailedVersion
+  else cfg.updateFailedVersion = v
+  await writeConfig(cfg)
+}
+
+export async function getAnnouncedRecommended(): Promise<string[]> {
+  const list = (await readConfig()).updateAnnouncedRecommended
+  return Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string') : []
+}
+
+export async function addAnnouncedRecommended(v: string): Promise<void> {
+  const cfg = await readConfig()
+  const list = Array.isArray(cfg.updateAnnouncedRecommended) ? cfg.updateAnnouncedRecommended : []
+  await writeConfig({ ...cfg, updateAnnouncedRecommended: addAnnounced(list, v) })
 }
 
 

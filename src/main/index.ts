@@ -63,7 +63,6 @@ import {
   type EqualizerState,
   type PlaylistOverride,
   type RepeatMode,
-  type DefaultTab,
   type Lang,
   type LastSession,
   type MediaKeyMode,
@@ -121,11 +120,15 @@ import { importCookiesToMusicSession, clearMusicSessionCookies, MUSIC_PARTITION 
 import { harvestTokens, resetHarvest, browseViaPage, innertubeFetch, setAuthReadyGate } from './token-harvest'
 import {
   checkForUpdates,
-  downloadUpdate,
   installUpdate,
-  registerMainWindow,
-  silentCheckOnStartup
+  getUpdateState,
+  setAutoUpdateMode,
+  startUpdater,
+  onUpdateStateChange,
+  suppressInstallOnQuit,
+  type UpdateState
 } from './updater'
+import { trayUpdateItem } from './update-logic'
 
 // One eCoda at a time. eCoda usually lives in the tray, so launching it
 // again from a shortcut used to start a second copy: double audio, two
@@ -389,12 +392,6 @@ async function createWindow(): Promise<void> {
     if (!app.isPackaged) {
       mainWindow?.webContents.openDevTools({ mode: 'detach' })
     }
-    // Hand the window over to the updater module so it can stream
-    // lifecycle events to the renderer, then fire a silent check.
-    if (mainWindow) {
-      registerMainWindow(mainWindow)
-      silentCheckOnStartup()
-    }
   })
 
   // Window geometry persistence: every move/resize/maximize change kicks
@@ -452,6 +449,12 @@ async function createWindow(): Promise<void> {
       mainWindow?.hide()
     }
   })
+
+  // Windows logoff / shutdown: the installer must not start while the
+  // session is ending.
+  if (process.platform === 'win32') {
+    mainWindow.on('session-end', () => suppressInstallOnQuit())
+  }
 
   mainWindow.on('closed', () => {
     mainWindow = null
@@ -723,6 +726,9 @@ app.whenReady().then(async () => {
   // A fresh Full Disk Access grant isn't always visible to an already-
   // running process, so after granting the user restarts eCoda from here.
   ipcMain.handle('app:relaunch', () => {
+    // A relaunch is not a real quit: a downloaded update must not install
+    // here (it would exit without restarting).
+    suppressInstallOnQuit()
     forceQuit = true
     app.relaunch()
     app.exit(0)
@@ -1046,7 +1052,7 @@ app.whenReady().then(async () => {
   )
   ipcMain.handle('window:exitMini', () => exitMiniMode())
   ipcMain.handle('settings:getDefaultTab', () => getDefaultTab())
-  ipcMain.handle('settings:setDefaultTab', (_event, tab: DefaultTab) => setDefaultTab(tab))
+  ipcMain.handle('settings:setDefaultTab', (_event, tab: unknown) => setDefaultTab(tab))
   ipcMain.handle('settings:getPinned', () => getPinnedPlaylists())
   ipcMain.handle('settings:togglePin', (_event, item: PinnedPlaylist) =>
     togglePinnedPlaylist(item)
@@ -1098,15 +1104,12 @@ app.whenReady().then(async () => {
   })
   ipcMain.handle('session:clear', () => clearLastSession())
 
-  // Auto-update IPC. `update:event` flows back via webContents.send from
-  // the updater module — renderer subscribes once and reacts to each
-  // lifecycle state.
-  ipcMain.handle('update:check', () => checkForUpdates())
-  ipcMain.handle('update:download', () => downloadUpdate())
-  ipcMain.handle('update:install', () => {
-    installUpdate()
-    return true
-  })
+  // App update IPC. The full UpdateState is pushed on 'update:state' by
+  // the updater module; these return the same snapshot.
+  ipcMain.handle('update:getState', () => getUpdateState())
+  ipcMain.handle('update:check', () => checkForUpdates('manual'))
+  ipcMain.handle('update:install', () => installUpdate())
+  ipcMain.handle('update:setAutoUpdate', (_event, on: unknown) => setAutoUpdateMode(on === true))
 
   // Settings: close-button action (tray vs quit) — Tray section below.
   ipcMain.handle('settings:getCloseAction', () => getCloseAction())
@@ -1166,6 +1169,14 @@ app.whenReady().then(async () => {
 
   await createWindow()
   await createTray()
+  void startUpdater({
+    getWindow: () => mainWindow,
+    showWindow: showAndFocusWindow,
+    beforeInstall: () => {
+      forceQuit = true
+    },
+    lang: getLang
+  })
   // 'global' media-key mode: take ownership of the hardware keys (Chromium's
   // own handler was disabled at boot via the feature flag above).
   if (mediaKeyModeAtBoot === 'global') registerGlobalMediaKeys()
@@ -1406,14 +1417,20 @@ const TRAY_LABELS = {
     playPause: 'Воспроизвести / Пауза',
     prev: 'Предыдущий трек',
     next: 'Следующий трек',
-    quit: 'Выйти'
+    quit: 'Выйти',
+    updateTo: 'Обновить до {v}',
+    installUpdate: 'Установить обновление {v}',
+    downloadingUpdate: 'Скачивается обновление {v}'
   },
   en: {
     showHide: 'Show / Hide',
     playPause: 'Play / Pause',
     prev: 'Previous',
     next: 'Next',
-    quit: 'Quit'
+    quit: 'Quit',
+    updateTo: 'Update to {v}',
+    installUpdate: 'Install update {v}',
+    downloadingUpdate: 'Downloading update {v}'
   }
 } as const
 
@@ -1448,15 +1465,59 @@ async function createTray(): Promise<void> {
   }
 }
 
+// Language the tray menu was last built in; the update item rebuilds the
+// menu without asking config again.
+let trayLang: Lang = 'ru'
+// Rebuild key of the update item, so progress ticks don't rebuild the menu.
+let trayUpdateKey = ''
+
+function trayUpdateKeyOf(s: UpdateState): string {
+  return [s.phase, s.version ?? '', s.failed, s.installAfterDownload, s.autoUpdate].join('|')
+}
+
+onUpdateStateChange((s) => {
+  const key = trayUpdateKeyOf(s)
+  if (key === trayUpdateKey) return
+  trayUpdateKey = key
+  rebuildTrayMenu(trayLang)
+})
+
 function rebuildTrayMenu(lang: Lang): void {
+  trayLang = lang
   if (!tray) return
   const L = TRAY_LABELS[lang] ?? TRAY_LABELS.ru
+  const upd = getUpdateState()
+  const item = trayUpdateItem(upd)
+  const updateItems: Electron.MenuItemConstructorOptions[] = []
+  if (item) {
+    const tpl =
+      item.kind === 'install'
+        ? L.installUpdate
+        : item.kind === 'downloading'
+          ? L.downloadingUpdate
+          : L.updateTo
+    updateItems.push(
+      {
+        label: tpl.replace('{v}', item.version),
+        enabled: item.enabled,
+        click: () => {
+          showAndFocusWindow()
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('update:reveal')
+          }
+          void installUpdate()
+        }
+      },
+      { type: 'separator' }
+    )
+  }
   const menu = Menu.buildFromTemplate([
     {
       label: 'eCoda',
       enabled: false
     },
     { type: 'separator' },
+    ...updateItems,
     {
       label: L.showHide,
       click: () => {

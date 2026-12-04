@@ -244,6 +244,23 @@ export class YtdlpDaemon {
     }, 200)
   }
 
+  // Immediate kill, no graceful exit. Used right before the app installer
+  // runs: python.exe must not hold files in the install folder.
+  killNow(): void {
+    this.stopped = true
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    const proc = this.proc
+    if (!proc) return
+    try {
+      proc.kill()
+    } catch {
+      // already gone
+    }
+  }
+
   pendingCount(): number {
     return this.pending.size
   }
@@ -406,6 +423,11 @@ export class YtdlpDaemonPool {
 
   stop(): void {
     for (const d of this.daemons) d.stop()
+    this.daemons = []
+  }
+
+  killNow(): void {
+    for (const d of this.daemons) d.killNow()
     this.daemons = []
   }
 

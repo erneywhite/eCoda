@@ -156,19 +156,27 @@ const api = {
     info: () => ipcRenderer.invoke('ytdlp:info'),
     check: () => ipcRenderer.invoke('ytdlp:check')
   },
+  // App updates. 'update:state' carries the full UpdateState on every
+  // change; 'update:reveal' asks the UI to show the update in «О программе».
   updater: {
+    getState: () => ipcRenderer.invoke('update:getState'),
     check: () => ipcRenderer.invoke('update:check'),
-    download: () => ipcRenderer.invoke('update:download'),
     install: () => ipcRenderer.invoke('update:install'),
-    onEvent: (cb: (e: unknown) => void) => {
-      const wrapped = (_e: unknown, payload: unknown) => cb(payload)
-      ipcRenderer.on('update:event', wrapped)
-      return () => ipcRenderer.removeListener('update:event', wrapped)
+    setAutoUpdate: (on: boolean) => ipcRenderer.invoke('update:setAutoUpdate', on),
+    onState: (cb: (s: unknown) => void) => {
+      const wrapped = (_e: unknown, payload: unknown): void => cb(payload)
+      ipcRenderer.on('update:state', wrapped)
+      return () => ipcRenderer.removeListener('update:state', wrapped)
+    },
+    onReveal: (cb: () => void) => {
+      const wrapped = (): void => cb()
+      ipcRenderer.on('update:reveal', wrapped)
+      return () => ipcRenderer.removeListener('update:reveal', wrapped)
     }
   },
   settings: {
     getDefaultTab: () => ipcRenderer.invoke('settings:getDefaultTab'),
-    setDefaultTab: (tab: 'home' | 'search' | 'library') =>
+    setDefaultTab: (tab: 'home' | 'library' | 'downloaded') =>
       ipcRenderer.invoke('settings:setDefaultTab', tab),
     getPinned: () => ipcRenderer.invoke('settings:getPinned'),
     togglePin: (item: { id: string; title: string; thumbnail: string }) =>
