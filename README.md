@@ -159,7 +159,9 @@ Safari хранит cookies в защищённой папке, и чтобы и
 
 ## Лицензия
 
-[MIT](LICENSE): делай с кодом что хочешь, только не вини меня, если что-то сломается.
+[AGPL-3.0](LICENSE). eCoda можно использовать, менять и распространять. Если выкладываешь изменённую версию, открой её исходный код под той же лицензией.
+
+Версии до 1.11.0 включительно вышли под MIT и для них она остаётся в силе.
 
 eCoda — неофициальный клиент, не связанный с YouTube или Google, и сделан для личного использования. Уважай правила YouTube и местные законы.
 
@@ -344,7 +346,9 @@ No Linux build yet. The code is cross-platform (Electron, youtubei.js and yt-dlp
 
 ## License
 
-[MIT](LICENSE): do whatever you want with the code, just don't blame me if something breaks.
+[AGPL-3.0](LICENSE). You may use, change and distribute eCoda. If you publish a modified version, you must publish its source code under the same license.
+
+Versions up to and including 1.11.0 were released under MIT, and that still applies to them.
 
 eCoda is an unofficial client, not affiliated with YouTube or Google, built for personal use. Respect YouTube's terms and your local laws.
 

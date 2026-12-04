@@ -3,7 +3,7 @@
   "version": "1.11.0",
   "description": "Native desktop client for YouTube Music — your library, offline cache, mini-player, crossfade. Windows + macOS.",
   "author": "Erney White",
-  "license": "MIT",
+  "license": "AGPL-3.0-or-later",
   "homepage": "https://github.com/erneywhite/eCoda#readme",
   "repository": {
     "type": "git",
