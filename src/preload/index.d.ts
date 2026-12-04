@@ -263,9 +263,11 @@ export interface EcodaApi {
       version: string
       userData: string
       logPath: string
+      offlineDir: string
       repoUrl: string
     }>
-    openPath: (target: string) => Promise<boolean>
+    // Opens one of eCoda's own locations in Explorer / Finder.
+    openLocation: (which: 'userData' | 'offline' | 'log') => Promise<boolean>
     copyText: (text: string) => Promise<boolean>
     // macOS natural scrolling on (wheel deltaY sign flipped); false elsewhere.
     naturalScroll: () => Promise<boolean>

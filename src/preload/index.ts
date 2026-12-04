@@ -108,7 +108,7 @@ const api = {
   },
   app: {
     info: () => ipcRenderer.invoke('app:info'),
-    openPath: (target: string) => ipcRenderer.invoke('app:openPath', target),
+    openLocation: (which: 'userData' | 'offline' | 'log') => ipcRenderer.invoke('app:openLocation', which),
     copyText: (text: string) => ipcRenderer.invoke('app:copyText', text),
     naturalScroll: () => ipcRenderer.invoke('app:naturalScroll')
   },

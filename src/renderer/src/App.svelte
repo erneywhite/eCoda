@@ -485,6 +485,7 @@
     version: string
     userData: string
     logPath: string
+    offlineDir: string
     repoUrl: string
   } | null>(null)
   let cacheStats = $state<{ tracks: number; bytes: number } | null>(null)
@@ -557,9 +558,8 @@
     }
   }
 
-  function openInExplorer(target?: string): void {
-    if (!target) return
-    void window.api.app.openPath(target)
+  function openInExplorer(which: 'userData' | 'offline' | 'log'): void {
+    void window.api.app.openLocation(which)
   }
 
   async function changeDefaultTab(tab: 'home' | 'search' | 'library'): Promise<void> {
@@ -5326,18 +5326,18 @@
                   <code>{appInfo?.userData ?? '…'}</code>
                   <button
                     class="settings-btn small"
-                    onclick={() => openInExplorer(appInfo?.userData)}
+                    onclick={() => openInExplorer('userData')}
                   >
                     {t('settings.diag.open')}
                   </button>
                 </li>
                 <li>
                   <span class="diag-label">{t('settings.diag.cache')}</span>
-                  <code>{appInfo?.userData ? `${appInfo.userData}\\offline` : '…'}</code>
+                  <code>{appInfo?.offlineDir ?? '…'}</code>
                   <button
                     class="settings-btn small"
                     onclick={() =>
-                      openInExplorer(appInfo?.userData ? `${appInfo.userData}\\offline` : undefined)}
+                      openInExplorer('offline')}
                   >
                     {t('settings.diag.open')}
                   </button>
@@ -5347,7 +5347,7 @@
                   <code>{appInfo?.logPath ?? '…'}</code>
                   <button
                     class="settings-btn small"
-                    onclick={() => openInExplorer(appInfo?.logPath)}
+                    onclick={() => openInExplorer('log')}
                   >
                     {t('settings.diag.open')}
                   </button>

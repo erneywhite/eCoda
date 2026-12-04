@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, readdir
 import { spawn } from 'node:child_process'
 import { getAudioQuality, type AudioQuality } from './auth'
 import { ytdlpInvocation } from './ytdlp'
+import { assertVideoId, isHttpsUrl, isVideoId } from './validate'
 
 // Cross-platform binary paths. Resolved at runtime (rather than via
 // Vite's `?asset` import) so the same compiled main bundle works on
@@ -556,6 +557,7 @@ export function clearAllDownloads(): number {
 }
 
 export function deleteDownloadedTrack(videoId: string): boolean {
+  if (!isVideoId(videoId)) return false
   const m = loadManifest()
   const entry = m.tracks[videoId]
   if (!entry) return false
@@ -629,6 +631,8 @@ export async function downloadOne(
   browser: string,
   onProgress?: (percent: number) => void
 ): Promise<DownloadedTrack> {
+  // The id becomes a file name and a yt-dlp argument.
+  assertVideoId(info.videoId)
   const cacheDir = getCacheDir()
   // Already downloaded? short-circuit — we don't re-download to a higher
   // quality if the user bumps the preset later. They can delete + redownload
@@ -670,6 +674,8 @@ export async function downloadOne(
         `deno:${denoPath}`,
         '-o',
         outTemplate,
+        // `--` ends option parsing: nothing after it is read as a flag.
+        '--',
         `https://music.youtube.com/watch?v=${info.videoId}`
       ],
       onProgress,
@@ -703,7 +709,9 @@ export async function downloadOne(
   // Pull the cover down to disk too so playback (and the playlist UI for
   // already-downloaded tracks) is independent of Google CDN throttling.
   let hasThumb = false
-  if (info.thumbnail) {
+  // Only https covers: the URL comes from the renderer, and main must not
+  // be talked into fetching file:// or local-network addresses.
+  if (isHttpsUrl(info.thumbnail)) {
     try {
       const res = await fetch(info.thumbnail)
       if (res.ok) {
@@ -809,4 +817,9 @@ export async function downloadMany(
   }
   console.log(`[downloads] downloadMany: done ok=${ok} failed=${failed.length} total=${total}`)
   return { ok, failed }
+}
+
+// The offline-cache folder, for Settings → "Open".
+export function getOfflineDir(): string {
+  return getCacheDir()
 }

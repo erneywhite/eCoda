@@ -175,7 +175,11 @@ export async function fetchLatestYtdlpTag(): Promise<string> {
   const location = res.headers.get('location') ?? ''
   const m = /\/releases\/tag\/([^/?#]+)/.exec(location)
   if (!m) throw new Error(`cannot read the latest tag (HTTP ${res.status}, location "${location}")`)
-  return decodeURIComponent(m[1])
+  const tag = decodeURIComponent(m[1])
+  // The tag becomes part of a file name and a download URL: accept only
+  // yt-dlp's date versions (2026.08.19, nightly 2026.08.19.232839).
+  if (!/^\d{4}\.\d{2}\.\d{2}(\.\d+)?$/.test(tag)) throw new Error(`unexpected yt-dlp tag "${tag}"`)
+  return tag
 }
 
 // The checksum list is fetched for the exact tag, so the hash always

@@ -1,5 +1,6 @@
 import { BrowserWindow } from 'electron'
 import { MUSIC_PARTITION, importCookiesToMusicSession } from './library-session'
+import { isYouTubeAuthDomain } from './cookie-file'
 import { getLocale } from './auth'
 
 // In-page client config that the real YT Music web app uses for every
@@ -62,11 +63,12 @@ async function doHarvest(): Promise<HarvestedTokens | null> {
     height: 768,
     webPreferences: {
       partition: MUSIC_PARTITION,
-      // Disable preload + sandbox so the page can run normally
-      sandbox: false,
+      // No preload, so nothing needs Node: keep the remote page sandboxed.
+      sandbox: true,
       contextIsolation: true
     }
   })
+  lockToYouTube(win)
 
   try {
     const t0 = Date.now()
@@ -94,7 +96,6 @@ async function doHarvest(): Promise<HarvestedTokens | null> {
     console.log(
       `[token-harvest] (${ms}ms) loggedIn=${tokens.loggedIn} client=${tokens.innertubeClientName}/${tokens.innertubeClientVersion}`
     )
-    if (tokens.visitorData) console.log(`[token-harvest] visitor_data: ${tokens.visitorData}`)
 
     if (!tokens.visitorData) {
       console.warn('[token-harvest] no visitor_data on page — page probably did not load logged-in')
@@ -125,6 +126,22 @@ export function resetHarvest(): void {
 let proxyWindow: BrowserWindow | null = null
 let proxyReady: Promise<BrowserWindow> | null = null
 
+// The hidden windows exist only to run YouTube Music's own page. They may
+// follow redirects within youtube.com / google.com (consent, accounts) but
+// never open popups or wander to other sites.
+function lockToYouTube(win: BrowserWindow): void {
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', (event, url) => {
+    try {
+      const u = new URL(url)
+      if (u.protocol === 'https:' && isYouTubeAuthDomain(u.hostname)) return
+    } catch {
+      // fall through
+    }
+    event.preventDefault()
+  })
+}
+
 async function getProxyWindow(): Promise<BrowserWindow> {
   if (proxyWindow && !proxyWindow.isDestroyed()) return proxyWindow
   if (proxyReady) return proxyReady
@@ -136,10 +153,11 @@ async function getProxyWindow(): Promise<BrowserWindow> {
       height: 768,
       webPreferences: {
         partition: MUSIC_PARTITION,
-        sandbox: false,
+        sandbox: true,
         contextIsolation: true
       }
     })
+    lockToYouTube(win)
     try {
       await win.loadURL('https://music.youtube.com/')
       proxyWindow = win

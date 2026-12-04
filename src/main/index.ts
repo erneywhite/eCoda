@@ -70,6 +70,7 @@ import {
 } from './auth'
 import { installLogger, getLogPath } from './logger'
 import { deleteCookieFile, sanitizeCookieFile } from './cookie-file'
+import { isVideoId } from './validate'
 import {
   searchSongs,
   getHomeSections,
@@ -98,9 +99,10 @@ import {
   listDownloadedTracks,
   getDownloadsAsPlaylist,
   verifyCache,
+  getOfflineDir,
   type TrackInfo
 } from './downloads'
-import { importCookiesToMusicSession, clearMusicSessionCookies } from './library-session'
+import { importCookiesToMusicSession, clearMusicSessionCookies, MUSIC_PARTITION } from './library-session'
 import { harvestTokens, resetHarvest, browseViaPage, innertubeFetch, setAuthReadyGate } from './token-harvest'
 import {
   checkForUpdates,
@@ -109,6 +111,16 @@ import {
   registerMainWindow,
   silentCheckOnStartup
 } from './updater'
+
+// One eCoda at a time. eCoda usually lives in the tray, so launching it
+// again from a shortcut used to start a second copy: double audio, two
+// yt-dlp worker pools, and two processes overwriting the same config and
+// cookie files. The second copy exits before doing anything and the first
+// one brings its window up instead.
+if (!app.requestSingleInstanceLock()) {
+  app.exit(0)
+}
+app.on('second-instance', () => showAndFocusWindow())
 
 let mainWindow: BrowserWindow | null = null
 // System tray icon. Lives for the whole app lifetime; the menu items
@@ -331,11 +343,10 @@ async function createWindow(): Promise<void> {
     icon,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
-      // The Library tab uses <webview> to embed music.youtube.com with our
-      // cookies imported into a dedicated session partition. webviewTag is
-      // off by default in modern Electron; we need it on.
-      webviewTag: true,
+      // The preload only needs contextBridge + ipcRenderer, which work in
+      // a sandboxed renderer. The sandbox keeps a renderer compromise from
+      // reaching Node.
+      sandbox: true,
       // DevTools available in dev only — installed users shouldn't be
       // staring at a debugger by default, and disabling them here also
       // blocks Ctrl+Shift+I + the View → Developer Tools menu item.
@@ -424,10 +435,24 @@ async function createWindow(): Promise<void> {
     mainWindow = null
   })
 
-  // Open external links in the system browser, never in-app.
+  // Open external links in the system browser, never in-app. Only https:
+  // other schemes (file:, custom protocol handlers) can launch programs.
   mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+    try {
+      if (new URL(details.url).protocol === 'https:') void shell.openExternal(details.url)
+      else console.warn('[window-open] blocked non-https URL:', details.url)
+    } catch {
+      console.warn('[window-open] blocked malformed URL')
+    }
     return { action: 'deny' }
+  })
+  // The window only ever shows our own UI. Without this, a link or a file
+  // dropped onto the window would navigate it, and the preload API would
+  // be handed to whatever page loaded.
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const devUrl = process.env['ELECTRON_RENDERER_URL']
+    if (devUrl && url.startsWith(devUrl)) return
+    event.preventDefault()
   })
 
   if (process.env['ELECTRON_RENDERER_URL']) {
@@ -451,6 +476,9 @@ app.whenReady().then(async () => {
   // to the user; without this we'd be flying blind whenever a bug needs
   // diagnosing from a real install.
   installLogger()
+  // The YouTube partition never needs camera, mic, notifications or the
+  // like; refuse every permission prompt a page there could raise.
+  session.fromPartition(MUSIC_PARTITION).setPermissionRequestHandler((_wc, _perm, cb) => cb(false))
   // Versions before 1.6.4 kept the browser's whole cookie jar in the
   // cookies file. Strip it down to YouTube/Google before anything reads it.
   try {
@@ -485,6 +513,7 @@ app.whenReady().then(async () => {
     const kind = u.hostname
     const videoId = u.pathname.replace(/^\//, '').trim()
     let path: string | null = null
+    if (!isVideoId(videoId)) return new Response('not found', { status: 404 })
     if (kind === 'audio') path = getCachedFilePath(videoId)
     else if (kind === 'thumb') path = getCachedThumbPath(videoId)
     if (!path) {
@@ -708,54 +737,58 @@ app.whenReady().then(async () => {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
   })
-  // Diagnostic — pulls the live ytcfg.data_ from a hidden music.youtube.com
-  // window. Phase B groundwork: visitor_data + client info we'll pipe into
-  // youtubei.js so it stops being treated as anonymous.
-  ipcMain.handle('debug:harvest-tokens', async () => {
-    const t = await harvestTokens()
-    return t
-  })
-  // Diagnostic — dumps a /browse response to userData/debug-<id>.json so
-  // we can inspect the raw shape next time YouTube changes the schema.
-  ipcMain.handle('debug:save-browse', async (_event, browseId: string) => {
-    try {
-      const data = await innertubeFetch('/browse', { browseId })
-      const file = join(app.getPath('userData'), `debug-${browseId.replace(/[^\w-]/g, '_')}.json`)
-      const fs = await import('node:fs')
-      fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf-8')
-      console.log('[debug] wrote', file)
-      return { ok: true, file }
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) }
-    }
-  })
-  // Diagnostic — proxies a /browse call through the hidden window so the
-  // request gets signed by the real browser engine. Use to verify whether
-  // logged_in flips to 1 this way (it should — the page itself shows
-  // logged_in=true).
-  ipcMain.handle('debug:browse-via-page', async (_event, browseId: string) => {
-    const t0 = Date.now()
-    try {
-      const data = await browseViaPage(browseId)
-      const ms = Date.now() - t0
-      const d = data as Record<string, unknown>
-      const responseContext = (d.responseContext ?? {}) as Record<string, unknown>
-      const params = (responseContext.serviceTrackingParams ?? []) as Array<{
-        service: string
-        params?: Array<{ key: string; value: string }>
-      }>
-      const flat: Record<string, string> = {}
-      for (const grp of params) {
-        for (const p of grp.params ?? []) flat[`${grp.service}.${p.key}`] = p.value
+  // Debug-only IPC: raw InnerTube dumps and token harvesting. Never
+  // registered in the packaged app.
+  if (!app.isPackaged) {
+    // Diagnostic — pulls the live ytcfg.data_ from a hidden music.youtube.com
+    // window. Phase B groundwork: visitor_data + client info we'll pipe into
+    // youtubei.js so it stops being treated as anonymous.
+    ipcMain.handle('debug:harvest-tokens', async () => {
+      const t = await harvestTokens()
+      return t
+    })
+    // Diagnostic — dumps a /browse response to userData/debug-<id>.json so
+    // we can inspect the raw shape next time YouTube changes the schema.
+    ipcMain.handle('debug:save-browse', async (_event, browseId: string) => {
+      try {
+        const data = await innertubeFetch('/browse', { browseId })
+        const file = join(app.getPath('userData'), `debug-${browseId.replace(/[^\w-]/g, '_')}.json`)
+        const fs = await import('node:fs')
+        fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf-8')
+        console.log('[debug] wrote', file)
+        return { ok: true, file }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
-      console.log(
-        `[browseViaPage] ${browseId} (${ms}ms) logged_in=${flat['GFEEDBACK.logged_in']} yt_li=${flat['CSI.yt_li']}`
-      )
-      return { ok: true, ms, loggedIn: flat['GFEEDBACK.logged_in'] === '1', topKeys: Object.keys(d) }
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) }
-    }
-  })
+    })
+    // Diagnostic — proxies a /browse call through the hidden window so the
+    // request gets signed by the real browser engine. Use to verify whether
+    // logged_in flips to 1 this way (it should — the page itself shows
+    // logged_in=true).
+    ipcMain.handle('debug:browse-via-page', async (_event, browseId: string) => {
+      const t0 = Date.now()
+      try {
+        const data = await browseViaPage(browseId)
+        const ms = Date.now() - t0
+        const d = data as Record<string, unknown>
+        const responseContext = (d.responseContext ?? {}) as Record<string, unknown>
+        const params = (responseContext.serviceTrackingParams ?? []) as Array<{
+          service: string
+          params?: Array<{ key: string; value: string }>
+        }>
+        const flat: Record<string, string> = {}
+        for (const grp of params) {
+          for (const p of grp.params ?? []) flat[`${grp.service}.${p.key}`] = p.value
+        }
+        console.log(
+          `[browseViaPage] ${browseId} (${ms}ms) logged_in=${flat['GFEEDBACK.logged_in']} yt_li=${flat['CSI.yt_li']}`
+        )
+        return { ok: true, ms, loggedIn: flat['GFEEDBACK.logged_in'] === '1', topKeys: Object.keys(d) }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    })
+  }
   // Resolves a single track's stream URL. yt-dlp is the only working path —
   // youtubei.js can't get music streams without po_token (see metadata.ts).
   // Resolves go through resolver.ts so re-clicks and prefetched tracks come
@@ -858,14 +891,25 @@ app.whenReady().then(async () => {
     version: app.getVersion(),
     userData: app.getPath('userData'),
     logPath: getLogPath(),
+    offlineDir: getOfflineDir(),
     repoUrl: 'https://github.com/erneywhite/eCoda'
   }))
-  // Open a folder or file in Explorer (Windows) / Finder (macOS). Used by
-  // the Settings "Cache" and "Diagnostics" cards.
-  ipcMain.handle('app:openPath', async (_event, target: string) => {
+  // Open one of eCoda's own folders or files in Explorer (Windows) /
+  // Finder (macOS). Used by the Settings "Cache" and "Diagnostics" cards.
+  // Takes a name, not a path: shell.openPath also launches executables, so
+  // the renderer must not be able to point it anywhere it likes.
+  ipcMain.handle('app:openLocation', async (_event, which: unknown) => {
+    const target =
+      which === 'userData'
+        ? app.getPath('userData')
+        : which === 'offline'
+          ? getOfflineDir()
+          : which === 'log'
+            ? getLogPath()
+            : null
     if (!target) return false
     const err = await shell.openPath(target)
-    if (err) console.warn('[app:openPath] failed:', target, err)
+    if (err) console.warn('[app:openLocation] failed:', target, err)
     return err === ''
   })
   // Copy text to the OS clipboard. Goes through main's `clipboard` module

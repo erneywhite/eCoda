@@ -195,22 +195,11 @@ export interface ResolvedAudio {
   streamUrl: string
 }
 
-// Accepts a full YouTube / YouTube Music URL or a bare 11-char video id.
-// We use the music.youtube.com host because some tracks (Premium-only
-// remixes, region-fenced auto-uploads, "art tracks" backed by SoundCloud
-// uploaders) are flagged Video unavailable when accessed via the plain
-// youtube.com extractor path but work fine under the YT Music context.
-function toWatchUrl(input: string): string {
-  const trimmed = input.trim()
-  if (/^[\w-]{11}$/.test(trimmed)) {
-    return `https://music.youtube.com/watch?v=${trimmed}`
-  }
-  return trimmed
-}
-
 // Pulls the 11-char videoId out of either a bare id, a music.youtube
-// URL, or a youtu.be link. Returns null if it can't find one — caller
-// then falls back to the spawn-based path (which accepts full URLs).
+// URL, or a youtu.be link. Returns null if it can't find one. Watch URLs
+// are always rebuilt on the music.youtube.com host: some tracks (Premium-
+// only remixes, region-fenced auto-uploads) are "Video unavailable" via
+// plain youtube.com but resolve fine in the YT Music context.
 function extractVideoId(input: string): string | null {
   const trimmed = input.trim()
   if (/^[\w-]{11}$/.test(trimmed)) return trimmed
@@ -244,9 +233,12 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
   // Route through the persistent daemon (saves ~2s of Python+extractor
   // init per call vs a fresh spawn). Per-call spawn stays as a fallback
   // if the daemon couldn't be started.
-  const pool = getYtdlpDaemonPool()
+  // Only a video id ever reaches yt-dlp, never the raw renderer string
+  // (which could be an arbitrary URL or an option like --config-locations).
   const videoId = extractVideoId(input)
-  if (pool && videoId) {
+  if (!videoId) throw new Error('Invalid video id')
+  const pool = getYtdlpDaemonPool()
+  if (pool) {
     const result = await pool.resolve(videoId, browser, denoPath)
     return { title: result.title, format: result.ext, streamUrl: result.url }
   }
@@ -272,7 +264,8 @@ async function resolveAudioInner(input: string, browser: string): Promise<Resolv
     '%(ext)s',
     '--print',
     '%(url)s',
-    toWatchUrl(input)
+    '--',
+    `https://music.youtube.com/watch?v=${videoId}`
   ])
   const { stdout } = await run(cmd, args, { maxBuffer: 10 * 1024 * 1024, env: ytdlpEnv })
   const [title, format, streamUrl] = stdout.trim().split(/\r?\n/)
