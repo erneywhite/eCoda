@@ -8410,19 +8410,18 @@
     font-weight: 600;
   }
   .set-row-ctl {
-    flex: 0 1 auto;
+    /* Never shrinks: a long hint wraps instead of squeezing the controls
+       (narrow views move the control under the text, see max-width 520px). */
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     justify-content: flex-end;
     gap: 8px;
     min-width: 0;
   }
-  /* A long hint must not squeeze the slider column out of the card. */
-  .set-row-ctl:has(> .crossfade-row) {
-    flex-shrink: 0;
-  }
   /* Higher specificity than .settings-btn on purpose. */
-  .set-row-ctl .settings-btn {
+  .set-row-ctl .settings-btn,
+  .set-row-ctl button {
     align-self: center;
     margin-top: 0;
     white-space: nowrap;
