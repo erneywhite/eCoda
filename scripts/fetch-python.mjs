@@ -25,7 +25,6 @@
 // headers/static libs.
 //
 // Runs as part of `npm install` postinstall.
-import { createWriteStream } from 'node:fs'
 import { mkdir, rm, mkdtemp } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -33,8 +32,7 @@ import { tmpdir } from 'node:os'
 import { existsSync, renameSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { pipeline } from 'node:stream/promises'
-import { Readable } from 'node:stream'
+import { downloadVerified } from './lib/verified-download.mjs'
 
 const run = promisify(execFile)
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -51,6 +49,12 @@ if (!isMac && !isWin) {
 // + version so behaviour is identical across our two shipped builds.
 const RELEASE = '20260510'
 const PY_VERSION = '3.13.13'
+// From the release's SHA256SUMS asset. Update together with the two above.
+const SHA256 = {
+  'aarch64-apple-darwin': '16d2332d950178968534e65fe09f01f876d13af1147176fd0c77a74c9e4d1a4b',
+  'x86_64-apple-darwin': '8937475b0b8536d391270da4510488cb41ecd21040b63f9d8f84a8b1cdd491fc',
+  'x86_64-pc-windows-msvc': 'e1d52e7b6707a04942970e120c298f0cfa36c138177ae4d5d5ea176f6a3cd834'
+}
 
 // Asset name + extension differ per platform:
 //   macOS  — .tar.gz, arch in name
@@ -80,12 +84,12 @@ const tmp = await mkdtemp(join(tmpdir(), 'ecoda-py-'))
 const tarPath = join(tmp, 'python.tar.gz')
 
 console.log(`Downloading bundled Python (${arch}): ${url}`)
-const res = await fetch(url, { redirect: 'follow' })
-if (!res.ok || !res.body) {
-  console.error(`Failed to download bundled Python: ${res.status} ${res.statusText}`)
+try {
+  await downloadVerified(url, SHA256[arch], tarPath)
+} catch (err) {
+  console.error(`Failed to download bundled Python: ${err.message}`)
   process.exit(1)
 }
-await pipeline(Readable.fromWeb(res.body), createWriteStream(tarPath))
 
 // Extraction layout (both platforms): tarball contains a top-level
 // `python/` directory which we rename to our chosen folder name. On

@@ -15,12 +15,10 @@
 // each cold start); the Windows binary paid ~1.5-2s of Python init
 // per spawn. The zipapp + bundled Python combo amortises both costs
 // across the lifetime of the daemon worker.
-import { createWriteStream } from 'node:fs'
-import { mkdir, chmod, rm, writeFile } from 'node:fs/promises'
+import { mkdir, chmod, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { pipeline } from 'node:stream/promises'
-import { Readable } from 'node:stream'
+import { downloadVerified, findChecksum } from './lib/verified-download.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const isWin = process.platform === 'win32'
@@ -34,35 +32,34 @@ const releases = 'https://github.com/yt-dlp/yt-dlp/releases'
 // record below is guaranteed to match the file. The app's yt-dlp updater
 // (src/main/ytdlp-updater.ts) compares this version against the copy it
 // may have downloaded into userData and runs the newer one.
-let tag = null
-try {
+//
+// The zipapp is checked against the SHA2-256SUMS of that same tag (the
+// runtime updater does the same). Unlike Deno and Python it is not pinned:
+// a stale yt-dlp stops working within weeks, so builds take the latest.
+async function main() {
   const latest = await fetch(`${releases}/latest`, { redirect: 'manual' })
   const m = /\/releases\/tag\/([^/?#]+)/.exec(latest.headers.get('location') ?? '')
-  if (m) tag = decodeURIComponent(m[1])
+  const tag = m ? decodeURIComponent(m[1]) : ''
+  if (!/^\d{4}\.\d{2}\.\d{2}(\.\d+)?$/.test(tag)) {
+    throw new Error(`could not resolve the latest yt-dlp tag (got "${tag}")`)
+  }
+  const base = `${releases}/download/${encodeURIComponent(tag)}`
+  const sumsRes = await fetch(`${base}/SHA2-256SUMS`, { redirect: 'follow' })
+  if (!sumsRes.ok) throw new Error(`SHA2-256SUMS: HTTP ${sumsRes.status}`)
+  const sha256 = findChecksum(await sumsRes.text(), 'yt-dlp')
+  if (!sha256) throw new Error('no checksum for yt-dlp in SHA2-256SUMS')
+
+  await mkdir(join(root, 'resources'), { recursive: true })
+  console.log(`Downloading yt-dlp ${tag}: ${base}/yt-dlp`)
+  await downloadVerified(`${base}/yt-dlp`, sha256, dest)
+  if (!isWin) await chmod(dest, 0o755)
+  await writeFile(`${dest}.version`, `${tag}\n`)
+  console.log(`Saved ${dest} (yt-dlp ${tag}, SHA-256 verified)`)
+}
+
+try {
+  await main()
 } catch (err) {
-  console.warn(`Could not resolve the latest yt-dlp tag: ${err.message}`)
-}
-const url = tag
-  ? `${releases}/download/${encodeURIComponent(tag)}/yt-dlp`
-  : `${releases}/latest/download/yt-dlp`
-
-await mkdir(join(root, 'resources'), { recursive: true })
-
-console.log(`Downloading yt-dlp zipapp: ${url}`)
-const res = await fetch(url, { redirect: 'follow' })
-if (!res.ok || !res.body) {
-  console.error(`Failed to download yt-dlp: ${res.status} ${res.statusText}`)
+  console.error(`Failed to download yt-dlp: ${err.message}`)
   process.exit(1)
-}
-await pipeline(Readable.fromWeb(res.body), createWriteStream(dest))
-if (!isWin) await chmod(dest, 0o755)
-console.log(`Saved ${dest}`)
-
-if (tag) {
-  await writeFile(`${dest}.version`, `${tag}
-`)
-  console.log(`yt-dlp version ${tag}`)
-} else {
-  await rm(`${dest}.version`, { force: true })
-  console.warn('yt-dlp version unknown; the app updater will treat the bundled copy as outdated')
 }
