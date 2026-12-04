@@ -194,6 +194,7 @@ export interface UpdateState {
   // Raw message; the renderer shows it via presentError(error, 'updater').
   error: string | null
   errorStage: 'check' | 'download' | 'install' | null
+  justInstalled: string | null
 }
 
 export type DefaultTab = 'home' | 'library' | 'downloaded'

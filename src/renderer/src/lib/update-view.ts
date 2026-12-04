@@ -31,6 +31,7 @@ export interface UpdateState {
   checkedAt: number | null
   error: string | null
   errorStage: 'check' | 'download' | 'install' | null
+  justInstalled?: string | null
 }
 
 export type UpdateAction = 'check' | 'install' | null

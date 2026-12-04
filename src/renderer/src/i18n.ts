@@ -352,6 +352,10 @@ const RU: Strings = {
   'settings.update.retry': 'Попробовать ещё раз',
   'settings.update.updateTo': 'Обновить до {version}',
   'settings.update.installNow': 'Установить сейчас',
+  'update.installConfirm':
+    'eCoda закроется, установит обновление и откроется сама. Это займёт до минуты, музыка остановится.',
+  'update.installConfirmOk': 'Установить',
+  'update.installedToast': 'eCoda обновлена до версии {version}',
   'settings.update.dot': 'Есть обновление',
   'settings.ytdlp.title': 'yt-dlp {version}',
   'settings.ytdlp.unknown': 'неизвестна',
@@ -741,6 +745,10 @@ const EN: Strings = {
   'settings.update.retry': 'Try again',
   'settings.update.updateTo': 'Update to {version}',
   'settings.update.installNow': 'Install now',
+  'update.installConfirm':
+    'eCoda will close, install the update and open again on its own. It takes up to a minute, and the music will stop.',
+  'update.installConfirmOk': 'Install',
+  'update.installedToast': 'eCoda updated to version {version}',
   'settings.update.dot': 'Update available',
   'settings.ytdlp.title': 'yt-dlp {version}',
   'settings.ytdlp.unknown': 'unknown',

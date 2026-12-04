@@ -142,7 +142,14 @@ export function judgeStartup(i: {
   failedVersion: string | null
   now: number
   minAgeMs?: number
-}): { failedVersion: string | null; notifyFailed: string | null; deleteMarker: boolean } {
+}): {
+  failedVersion: string | null
+  notifyFailed: string | null
+  deleteMarker: boolean
+  // The version a marker says was being installed, when that is the running
+  // version now: the install went through.
+  installed: string | null
+} {
   const minAge = i.minAgeMs ?? STARTUP_MIN_AGE_MS
   const clearIfOld = (v: string | null): string | null =>
     v !== null && compareVersions(v, i.current) <= 0 ? null : v
@@ -151,13 +158,18 @@ export function judgeStartup(i: {
     if (compareVersions(m.version, i.current) > 0) {
       const age = i.now - (Number.isFinite(m.at) ? m.at : 0)
       if (age >= minAge) {
-        return { failedVersion: m.version, notifyFailed: m.version, deleteMarker: true }
+        return { failedVersion: m.version, notifyFailed: m.version, deleteMarker: true, installed: null }
       }
-      return { failedVersion: i.failedVersion, notifyFailed: null, deleteMarker: false }
+      return { failedVersion: i.failedVersion, notifyFailed: null, deleteMarker: false, installed: null }
     }
-    return { failedVersion: clearIfOld(i.failedVersion), notifyFailed: null, deleteMarker: true }
+    return {
+      failedVersion: clearIfOld(i.failedVersion),
+      notifyFailed: null,
+      deleteMarker: true,
+      installed: compareVersions(m.version, i.current) === 0 ? m.version : null
+    }
   }
-  return { failedVersion: clearIfOld(i.failedVersion), notifyFailed: null, deleteMarker: false }
+  return { failedVersion: clearIfOld(i.failedVersion), notifyFailed: null, deleteMarker: false, installed: null }
 }
 
 export function addAnnounced(list: string[], v: string, cap = 20): string[] {

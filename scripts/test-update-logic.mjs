@@ -71,16 +71,16 @@ const NOW = 10_000_000
 // Marker newer than current, old enough: the install failed.
 assert.deepEqual(
   judgeStartup({ current: '1.7.0', marker: { version: '1.8.0', at: NOW - MIN }, failedVersion: null, now: NOW }),
-  { failedVersion: '1.8.0', notifyFailed: '1.8.0', deleteMarker: true }
+  { failedVersion: '1.8.0', notifyFailed: '1.8.0', deleteMarker: true, installed: null }
 )
 // Marker newer than current, too young: keep everything.
 assert.deepEqual(
   judgeStartup({ current: '1.7.0', marker: { version: '1.8.0', at: NOW - 5000 }, failedVersion: null, now: NOW }),
-  { failedVersion: null, notifyFailed: null, deleteMarker: false }
+  { failedVersion: null, notifyFailed: null, deleteMarker: false, installed: null }
 )
 assert.deepEqual(
   judgeStartup({ current: '1.7.0', marker: { version: '1.8.0', at: NOW - 5000 }, failedVersion: '1.7.5', now: NOW }),
-  { failedVersion: '1.7.5', notifyFailed: null, deleteMarker: false }
+  { failedVersion: '1.7.5', notifyFailed: null, deleteMarker: false, installed: null }
 )
 // Custom minAgeMs.
 assert.equal(
@@ -90,25 +90,25 @@ assert.equal(
 // Marker equal to current: install succeeded; old failure cleared.
 assert.deepEqual(
   judgeStartup({ current: '1.8.0', marker: { version: '1.8.0', at: NOW - 999999 }, failedVersion: '1.8.0', now: NOW }),
-  { failedVersion: null, notifyFailed: null, deleteMarker: true }
+  { failedVersion: null, notifyFailed: null, deleteMarker: true, installed: '1.8.0' }
 )
 // Marker older than current: deleted; a newer failedVersion is kept.
 assert.deepEqual(
   judgeStartup({ current: '1.8.1', marker: { version: '1.8.0', at: NOW }, failedVersion: '1.9.0', now: NOW }),
-  { failedVersion: '1.9.0', notifyFailed: null, deleteMarker: true }
+  { failedVersion: '1.9.0', notifyFailed: null, deleteMarker: true, installed: null }
 )
 // No marker.
 assert.deepEqual(
   judgeStartup({ current: '1.8.0', marker: null, failedVersion: '1.7.9', now: NOW }),
-  { failedVersion: null, notifyFailed: null, deleteMarker: false }
+  { failedVersion: null, notifyFailed: null, deleteMarker: false, installed: null }
 )
 assert.deepEqual(
   judgeStartup({ current: '1.8.0', marker: null, failedVersion: '1.9.0', now: NOW }),
-  { failedVersion: '1.9.0', notifyFailed: null, deleteMarker: false }
+  { failedVersion: '1.9.0', notifyFailed: null, deleteMarker: false, installed: null }
 )
 assert.deepEqual(
   judgeStartup({ current: '1.8.0', marker: null, failedVersion: null, now: NOW }),
-  { failedVersion: null, notifyFailed: null, deleteMarker: false }
+  { failedVersion: null, notifyFailed: null, deleteMarker: false, installed: null }
 )
 
 // checkFailureOutcome

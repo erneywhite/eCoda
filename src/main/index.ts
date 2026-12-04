@@ -1396,7 +1396,8 @@ app.whenReady().then(async () => {
     beforeInstall: () => {
       forceQuit = true
     },
-    lang: getLang
+    lang: getLang,
+    bringToFront: bringWindowToFront
   })
   // 'global' media-key mode: take ownership of the hardware keys (Chromium's
   // own handler was disabled at boot via the feature flag above).
@@ -2028,6 +2029,22 @@ function rebuildTrayMenu(lang: Lang): void {
     }
   ])
   tray.setContextMenu(menu)
+}
+
+// Windows doesn't let a window launched by a background process (the
+// installer) take the foreground; a brief always-on-top lifts it anyway.
+function bringWindowToFront(): void {
+  const lift = (): void => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    showAndFocusWindow()
+    mainWindow.setAlwaysOnTop(true)
+    mainWindow.focus()
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed() && !miniActive) mainWindow.setAlwaysOnTop(false)
+    }, 500)
+  }
+  if (mainWindow && mainWindow.isVisible()) lift()
+  else mainWindow?.once('ready-to-show', () => setTimeout(lift, 100))
 }
 
 function showAndFocusWindow(): void {

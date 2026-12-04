@@ -472,6 +472,12 @@
     if (a === 'check') {
       updateState = await window.api.updater.check()
     } else if (a === 'install') {
+      // The app disappears for up to a minute while the installer runs; say
+      // so first, or it looks like it just closed.
+      const ok = await askConfirm(t('update.installConfirm'), {
+        confirmLabel: t('update.installConfirmOk')
+      })
+      if (!ok) return
       await window.api.updater.install()
     }
   }
@@ -2094,6 +2100,14 @@
   // like/dislike feedback etc.
   let toast = $state<{ msg: string; ts: number } | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | null = null
+  // First run after an install went through: say which version is running now.
+  let installedAnnounced = false
+  function announceInstalled(s: UpdateState | null): void {
+    if (installedAnnounced || !s?.justInstalled) return
+    installedAnnounced = true
+    showToast(t('update.installedToast', { version: s.justInstalled }))
+  }
+
   function showToast(msg: string): void {
     toast = { msg, ts: Date.now() }
     if (toastTimer) clearTimeout(toastTimer)
@@ -2650,6 +2664,7 @@
     // $state proxy, which can't be cloned ("An object could not be cloned").
     const unsubUpd = window.api.updater.onState((s) => {
       updateState = s
+      announceInstalled(s)
     })
     // Tray update item / update notification: open Settings on «О программе»,
     // where the update card lives. Normal Settings navigation keeps the last section.
@@ -2657,7 +2672,10 @@
       if (miniMode) void window.api.window.exitMini()
       openSettings('about')
     })
-    void window.api.updater.getState().then((s) => (updateState = s))
+    void window.api.updater.getState().then((s) => {
+      updateState = s
+      announceInstalled(s)
+    })
     // Window maximize/restore state — seed for the initial paint, then
     // mirror OS-driven changes (Aero snap, double-click drag region,
     // system menu) so the custom titlebar's icon stays accurate.

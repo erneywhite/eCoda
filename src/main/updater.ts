@@ -65,6 +65,8 @@ export interface UpdateState {
   checkedAt: number | null
   error: string | null
   errorStage: 'check' | 'download' | 'install' | null
+  // Set for the first run after an install went through (this version).
+  justInstalled: string | null
 }
 
 export interface UpdaterHooks {
@@ -72,6 +74,8 @@ export interface UpdaterHooks {
   showWindow(): void
   beforeInstall(): void
   lang(): Promise<'ru' | 'en'>
+  // Raise the main window above other windows (after an explicit install).
+  bringToFront?(): void
 }
 
 const isMac = process.platform === 'darwin'
@@ -98,7 +102,8 @@ let state: UpdateState = {
   installAfterDownload: false,
   checkedAt: null,
   error: null,
-  errorStage: null
+  errorStage: null,
+  justInstalled: null
 }
 
 // Squirrel.Mac has the update staged: it installs on quit whatever we do.
@@ -156,13 +161,13 @@ function writeMarker(version: string, auto: boolean): void {
   writeFileSync(markerPath(), JSON.stringify({ version, at: Date.now(), auto }), 'utf8')
 }
 
-function readMarker(): { version: string; at: number } | null {
+function readMarker(): { version: string; at: number; auto: boolean } | null {
   try {
     const raw = JSON.parse(readFileSync(markerPath(), 'utf8')) as unknown
     if (!raw || typeof raw !== 'object') return null
-    const { version, at } = raw as { version?: unknown; at?: unknown }
+    const { version, at, auto } = raw as { version?: unknown; at?: unknown; auto?: unknown }
     if (typeof version !== 'string' || typeof at !== 'number') return null
-    return { version, at }
+    return { version, at, auto: auto === true }
   } catch {
     return null
   }
@@ -331,14 +336,22 @@ export async function startUpdater(h: UpdaterHooks): Promise<void> {
   } catch {
     failedVersion = null
   }
+  const marker = readMarker()
   const verdict = judgeStartup({
     current: app.getVersion(),
-    marker: readMarker(),
+    marker,
     failedVersion,
     now: Date.now()
   })
   if (verdict.failedVersion !== failedVersion) setFailedVersion(verdict.failedVersion)
   if (verdict.deleteMarker) removeMarker()
+  if (verdict.installed) {
+    console.log('[updater] update to', verdict.installed, 'installed')
+    state.justInstalled = verdict.installed
+    // «Установить сейчас» relaunches the app from the installer, a background
+    // process: Windows then opens the window behind others. Bring it up.
+    if (marker && !marker.auto) h.bringToFront?.()
+  }
   if (verdict.notifyFailed) {
     console.warn('[updater] previous install of', verdict.notifyFailed, 'did not happen')
     void showNotification('failed', verdict.notifyFailed, null)
