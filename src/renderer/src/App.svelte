@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick, untrack } from 'svelte'
+  import { onMount, tick, untrack, type Snippet } from 'svelte'
   // Animation primitives. `flip` smooths track-list reorders (drag +
   // reshuffle + reset all trigger a SubArray swap that flip animates
   // from old → new positions). `fade` + `scale` polish view changes
@@ -43,6 +43,8 @@
     type KeyTargetInfo
   } from './lib/hotkeys'
   import { isDownloadable, pendingDownloads } from './lib/track-filters'
+  import { normalizeStartTab, startEntry, type StartTab } from './lib/start-tab'
+  import { updateDot, updateView, type UpdateAction } from './lib/update-view'
   import type {
     ArtistView,
     CacheVerifyResult,
@@ -58,7 +60,7 @@
     ResolvedAudio,
     SearchResult,
     SessionTrack,
-    UpdaterEvent,
+    UpdateState,
     YtdlpCheckResult,
     YtdlpVersionInfo
   } from '../../preload/index.d'
@@ -431,32 +433,59 @@
     else if (view === 'library') void loadLibraryData()
   }
 
-  // ---- updater state -------------------------------------------------------
-  // updaterStatus drives the "Обновления" Settings card. Stays at 'idle'
-  // until either silentCheckOnStartup or a user click pushes an event.
-  type UpdaterStatus =
-    | { kind: 'idle' }
-    | { kind: 'checking' }
-    | { kind: 'available'; version: string }
-    | { kind: 'not-available' }
-    | { kind: 'downloading'; percent: number }
-    | { kind: 'downloaded'; version: string }
-    | { kind: 'error'; error: HumanError }
+  // ---- app updates ---------------------------------------------------------
+  // Main owns the update state machine and pushes full snapshots; the
+  // renderer only renders them (About block, sidebar + tab dot).
+  let updateState = $state<UpdateState | null>(null)
+  const updUi = $derived(updateView(updateState))
+  const updDot = $derived(updateDot(updateState))
+  // Humanized once per snapshot (presentError logs), not on every render.
+  const updErrorText = $derived(
+    updUi.tone === 'error' && updateState?.error
+      ? errText(presentError(updateState.error, 'updater'))
+      : null
+  )
 
-  let updaterStatus = $state<UpdaterStatus>({ kind: 'idle' })
-
-  function handleUpdaterEvent(e: UpdaterEvent): void {
-    if (e.kind === 'checking') updaterStatus = { kind: 'checking' }
-    else if (e.kind === 'available') updaterStatus = { kind: 'available', version: e.version }
-    else if (e.kind === 'not-available') updaterStatus = { kind: 'not-available' }
-    else if (e.kind === 'progress')
-      updaterStatus = { kind: 'downloading', percent: Math.round(e.percent) }
-    else if (e.kind === 'downloaded') updaterStatus = { kind: 'downloaded', version: e.version }
-    else if (e.kind === 'error') updaterStatus = { kind: 'error', error: presentError(e.message, 'updater') }
+  async function runUpdateAction(a: UpdateAction): Promise<void> {
+    if (a === 'check') {
+      updateState = await window.api.updater.check()
+    } else if (a === 'install') {
+      await window.api.updater.install()
+    }
   }
 
-  async function checkForUpdate(): Promise<void> {
-    await window.api.updater.check()
+  async function toggleAutoUpdate(): Promise<void> {
+    if (!updateState) return
+    const next = !updateState.autoUpdate
+    updateState = { ...updateState, autoUpdate: next }
+    updateState = await window.api.updater.setAutoUpdate(next)
+  }
+
+  // Hint text for the update block. checkedAt carries raw ms in vars.at.
+  function updHintText(h: { key: string; vars?: Record<string, string | number> }): string {
+    if (h.key === 'settings.update.checkedAt' && typeof h.vars?.at === 'number') {
+      return t(h.key, { when: formatCheckedAt(h.vars.at) })
+    }
+    return t(h.key, h.vars)
+  }
+
+  // ---- settings sections ----------------------------------------------------
+  // The open section lives in component memory only: it survives leaving
+  // Settings and coming back, and is not part of the history stack.
+  type SettingsSection = 'general' | 'sound' | 'downloads' | 'keys' | 'account' | 'about'
+  const SETTINGS_SECTIONS: SettingsSection[] = [
+    'general',
+    'sound',
+    'downloads',
+    'keys',
+    'account',
+    'about'
+  ]
+  let settingsSection = $state<SettingsSection>('general')
+
+  function openSettings(section?: SettingsSection): void {
+    if (section) settingsSection = section
+    navigate({ kind: 'settings' })
   }
 
   // yt-dlp keeps itself fresh in the background (main/ytdlp-updater.ts);
@@ -488,12 +517,6 @@
       dateStyle: 'medium',
       timeStyle: 'short'
     })
-  }
-  async function downloadUpdate(): Promise<void> {
-    await window.api.updater.download()
-  }
-  async function installUpdate(): Promise<void> {
-    await window.api.updater.install()
   }
 
   // ---- pinned playlists (sidebar shortcuts under Library) ------------------
@@ -548,7 +571,7 @@
   } | null>(null)
   let cacheStats = $state<{ tracks: number; bytes: number } | null>(null)
   let clearingCache = $state(false)
-  let defaultTab = $state<'home' | 'search' | 'library'>('home')
+  let defaultTab = $state<StartTab>('home')
   // What the window's X button does — 'tray' hides to the system tray
   // (default; keeps playback running), 'quit' actually exits the app.
   let closeAction = $state<'tray' | 'quit'>('tray')
@@ -568,7 +591,7 @@
     appInfo = await window.api.app.info()
     ytdlpInfo = await window.api.ytdlp.info()
     cacheStats = await window.api.downloads.stats()
-    defaultTab = await window.api.settings.getDefaultTab()
+    defaultTab = normalizeStartTab(await window.api.settings.getDefaultTab())
     audioQuality = await window.api.settings.getAudioQuality()
     closeAction = await window.api.settings.getCloseAction()
     mediaKeyMode = await window.api.settings.getMediaKeyMode()
@@ -620,7 +643,7 @@
     void window.api.app.openLocation(which)
   }
 
-  async function changeDefaultTab(tab: 'home' | 'search' | 'library'): Promise<void> {
+  async function changeDefaultTab(tab: StartTab): Promise<void> {
     defaultTab = tab
     await window.api.settings.setDefaultTab(tab)
   }
@@ -879,7 +902,9 @@
   // for three columns; below that the bottom player alone carries it.
   const NP_COLUMN_MIN_WIDTH = 1180
   let winWidth = $state(typeof window === 'undefined' ? 1200 : window.innerWidth)
-  const npVisible = $derived(!!playing && winWidth >= NP_COLUMN_MIN_WIDTH)
+  const npVisible = $derived(
+    !!playing && winWidth >= NP_COLUMN_MIN_WIDTH && view !== 'settings'
+  )
   // The playing row as it appears in its source list — carries artistId
   // (for the artist link) and is the seed for "track radio".
   const playingRow = $derived(
@@ -2596,8 +2621,15 @@
     // Live per-track percentage stream — drives the filling ring on each
     // download chip while bytes are being fetched.
     const unsubPct = window.api.downloads.onTrackProgress(handleTrackProgress)
-    // Auto-updater event stream — drives the "Обновления" Settings card.
-    const unsubUpd = window.api.updater.onEvent(handleUpdaterEvent)
+    // App update snapshots from main. Subscribe first, then pull, so a
+    // snapshot pushed before the subscription is not lost.
+    const unsubUpd = window.api.updater.onState((s) => (updateState = s))
+    // Tray update item: bring Settings up (last open section) before main installs.
+    const unsubReveal = window.api.updater.onReveal(() => {
+      if (miniMode) void window.api.window.exitMini()
+      openSettings()
+    })
+    void window.api.updater.getState().then((s) => (updateState = s))
     // Window maximize/restore state — seed for the initial paint, then
     // mirror OS-driven changes (Aero snap, double-click drag region,
     // system menu) so the custom titlebar's icon stays accurate.
@@ -2916,7 +2948,7 @@
           confirmLabel: t('audio.goToSettings'),
           cancelLabel: t('audio.later')
         })
-        if (go) navigate({ kind: 'settings' })
+        if (go) openSettings('sound')
       })()
       // Equalizer — load saved state. If it was left on, the graph
       // builds lazily on the first playTrack (audio elements only
@@ -2936,14 +2968,15 @@
         void loadPinned()
         void loadLikedMusicIds()
         // Honour the user's preferred startup tab.
-        const initial = await window.api.settings.getDefaultTab()
+        const initial = normalizeStartTab(await window.api.settings.getDefaultTab())
         defaultTab = initial
         // Reset history to start from the chosen view so back-button
         // doesn't reveal a stale 'home' entry the user never visited.
-        historyStack = [{ kind: initial }]
+        // applyEntry sets `view`; the Downloaded tab opens as a playlist.
+        const entry: HistoryEntry = startEntry(initial, DOWNLOADED_ID)
+        historyStack = [entry]
         historyIndex = 0
-        view = initial
-        applyEntry({ kind: initial })
+        applyEntry(entry)
         // Look for a saved playback session — if there is one we restore
         // the player bar straight away: same track, same queue, seeked
         // to where the user left off, PAUSED. Clicking Play resolves the
@@ -2962,6 +2995,7 @@
       unsub()
       unsubPct()
       unsubUpd()
+      unsubReveal()
       unsubAuth()
       unsubExpired()
       unsubAccess()
@@ -4578,6 +4612,34 @@
       </div>
   {/snippet}
 
+  <!-- Settings row: title + hint on the left, the control on the right.
+       `extra` is an optional second hint line under the first. -->
+  {#snippet setRow(title: string, hint: string | null, control: Snippet, extra: string | null = null)}
+    <div class="set-row">
+      <div class="set-row-text">
+        <div class="set-row-title">{title}</div>
+        {#if hint}<p class="settings-hint">{hint}</p>{/if}
+        {#if extra}<p class="settings-hint">{extra}</p>{/if}
+      </div>
+      <div class="set-row-ctl">{@render control()}</div>
+    </div>
+  {/snippet}
+
+  <!-- On/off switch. A native button, so Space and Enter toggle it. -->
+  {#snippet switchBtn(on: boolean, label: string, disabled: boolean, toggle: () => void)}
+    <button
+      class="switch"
+      class:on
+      role="switch"
+      aria-checked={on}
+      aria-label={label}
+      {disabled}
+      onclick={toggle}
+    >
+      <span class="switch-knob"></span>
+    </button>
+  {/snippet}
+
   <!-- Loading skeletons: grey placeholders in the shape of what's coming
        (rows, shelves, tiles) with a soft shimmer, instead of a lone
        spinner in the corner. Widths vary per row so it doesn't read as a
@@ -4786,10 +4848,13 @@
         <button
           class="nav"
           class:active={view === 'settings'}
-          onclick={() => navigate({ kind: 'settings' })}
+          onclick={() => openSettings()}
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1" /><circle cx="15" cy="6" r="2" /><circle cx="9" cy="12" r="2" /><circle cx="17" cy="18" r="2" /></svg>
           {t('nav.settings')}
+          {#if updDot}
+            <span class="upd-dot" role="img" aria-label={t('settings.update.dot')}></span>
+          {/if}
         </button>
       </aside>
 
@@ -5619,440 +5684,499 @@
           {/if}
         {:else if view === 'settings'}
           <div class="settings-page">
-            <h3>{t('settings.title')}</h3>
-
-            <section class="settings-card">
-              <h4>{t('settings.account.title')}</h4>
-              <p class="settings-line">
-                {t('settings.account.connected')} <strong>{browserName(connectedBrowser)}</strong>
-              </p>
-              <p class="settings-hint">{t('settings.account.hint')}</p>
-              <button class="settings-btn" onclick={disconnect}>
-                {t('settings.account.disconnect')}
-              </button>
-            </section>
-
-            <section class="settings-card">
-              <h4>{t('settings.lang.title')}</h4>
-              <p class="settings-hint">{t('settings.lang.hint')}</p>
-              <div class="seg">
-                {#each Object.entries(LANG_LABELS) as [code, label] (code)}
+            <nav class="set-nav" aria-label={t('settings.nav')}>
+              <h3 class="set-title">{t('settings.title')}</h3>
+              <div class="set-tabs">
+                {#each SETTINGS_SECTIONS as s (s)}
                   <button
-                    class="seg-btn"
-                    class:active={lang === code}
-                    onclick={() => changeLang(code as Lang)}
+                    class="set-tab"
+                    class:active={settingsSection === s}
+                    aria-current={settingsSection === s ? 'true' : undefined}
+                    onclick={() => (settingsSection = s)}
                   >
-                    {label}
+                    <span>{t('settings.section.' + s)}</span>
+                    {#if s === 'about' && updDot}
+                      <span class="upd-dot" role="img" aria-label={t('settings.update.dot')}></span>
+                    {/if}
                   </button>
                 {/each}
               </div>
-            </section>
+            </nav>
 
-            <section class="settings-card">
-              <h4>{t('settings.behaviour.title')}</h4>
-              <p class="settings-line">{t('settings.behaviour.defaultTab')}</p>
-              <div class="seg">
-                <button
-                  class="seg-btn"
-                  class:active={defaultTab === 'home'}
-                  onclick={() => changeDefaultTab('home')}
-                >
-                  {t('nav.home')}
-                </button>
-                <button
-                  class="seg-btn"
-                  class:active={defaultTab === 'search'}
-                  onclick={() => changeDefaultTab('search')}
-                >
-                  {t('nav.search')}
-                </button>
-                <button
-                  class="seg-btn"
-                  class:active={defaultTab === 'library'}
-                  onclick={() => changeDefaultTab('library')}
-                >
-                  {t('nav.library')}
-                </button>
-              </div>
-              <p class="settings-hint">{t('settings.behaviour.hint')}</p>
-              <p class="settings-line" style:margin-top="0.9rem">
-                {t('settings.closeAction.label')}
-              </p>
-              <div class="seg">
-                <button
-                  class="seg-btn"
-                  class:active={closeAction === 'tray'}
-                  onclick={() => changeCloseAction('tray')}
-                >
-                  {t('settings.closeAction.tray')}
-                </button>
-                <button
-                  class="seg-btn"
-                  class:active={closeAction === 'quit'}
-                  onclick={() => changeCloseAction('quit')}
-                >
-                  {t('settings.closeAction.quit')}
-                </button>
-              </div>
-              <p class="settings-hint">{t('settings.closeAction.hint')}</p>
-              <p class="settings-line" style:margin-top="0.9rem">
-                {t('settings.mediaKeys.label')}
-              </p>
-              <div class="seg">
-                <button
-                  class="seg-btn"
-                  class:active={mediaKeyMode === 'system'}
-                  onclick={() => void changeMediaKeyMode('system')}
-                >
-                  {t('settings.mediaKeys.system')}
-                </button>
-                <button
-                  class="seg-btn"
-                  class:active={mediaKeyMode === 'global'}
-                  onclick={() => void changeMediaKeyMode('global')}
-                >
-                  {t('settings.mediaKeys.global')}
-                </button>
-              </div>
-              <p class="settings-hint">{t('settings.mediaKeys.hint')}</p>
-            </section>
+            <div class="set-body">
+              <h2 class="set-h">{t('settings.section.' + settingsSection)}</h2>
 
-            <section class="settings-card">
-              <h4>{t('settings.keys.title')}</h4>
-              <dl class="keys-list">
-                <dt><kbd>{t('settings.keys.space')}</kbd></dt>
-                <dd>{t('settings.keys.playPause')}</dd>
-                <dt><kbd>←</kbd> <kbd>→</kbd></dt>
-                <dd>{t('settings.keys.seek')}</dd>
-                <dt><kbd>{isMac ? '⌘' : 'Ctrl'}</kbd> + <kbd>←</kbd> <kbd>→</kbd></dt>
-                <dd>{t('settings.keys.track')}</dd>
-                <dt><kbd>{isMac ? '⌘' : 'Ctrl'}</kbd> + <kbd>↑</kbd> <kbd>↓</kbd></dt>
-                <dd>{t('settings.keys.volume')}</dd>
-                <dt><kbd>{isMac ? '⌘' : 'Ctrl'}</kbd> + <kbd>F</kbd></dt>
-                <dd>{t('settings.keys.search')}</dd>
-              </dl>
-            </section>
-
-            <section class="settings-card">
-              <h4>{t('settings.quality.title')}</h4>
-              <div class="quality-row">
-                {#each ['best', 'medium', 'low'] as q (q)}
-                  <button
-                    class="quality-btn"
-                    class:active={audioQuality === q}
-                    onclick={() => changeAudioQuality(q as 'best' | 'medium' | 'low')}
-                  >
-                    <span class="quality-label">{t(`settings.quality.${q}`)}</span>
-                    <span class="quality-sub">{t(`settings.quality.${q}Sub`)}</span>
-                  </button>
-                {/each}
-              </div>
-              <p class="settings-hint">{t('settings.quality.hint')}</p>
-            </section>
-
-            <section class="settings-card">
-              <h4>{t('settings.output.title')}</h4>
-              <p class="settings-line">{t('settings.output.line')}</p>
-              <div class="output-row">
-                <!-- Re-enumerate on focus so plugging in / starting a virtual
-                     mixer shows up without reopening Settings. -->
-                <select
-                  class="output-select"
-                  bind:value={selectedOutputId}
-                  onfocus={() => void refreshOutputDevices()}
-                >
-                  <option value="">{t('settings.output.systemDefault')}</option>
-                  {#if savedOutputDevice && !outputDevices.some((d) => d.id === savedOutputDevice!.id)}
-                    <!-- Saved device currently absent — keep it pickable so the
-                         select doesn't silently snap to another value. -->
-                    <option value={savedOutputDevice.id}>
-                      ⚠ {savedOutputDevice.label || savedOutputDevice.id} ({t('settings.output.missing')})
-                    </option>
-                  {/if}
-                  {#each outputDevices as d (d.id)}
-                    <option value={d.id}>{d.label}</option>
-                  {/each}
-                </select>
-                <button class="output-save" onclick={() => void saveOutputDevice()}>
-                  {t('settings.output.save')}
-                </button>
-              </div>
-              <p class="settings-hint">{t('settings.output.hint')}</p>
-            </section>
-
-            <section class="settings-card">
-              <h4>{t('settings.crossfade.title')}</h4>
-              <div class="crossfade-row">
-                <input
-                  type="range"
-                  class="crossfade-slider"
-                  min="0"
-                  max="12"
-                  step="1"
-                  value={crossfadeDuration}
-                  oninput={(e) =>
-                    void changeCrossfadeDuration(
-                      Number((e.currentTarget as HTMLInputElement).value)
-                    )}
-                  style:--p="{(crossfadeDuration / 12) * 100}%"
-                />
-                <span class="crossfade-value">
-                  {crossfadeDuration === 0
-                    ? t('settings.crossfade.off')
-                    : t('settings.crossfade.seconds', { n: crossfadeDuration })}
-                </span>
-              </div>
-              <p class="settings-hint">{t('settings.crossfade.hint')}</p>
-            </section>
-
-            <section class="settings-card">
-              <div class="eq-head">
-                <h4>{t('settings.eq.title')}</h4>
-                <button
-                  class="eq-toggle"
-                  class:on={eqEnabled}
-                  role="switch"
-                  aria-checked={eqEnabled}
-                  onclick={() => toggleEqualizer(!eqEnabled)}
-                  title={eqEnabled ? t('settings.eq.on') : t('settings.eq.off')}
-                >
-                  <span class="eq-toggle-knob"></span>
-                </button>
-              </div>
-
-              <!-- Preset chips. Active one is highlighted; "custom"
-                   only shows as active after a manual slider tweak that
-                   doesn't match any preset. -->
-              <div class="eq-presets" class:disabled={!eqEnabled}>
-                {#each EQ_PRESET_ORDER as p (p)}
-                  <button
-                    class="eq-preset"
-                    class:active={eqPreset === p}
-                    disabled={!eqEnabled}
-                    onclick={() => applyEqPreset(p)}
-                  >
-                    {t('eq.preset.' + p)}
-                  </button>
-                {/each}
-                {#if eqPreset === 'custom'}
-                  <span class="eq-preset active eq-preset-custom">{t('eq.preset.custom')}</span>
-                {/if}
-              </div>
-
-              <!-- 10 vertical sliders. Each is a rotated range input;
-                   value is dB (-12..+12). The band label sits under
-                   each, the current dB above. -->
-              <div class="eq-bands" class:disabled={!eqEnabled}>
-                {#each EQ_BAND_LABELS as label, i (label)}
-                  <div class="eq-band">
-                    <span class="eq-band-db">{eqGains[i] > 0 ? '+' : ''}{eqGains[i]}</span>
+              {#if settingsSection === 'general'}
+                {#snippet langCtl()}
+                  <div class="seg">
+                    {#each Object.entries(LANG_LABELS) as [code, label] (code)}
+                      <button
+                        class="seg-btn"
+                        class:active={lang === code}
+                        onclick={() => changeLang(code as Lang)}
+                      >
+                        {label}
+                      </button>
+                    {/each}
+                  </div>
+                {/snippet}
+                {#snippet startTabCtl()}
+                  <div class="seg">
+                    {#each [['home', 'nav.home'], ['library', 'nav.library'], ['downloaded', 'nav.downloaded']] as [tab, key] (tab)}
+                      <button
+                        class="seg-btn"
+                        class:active={defaultTab === tab}
+                        onclick={() => void changeDefaultTab(tab as StartTab)}
+                      >
+                        {t(key)}
+                      </button>
+                    {/each}
+                  </div>
+                {/snippet}
+                {#snippet closeCtl()}
+                  <div class="seg">
+                    <button
+                      class="seg-btn"
+                      class:active={closeAction === 'tray'}
+                      onclick={() => void changeCloseAction('tray')}
+                    >
+                      {t('settings.closeAction.tray')}
+                    </button>
+                    <button
+                      class="seg-btn"
+                      class:active={closeAction === 'quit'}
+                      onclick={() => void changeCloseAction('quit')}
+                    >
+                      {t('settings.closeAction.quit')}
+                    </button>
+                  </div>
+                {/snippet}
+                {#snippet autoUpdateCtl()}
+                  {@render switchBtn(
+                    updateState?.autoUpdate ?? true,
+                    t('settings.autoUpdate.title'),
+                    updateState === null,
+                    () => void toggleAutoUpdate()
+                  )}
+                {/snippet}
+                <section class="set-group">
+                  {@render setRow(t('settings.lang.title'), t('settings.lang.hint'), langCtl)}
+                  {@render setRow(t('settings.startTab.title'), t('settings.startTab.hint'), startTabCtl)}
+                  {@render setRow(t('settings.closeAction.title'), t('settings.closeAction.hint'), closeCtl)}
+                </section>
+                <h4 class="set-group-label">{t('settings.group.updates')}</h4>
+                <section class="set-group">
+                  {@render setRow(
+                    t('settings.autoUpdate.title'),
+                    t('settings.autoUpdate.hint'),
+                    autoUpdateCtl
+                  )}
+                </section>
+              {:else if settingsSection === 'sound'}
+                {#snippet outputCtl()}
+                  <div class="output-row">
+                    <!-- Re-enumerate on focus so plugging in / starting a virtual
+                         mixer shows up without reopening Settings. -->
+                    <select
+                      class="output-select"
+                      aria-label={t('settings.output.title')}
+                      bind:value={selectedOutputId}
+                      onfocus={() => void refreshOutputDevices()}
+                    >
+                      <option value="">{t('settings.output.systemDefault')}</option>
+                      {#if savedOutputDevice && !outputDevices.some((d) => d.id === savedOutputDevice!.id)}
+                        <!-- Saved device currently absent — keep it pickable so the
+                             select doesn't silently snap to another value. -->
+                        <option value={savedOutputDevice.id}>
+                          ⚠ {savedOutputDevice.label || savedOutputDevice.id} ({t('settings.output.missing')})
+                        </option>
+                      {/if}
+                      {#each outputDevices as d (d.id)}
+                        <option value={d.id}>{d.label}</option>
+                      {/each}
+                    </select>
+                    <button class="output-save" onclick={() => void saveOutputDevice()}>
+                      {t('settings.output.save')}
+                    </button>
+                  </div>
+                {/snippet}
+                {#snippet crossfadeCtl()}
+                  <div class="crossfade-row">
                     <input
                       type="range"
-                      class="eq-slider"
-                      min="-12"
+                      class="crossfade-slider"
+                      aria-label={t('settings.crossfade.title')}
+                      min="0"
                       max="12"
                       step="1"
-                      value={eqGains[i]}
-                      disabled={!eqEnabled}
+                      value={crossfadeDuration}
                       oninput={(e) =>
-                        setEqBand(i, Number((e.currentTarget as HTMLInputElement).value))}
+                        void changeCrossfadeDuration(
+                          Number((e.currentTarget as HTMLInputElement).value)
+                        )}
+                      style:--p="{(crossfadeDuration / 12) * 100}%"
                     />
-                    <span class="eq-band-label">{label}</span>
+                    <span class="crossfade-value">
+                      {crossfadeDuration === 0
+                        ? t('settings.crossfade.off')
+                        : t('settings.crossfade.seconds', { n: crossfadeDuration })}
+                    </span>
                   </div>
-                {/each}
-              </div>
-              <p class="settings-hint">{t('settings.eq.hint')}</p>
-            </section>
+                {/snippet}
+                {#snippet eqCtl()}
+                  {@render switchBtn(eqEnabled, t('settings.eq.title'), false, () =>
+                    toggleEqualizer(!eqEnabled)
+                  )}
+                {/snippet}
+                <section class="set-group">
+                  {@render setRow(
+                    t('settings.output.title'),
+                    t('settings.output.hint'),
+                    outputCtl,
+                    t('settings.output.hintLong')
+                  )}
+                  {@render setRow(t('settings.crossfade.title'), t('settings.crossfade.hint'), crossfadeCtl)}
+                </section>
+                <h4 class="set-group-label">{t('settings.group.eq')}</h4>
+                <section class="set-group">
+                  {@render setRow(
+                    t('settings.eq.title'),
+                    t('settings.eq.hintPreset', { preset: t('eq.preset.' + eqPreset) }),
+                    eqCtl
+                  )}
+                  <div class="set-wide">
+                    <!-- Preset chips. Active one is highlighted; "custom"
+                         only shows as active after a manual slider tweak that
+                         doesn't match any preset. -->
+                    <div class="eq-presets" class:disabled={!eqEnabled}>
+                      {#each EQ_PRESET_ORDER as p (p)}
+                        <button
+                          class="eq-preset"
+                          class:active={eqPreset === p}
+                          disabled={!eqEnabled}
+                          onclick={() => applyEqPreset(p)}
+                        >
+                          {t('eq.preset.' + p)}
+                        </button>
+                      {/each}
+                      {#if eqPreset === 'custom'}
+                        <span class="eq-preset active eq-preset-custom">{t('eq.preset.custom')}</span>
+                      {/if}
+                    </div>
 
-            <section class="settings-card">
-              <h4>{t('settings.cache.title')}</h4>
-              {#if cacheStats}
-                <p class="settings-line">
-                  {t('settings.cache.stats', {
-                    tracks: cacheStats.tracks,
-                    size: fmtBytes(cacheStats.bytes)
-                  })}
-                </p>
-              {:else}
-                <p class="settings-line">{t('settings.cache.loading')}</p>
-              {/if}
-              <p class="settings-hint">{t('settings.cache.hint')}</p>
-              <button
-                class="settings-btn danger"
-                onclick={clearCache}
-                disabled={clearingCache || !cacheStats || cacheStats.tracks === 0}
-              >
-                {clearingCache ? t('settings.cache.clearing') : t('settings.cache.clear')}
-              </button>
-            </section>
-
-            <section class="settings-card">
-              <h4>{t('settings.updates.title')}</h4>
-              <p class="settings-line">
-                {t('settings.updates.current')} <strong>{appInfo?.version ?? '…'}</strong>
-              </p>
-              {#if updaterStatus.kind === 'checking'}
-                <p class="settings-hint">{t('settings.updates.checking')}</p>
-              {:else if updaterStatus.kind === 'available'}
-                <p class="settings-hint">
-                  {t('settings.updates.available', { version: updaterStatus.version })}
-                </p>
-              {:else if updaterStatus.kind === 'downloading'}
-                <p class="settings-hint">
-                  {t('settings.updates.downloading', { percent: updaterStatus.percent })}
-                </p>
-                <div class="upd-progress">
-                  <div class="upd-progress-fill" style:width="{updaterStatus.percent}%"></div>
-                </div>
-              {:else if updaterStatus.kind === 'downloaded'}
-                <p class="settings-hint">
-                  {t('settings.updates.downloaded', { version: updaterStatus.version })}
-                </p>
-              {:else if updaterStatus.kind === 'not-available'}
-                <p class="settings-hint">{t('settings.updates.upToDate')}</p>
-              {:else if updaterStatus.kind === 'error'}
-                <p class="settings-hint" style:color="#ff8db5">{errText(updaterStatus.error)}</p>
-              {:else}
-                <p class="settings-hint">{t('settings.updates.idleHint')}</p>
-              {/if}
-              <div class="upd-actions">
-                {#if updaterStatus.kind === 'available'}
-                  <button class="settings-btn donate" onclick={downloadUpdate}>
-                    {t('settings.updates.downloadBtn')}
+                    <!-- 10 vertical sliders. Each is a rotated range input;
+                         value is dB (-12..+12). The band label sits under
+                         each, the current dB above. -->
+                    <div class="eq-bands" class:disabled={!eqEnabled}>
+                      {#each EQ_BAND_LABELS as label, i (label)}
+                        <div class="eq-band">
+                          <span class="eq-band-db">{eqGains[i] > 0 ? '+' : ''}{eqGains[i]}</span>
+                          <input
+                            type="range"
+                            class="eq-slider"
+                            aria-label={label}
+                            min="-12"
+                            max="12"
+                            step="1"
+                            value={eqGains[i]}
+                            disabled={!eqEnabled}
+                            oninput={(e) =>
+                              setEqBand(i, Number((e.currentTarget as HTMLInputElement).value))}
+                          />
+                          <span class="eq-band-label">{label}</span>
+                        </div>
+                      {/each}
+                    </div>
+                  </div>
+                </section>
+              {:else if settingsSection === 'downloads'}
+                {#snippet cacheOpenCtl()}
+                  <button class="settings-btn" onclick={() => openInExplorer('offline')}>
+                    {t('settings.cache.open')}
                   </button>
-                {:else if updaterStatus.kind === 'downloaded'}
-                  <button class="settings-btn donate" onclick={installUpdate}>
-                    {t('settings.updates.installBtn')}
+                {/snippet}
+                {#snippet verifyCtl()}
+                  <button class="settings-btn" onclick={verifyCacheAction} disabled={verifying}>
+                    {verifying ? t('settings.cache.verifying') : t('settings.cache.verifyBtn')}
                   </button>
-                {:else}
+                {/snippet}
+                {#snippet clearCtl()}
                   <button
-                    class="settings-btn"
-                    onclick={checkForUpdate}
-                    disabled={updaterStatus.kind === 'checking' ||
-                      updaterStatus.kind === 'downloading'}
+                    class="settings-btn danger"
+                    onclick={clearCache}
+                    disabled={clearingCache || !cacheStats || cacheStats.tracks === 0}
                   >
-                    {updaterStatus.kind === 'checking'
-                      ? t('settings.updates.checkingBtn')
-                      : t('settings.updates.checkBtn')}
+                    {clearingCache ? t('settings.cache.clearing') : t('settings.cache.clearBtn')}
                   </button>
-                {/if}
-              </div>
+                {/snippet}
+                <section class="set-group">
+                  <div class="set-row set-row-col">
+                    <div class="set-row-text">
+                      <div class="set-row-title">{t('settings.quality.title')}</div>
+                      <p class="settings-hint">{t('settings.quality.hint')}</p>
+                    </div>
+                    <div class="quality-row">
+                      {#each ['best', 'medium', 'low'] as q (q)}
+                        <button
+                          class="quality-btn"
+                          class:active={audioQuality === q}
+                          onclick={() => changeAudioQuality(q as 'best' | 'medium' | 'low')}
+                        >
+                          <span class="quality-label">{t(`settings.quality.${q}`)}</span>
+                          <span class="quality-sub">{t(`settings.quality.${q}Sub`)}</span>
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                </section>
+                <section class="set-group">
+                  {@render setRow(
+                    t('settings.cache.title'),
+                    cacheStats
+                      ? t('settings.cache.stats', {
+                          tracks: cacheStats.tracks,
+                          size: fmtBytes(cacheStats.bytes)
+                        })
+                      : t('settings.cache.loading'),
+                    cacheOpenCtl,
+                    t('settings.cache.hint')
+                  )}
+                  {@render setRow(
+                    t('settings.cache.verify'),
+                    t('settings.cache.verifyHint'),
+                    verifyCtl,
+                    verifyResult
+                      ? t('settings.cache.verifyResult', {
+                          entries: verifyResult.manifestEntries,
+                          files: verifyResult.filesOnDisk,
+                          dead: verifyResult.removedDeadEntries,
+                          orphans: verifyResult.recoveredOrphans
+                        })
+                      : null
+                  )}
+                  {@render setRow(t('settings.cache.clear'), t('settings.cache.clearHint'), clearCtl)}
+                </section>
+              {:else if settingsSection === 'keys'}
+                {#snippet mediaKeysCtl()}
+                  <div class="seg">
+                    <button
+                      class="seg-btn"
+                      class:active={mediaKeyMode === 'system'}
+                      onclick={() => void changeMediaKeyMode('system')}
+                    >
+                      {t('settings.mediaKeys.system')}
+                    </button>
+                    <button
+                      class="seg-btn"
+                      class:active={mediaKeyMode === 'global'}
+                      onclick={() => void changeMediaKeyMode('global')}
+                    >
+                      {t('settings.mediaKeys.global')}
+                    </button>
+                  </div>
+                {/snippet}
+                <section class="set-group">
+                  <div class="set-row set-row-col">
+                    <div class="set-row-title">{t('settings.keys.title')}</div>
+                    <dl class="keys-list">
+                      <dt><kbd>{t('settings.keys.space')}</kbd></dt>
+                      <dd>{t('settings.keys.playPause')}</dd>
+                      <dt><kbd>←</kbd> <kbd>→</kbd></dt>
+                      <dd>{t('settings.keys.seek')}</dd>
+                      <dt><kbd>{isMac ? '⌘' : 'Ctrl'}</kbd> + <kbd>←</kbd> <kbd>→</kbd></dt>
+                      <dd>{t('settings.keys.track')}</dd>
+                      <dt><kbd>{isMac ? '⌘' : 'Ctrl'}</kbd> + <kbd>↑</kbd> <kbd>↓</kbd></dt>
+                      <dd>{t('settings.keys.volume')}</dd>
+                      <dt><kbd>{isMac ? '⌘' : 'Ctrl'}</kbd> + <kbd>F</kbd></dt>
+                      <dd>{t('settings.keys.search')}</dd>
+                    </dl>
+                  </div>
+                </section>
+                <section class="set-group">
+                  {@render setRow(t('settings.mediaKeys.title'), t('settings.mediaKeys.hint'), mediaKeysCtl)}
+                </section>
+              {:else if settingsSection === 'account'}
+                {#snippet disconnectCtl()}
+                  <button class="settings-btn" onclick={disconnect}>
+                    {t('settings.account.disconnect')}
+                  </button>
+                {/snippet}
+                <section class="set-group">
+                  {@render setRow(
+                    t('settings.account.connected', { browser: browserName(connectedBrowser) }),
+                    t('settings.account.hint'),
+                    disconnectCtl
+                  )}
+                </section>
+              {:else if settingsSection === 'about'}
+                <section class="set-group">
+                  <div class="set-row upd-row">
+                    <div class="set-row-text">
+                      <div class="set-row-title">
+                        eCoda {updateState?.currentVersion ?? appInfo?.version ?? '…'}
+                      </div>
+                      {#if updUi.tone === 'error'}
+                        <p class="settings-hint upd-error">{updErrorText ?? t('err.lead.updater')}</p>
+                      {:else if updUi.line}
+                        <p class="settings-line upd-line" class:accent={updUi.tone === 'accent'}>
+                          {t(updUi.line.key, updUi.line.vars)}{#if updUi.showRecommended}<span
+                              class="upd-rec"> · {t('settings.update.recommended')}</span
+                            >{/if}
+                        </p>
+                      {/if}
+                      {#if updUi.recommendedReason}
+                        <p class="upd-reason">{updUi.recommendedReason}</p>
+                      {/if}
+                      {#if updUi.progress !== null}
+                        <div
+                          class="upd-progress"
+                          role="progressbar"
+                          aria-label={t('settings.update.downloading', {
+                            version: updateState?.version ?? '',
+                            percent: updUi.progress
+                          })}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={updUi.progress}
+                        >
+                          <div class="upd-progress-fill" style:width="{updUi.progress}%"></div>
+                        </div>
+                      {/if}
+                      {#if updUi.hint}
+                        <p class="settings-hint">{updHintText(updUi.hint)}</p>
+                      {/if}
+                    </div>
+                    {#if updUi.primary || updUi.secondary}
+                      <div class="set-row-ctl upd-btns">
+                        {#if updUi.primary}
+                          {@const p = updUi.primary}
+                          <button
+                            class="settings-btn primary"
+                            disabled={updUi.busy}
+                            onclick={() => void runUpdateAction(p.action)}
+                          >
+                            {t(p.labelKey, { version: updateState?.version ?? '' })}
+                          </button>
+                        {/if}
+                        {#if updUi.secondary}
+                          {@const s = updUi.secondary}
+                          <button
+                            class="settings-btn"
+                            disabled={updUi.busy}
+                            onclick={() => void runUpdateAction(s.action)}
+                          >
+                            {t(s.labelKey)}
+                          </button>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                </section>
 
-              <div class="ytdlp-block">
-                <p class="settings-line">
-                  {t('settings.ytdlp.label')}
-                  <strong>{ytdlpInfo?.active ?? t('settings.ytdlp.unknown')}</strong>
+                <section class="set-group">
+                  <div class="set-row">
+                    <div class="set-row-text">
+                      <div class="set-row-title">
+                        {t('settings.ytdlp.title', {
+                          version: ytdlpInfo?.active ?? t('settings.ytdlp.unknown')
+                        })}
+                      </div>
+                      {#if ytdlpChecking}
+                        <p class="settings-hint">{t('settings.ytdlp.checking')}</p>
+                      {:else if ytdlpResult?.kind === 'updated'}
+                        <p class="settings-hint">
+                          {t('settings.ytdlp.updated', { version: ytdlpResult.version })}
+                        </p>
+                      {:else if ytdlpResult?.kind === 'up-to-date'}
+                        <p class="settings-hint">{t('settings.ytdlp.upToDate')}</p>
+                      {:else if ytdlpResult?.kind === 'error'}
+                        <p class="settings-hint upd-error">
+                          {ytdlpError ? errText(ytdlpError) : ytdlpResult.message}
+                        </p>
+                      {:else}
+                        <p class="settings-hint">
+                          {t('settings.ytdlp.hint')}
+                          {ytdlpInfo?.checkedAt
+                            ? t('settings.ytdlp.lastCheck', { when: formatCheckedAt(ytdlpInfo.checkedAt) })
+                            : t('settings.ytdlp.never')}
+                        </p>
+                      {/if}
+                    </div>
+                    <div class="set-row-ctl">
+                      <button class="settings-btn" onclick={checkYtdlpNow} disabled={ytdlpChecking}>
+                        {ytdlpChecking ? t('settings.ytdlp.checkingBtn') : t('settings.ytdlp.check')}
+                      </button>
+                    </div>
+                  </div>
+                </section>
+
+                {#snippet logCtl()}
+                  <button class="settings-btn" onclick={() => openInExplorer('log')}>
+                    {t('settings.log.open')}
+                  </button>
+                {/snippet}
+                {#snippet sourceCtl()}
+                  {#if appInfo?.repoUrl}
+                    <a class="set-link" href={appInfo.repoUrl} target="_blank" rel="noreferrer">
+                      {appInfo.repoUrl.replace(/^https?:\/\//, '')}
+                    </a>
+                  {/if}
+                {/snippet}
+                {#snippet licenseCtl()}
+                  <span class="set-value">MIT</span>
+                {/snippet}
+                <section class="set-group">
+                  {@render setRow(t('settings.log.title'), t('settings.log.hint'), logCtl)}
+                  <details class="set-paths">
+                    <summary>{t('settings.paths.title')}</summary>
+                    <ul class="diag-list">
+                      <li>
+                        <span class="diag-label">{t('settings.diag.userData')}</span>
+                        <code>{appInfo?.userData ?? '…'}</code>
+                        <button class="settings-btn small" onclick={() => openInExplorer('userData')}>
+                          {t('settings.diag.open')}
+                        </button>
+                      </li>
+                      <li>
+                        <span class="diag-label">{t('settings.diag.cache')}</span>
+                        <code>{appInfo?.offlineDir ?? '…'}</code>
+                        <button class="settings-btn small" onclick={() => openInExplorer('offline')}>
+                          {t('settings.diag.open')}
+                        </button>
+                      </li>
+                      <li>
+                        <span class="diag-label">{t('settings.diag.logFile')}</span>
+                        <code>{appInfo?.logPath ?? '…'}</code>
+                        <button class="settings-btn small" onclick={() => openInExplorer('log')}>
+                          {t('settings.diag.open')}
+                        </button>
+                      </li>
+                    </ul>
+                  </details>
+                  {@render setRow(t('settings.source'), null, sourceCtl)}
+                  {@render setRow(t('settings.license'), null, licenseCtl)}
+                </section>
+
+                {#snippet donateCtl()}
+                  <button
+                    class="settings-btn donate"
+                    onclick={() => window.open('https://ko-fi.com/erneywhite', '_blank')}
+                  >
+                    {t('settings.donate.kofi')}
+                  </button>
+                {/snippet}
+                <section class="set-group">
+                  {@render setRow(t('settings.donate.title'), t('settings.donate.hint'), donateCtl)}
+                </section>
+
+                <p class="settings-sig">
+                  © 2026 Erney White ·
+                  <a href="https://github.com/erneywhite/eCoda" target="_blank" rel="noreferrer">
+                    github.com/erneywhite/eCoda
+                  </a>
                 </p>
-                {#if ytdlpChecking}
-                  <p class="settings-hint">{t('settings.ytdlp.checking')}</p>
-                {:else if ytdlpResult?.kind === 'updated'}
-                  <p class="settings-hint">
-                    {t('settings.ytdlp.updated', { version: ytdlpResult.version })}
-                  </p>
-                {:else if ytdlpResult?.kind === 'up-to-date'}
-                  <p class="settings-hint">{t('settings.ytdlp.upToDate')}</p>
-                {:else if ytdlpResult?.kind === 'error'}
-                  <p class="settings-hint" style:color="#ff8db5">
-                    {ytdlpError ? errText(ytdlpError) : ytdlpResult.message}
-                  </p>
-                {:else}
-                  <p class="settings-hint">
-                    {t('settings.ytdlp.hint')}
-                    {ytdlpInfo?.checkedAt
-                      ? t('settings.ytdlp.lastCheck', { when: formatCheckedAt(ytdlpInfo.checkedAt) })
-                      : t('settings.ytdlp.never')}
-                  </p>
-                {/if}
-                <div class="upd-actions">
-                  <button class="settings-btn" onclick={checkYtdlpNow} disabled={ytdlpChecking}>
-                    {ytdlpChecking ? t('settings.ytdlp.checkingBtn') : t('settings.ytdlp.checkBtn')}
-                  </button>
-                </div>
-              </div>
-            </section>
-
-            <section class="settings-card">
-              <h4>{t('settings.about.title')}</h4>
-              <p class="settings-line">{appInfo?.name ?? 'eCoda'}</p>
-              <p class="settings-hint">{t('settings.about.hint')}</p>
-              {#if appInfo?.repoUrl}
-                <button
-                  class="settings-btn"
-                  onclick={() => window.open(appInfo!.repoUrl, '_blank')}
-                >
-                  {t('settings.about.openGitHub')}
-                </button>
               {/if}
-            </section>
-
-            <section class="settings-card">
-              <h4>{t('settings.donate.title')}</h4>
-              <p class="settings-hint">{t('settings.donate.hint')}</p>
-              <button
-                class="settings-btn donate"
-                onclick={() => window.open('https://ko-fi.com/erneywhite', '_blank')}
-              >
-                {t('settings.donate.button')}
-              </button>
-            </section>
-
-            <section class="settings-card">
-              <h4>{t('settings.diag.title')}</h4>
-              <p class="settings-hint">{t('settings.diag.hint')}</p>
-              <ul class="diag-list">
-                <li>
-                  <span class="diag-label">{t('settings.diag.userData')}</span>
-                  <code>{appInfo?.userData ?? '…'}</code>
-                  <button
-                    class="settings-btn small"
-                    onclick={() => openInExplorer('userData')}
-                  >
-                    {t('settings.diag.open')}
-                  </button>
-                </li>
-                <li>
-                  <span class="diag-label">{t('settings.diag.cache')}</span>
-                  <code>{appInfo?.offlineDir ?? '…'}</code>
-                  <button
-                    class="settings-btn small"
-                    onclick={() =>
-                      openInExplorer('offline')}
-                  >
-                    {t('settings.diag.open')}
-                  </button>
-                </li>
-                <li>
-                  <span class="diag-label">{t('settings.diag.logFile')}</span>
-                  <code>{appInfo?.logPath ?? '…'}</code>
-                  <button
-                    class="settings-btn small"
-                    onclick={() => openInExplorer('log')}
-                  >
-                    {t('settings.diag.open')}
-                  </button>
-                </li>
-              </ul>
-              <button class="settings-btn" onclick={verifyCacheAction} disabled={verifying}>
-                {verifying ? t('settings.diag.verifying') : t('settings.diag.verify')}
-              </button>
-              {#if verifyResult}
-                <p class="settings-hint diag-result">
-                  {t('settings.diag.verifyResult', {
-                    entries: verifyResult.manifestEntries,
-                    files: verifyResult.filesOnDisk,
-                    dead: verifyResult.removedDeadEntries,
-                    orphans: verifyResult.recoveredOrphans
-                  })}
-                </p>
-              {/if}
-            </section>
-
-            <p class="settings-sig">
-              © 2026 Erney White ·
-              <a href="https://github.com/erneywhite/eCoda" target="_blank" rel="noreferrer">
-                github.com/erneywhite/eCoda
-              </a>
-            </p>
+            </div>
           </div>
         {:else if view === 'library'}
           <!-- Phase B native: page-proxy signs InnerTube calls so we get
@@ -6199,7 +6323,7 @@
     {#if authExpired && !miniMode}
       <div class="resolving-bar error" role="alert">
         <span class="err-text">{t('err.authExpired')}</span>
-        <button class="err-btn" onclick={() => navigate({ kind: 'settings' })}>{t('err.reconnect')}</button>
+        <button class="err-btn" onclick={() => openSettings('account')}>{t('err.reconnect')}</button>
         <button class="err-btn ghost" onclick={() => (authExpired = null)}>{t('err.dismiss')}</button>
       </div>
     {/if}
@@ -8155,67 +8279,238 @@
 
   /* ---- settings ---------------------------------------------------------- */
 
+  /* Section nav on the left, the open section on the right. .view-wrap is
+     the scroll container, so the nav sticks while the section scrolls. */
   .settings-page {
+    display: grid;
+    grid-template-columns: 190px minmax(0, 1fr);
+    gap: 28px;
+    align-items: start;
+  }
+  .set-nav {
+    position: sticky;
+    top: 0;
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    max-width: 720px;
+    gap: 10px;
   }
-  /* Wide view: cards flow into two columns (CSS columns = masonry, so
-     cards of different heights don't leave holes). */
-  @container view (min-width: 900px) {
-    .settings-page {
-      display: block;
-      max-width: 1180px;
-      columns: 2;
-      column-gap: 16px;
-    }
-    .settings-page > h3 {
-      column-span: all;
-      margin-bottom: 16px;
-    }
-    .settings-page > .settings-card {
-      break-inside: avoid;
-      margin-bottom: 16px;
-    }
-    .settings-page > .settings-sig {
-      column-span: all;
-    }
+  .set-title {
+    margin: 4px 0 0 12px;
+    color: var(--ink-1);
+    font-family: var(--font-display);
+    font-size: var(--text-lg);
+    font-weight: 600;
   }
-  @container view (min-width: 1500px) {
-    .settings-page {
-      max-width: 1700px;
-      columns: 3;
-    }
-  }
-
-  .settings-card {
+  .set-tabs {
     display: flex;
     flex-direction: column;
+    gap: 2px;
+  }
+  /* Overrides the generic button pill on purpose, property by property. */
+  .set-tab {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
     gap: 8px;
-    padding: 18px 20px;
-    border: 1px solid var(--hairline);
-    border-radius: var(--radius-lg);
-    background: rgba(12, 10, 16, 0.45);
+    width: 100%;
+    padding: 9px 12px;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--ink-2);
+    font: inherit;
+    font-size: var(--text-md);
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
   }
-
-  .settings-card h4 {
-    margin: 0 0 4px 0;
+  .set-tab:hover:not(.active) {
+    background: rgba(255, 255, 255, 0.06);
+    color: #ffffff;
+  }
+  .set-tab.active {
+    background: rgba(255, 255, 255, 0.1);
+    color: #ffffff;
+  }
+  .upd-dot {
+    flex: 0 0 auto;
+    margin-left: auto;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .set-body {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-width: 760px;
+    min-width: 0;
+  }
+  .set-h {
+    margin: 4px 0 2px;
+    color: #ffffff;
+    font-family: var(--font-display);
+    font-size: var(--text-xl);
+    font-weight: 600;
+  }
+  .set-group-label {
+    margin: 8px 0 -4px;
     color: var(--ink-1);
     font-family: var(--font-display);
     font-size: var(--text-base);
     font-weight: 600;
+  }
+  .set-group {
+    display: flex;
+    flex-direction: column;
+    padding: 6px 20px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-lg);
+    background: rgba(12, 10, 16, 0.45);
+  }
+  .set-group > * + * {
+    border-top: 1px solid var(--hairline);
+  }
+  .set-row {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    padding: 14px 0;
+  }
+  .set-row-col {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .set-row-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .set-row-title {
+    color: #ffffff;
+    font-size: var(--text-md);
+    font-weight: 600;
+  }
+  .set-row-ctl {
+    flex: 0 1 auto;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    min-width: 0;
+  }
+  /* Higher specificity than .settings-btn on purpose. */
+  .set-row-ctl .settings-btn {
+    align-self: center;
+    margin-top: 0;
+    white-space: nowrap;
+  }
+  .set-wide {
+    padding: 4px 0 14px;
+  }
+  .set-value {
+    color: var(--ink-1);
+    font-size: var(--text-md);
+  }
+  .set-link {
+    color: var(--ink-1);
+    font-size: var(--text-md);
+    text-decoration: none;
+    border-bottom: 1px dotted rgba(255, 255, 255, 0.25);
+  }
+  .set-link:hover {
+    color: #ffffff;
+    border-bottom-color: rgba(255, 255, 255, 0.5);
+  }
+  .set-paths {
+    padding: 12px 0;
+  }
+  .set-paths summary {
+    color: var(--ink-1);
+    font-size: var(--text-md);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .set-paths .diag-list {
+    margin-bottom: 0;
+  }
+  .upd-line {
+    color: var(--ink-1);
+  }
+  .upd-line.accent {
+    color: #ffffff;
+  }
+  .upd-rec {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .upd-reason {
+    margin: 0;
+    color: var(--ink-1);
+    font-size: var(--text-sm);
+    white-space: pre-line;
+  }
+  .upd-error {
+    color: #ff8db5;
+  }
+  .upd-row .upd-progress {
+    max-width: 360px;
+  }
+  .upd-btns {
+    flex-wrap: wrap;
+  }
+  .settings-btn.primary {
+    border: none;
+    background: var(--accent);
+    color: #150b18;
+    font-weight: 600;
+  }
+  .settings-btn.primary:hover:not(:disabled) {
+    background: var(--accent);
+    color: #150b18;
+    filter: brightness(1.08);
+  }
+  @container view (max-width: 720px) {
+    .settings-page {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+    .set-nav {
+      position: static;
+    }
+    .set-title {
+      margin-left: 0;
+    }
+    .set-tabs {
+      flex-direction: row;
+      overflow-x: auto;
+      scrollbar-width: none;
+      gap: 4px;
+    }
+    .set-tab {
+      flex: 0 0 auto;
+      width: auto;
+    }
+  }
+  @container view (max-width: 520px) {
+    .set-row {
+      flex-wrap: wrap;
+    }
+    .set-row-ctl {
+      flex-basis: 100%;
+      justify-content: flex-start;
+    }
   }
 
   .settings-line {
     margin: 0;
     color: #e6dfea;
     font-size: var(--text-md);
-  }
-
-  .settings-line strong {
-    color: #ffffff;
-    font-weight: 600;
   }
 
   .keys-list {
@@ -8330,10 +8625,6 @@
     border-radius: 5px;
     padding: 0.25rem 0.4rem;
   }
-  .diag-result {
-    margin-top: 0.6rem;
-    color: #b8aedb;
-  }
 
   /* Settings page footer signature — copyright + repo link, centered,
      low-contrast so it doesn't compete with the cards above. */
@@ -8356,10 +8647,7 @@
     border-bottom-color: rgba(255, 255, 255, 0.45);
   }
 
-  /* "Buy me a coffee" — warm-yellow gradient so it stands out as a
-     thank-you button rather than a normal action. */
-  /* Updater progress bar — sits inside the "Обновления" settings card
-     while electron-updater is pulling the new release. */
+  /* Update download progress in Settings → About. */
   .upd-progress {
     height: 6px;
     background: rgba(255, 255, 255, 0.08);
@@ -8371,18 +8659,6 @@
     height: 100%;
     background: linear-gradient(90deg, var(--accent), var(--accent-2));
     transition: width 0.2s ease;
-  }
-  .upd-actions {
-    display: flex;
-    gap: 0.5rem;
-    margin-top: 0.5rem;
-  }
-  /* yt-dlp sub-block inside the Updates card — a hairline separates it
-     from the app's own update controls above. */
-  .ytdlp-block {
-    margin-top: 0.9rem;
-    padding-top: 0.9rem;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
   }
 
   /* Segmented control for "default tab" pref — three pill buttons that
@@ -8518,13 +8794,8 @@
   }
 
   /* ---- equalizer ---------------------------------------------------------- */
-  .eq-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  /* iOS-style toggle switch for the EQ on/off */
-  .eq-toggle {
+  /* On/off switch (EQ, auto-update). Overrides the generic button pill. */
+  .switch {
     color: #ffffff;
     position: relative;
     width: 44px;
@@ -8537,10 +8808,14 @@
     transition: background 0.18s ease;
     flex: 0 0 auto;
   }
-  .eq-toggle.on {
+  .switch.on {
     background: var(--accent);
   }
-  .eq-toggle-knob {
+  .switch:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .switch-knob {
     position: absolute;
     top: 3px;
     left: 3px;
@@ -8550,7 +8825,7 @@
     background: #fff;
     transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
-  .eq-toggle.on .eq-toggle-knob {
+  .switch.on .switch-knob {
     transform: translateX(20px);
   }
 
@@ -8681,6 +8956,7 @@
     color: var(--ink-2);
   }
 
+  /* Ko-fi: warm-yellow gradient so it reads as a thank-you, not an action. */
   .settings-btn.donate {
     border: none;
     background: linear-gradient(135deg, #ffb347, #ffd33d);
