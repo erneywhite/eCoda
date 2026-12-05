@@ -8308,7 +8308,7 @@
                     <h4 class="set-group-label">{t('settings.widget.group.audio')}</h4>
                     <section class="set-group">
                       <div class="set-row set-row-col">
-                        <div class="set-row-text">
+                        <div class="set-row-text widget-audio-hints">
                           <p class="settings-hint">{t('settings.widget.audio.capture')}</p>
                           <p class="settings-hint">{t('settings.widget.audio.vod')}</p>
                         </div>
@@ -11613,6 +11613,11 @@
     color: var(--ink-2);
     font-size: var(--text-sm);
     text-align: center;
+  }
+  .widget-audio-hints {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
   }
   .widget-url-row {
     display: flex;
