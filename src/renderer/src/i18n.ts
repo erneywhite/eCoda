@@ -125,6 +125,8 @@ const RU: Strings = {
   // Playlist view
   'playlist.untitled': 'Без названия',
   'playlist.loading': 'Загружаю плейлист…',
+  'playlist.partial': 'Загрузилась только часть плейлиста',
+  'playlist.partialNotSaved': 'Порядок не сохранён: плейлист загрузился не целиком. Нажми «Повторить» и попробуй снова.',
   'count.tracks.one': '{n} трек',
   'count.tracks.few': '{n} трека',
   'count.tracks.many': '{n} треков',
@@ -159,6 +161,8 @@ const RU: Strings = {
   'track.dl.done': 'Убрать с диска',
   'track.unavailable': 'Трек недоступен',
   'downloads.cancelBulk': 'Отменить скачивание плейлиста',
+  'downloads.cancellingBulk': 'Отменяю скачивание…',
+  'downloads.otherBulk': 'Сейчас скачивается другой плейлист',
 
   // Context menu (right-click on a track row)
   'ctx.playNext': 'Играть следующим',
@@ -571,6 +575,8 @@ const EN: Strings = {
 
   'playlist.untitled': 'Untitled',
   'playlist.loading': 'Loading playlist…',
+  'playlist.partial': 'Only part of the playlist loaded',
+  'playlist.partialNotSaved': 'Order not saved: the playlist did not load in full. Press Retry and try again.',
   'count.tracks.one': '{n} track',
   'count.tracks.few': '{n} tracks',
   'count.tracks.many': '{n} tracks',
@@ -603,6 +609,8 @@ const EN: Strings = {
   'track.dl.done': 'Remove from disk',
   'track.unavailable': 'Track unavailable',
   'downloads.cancelBulk': 'Cancel playlist download',
+  'downloads.cancellingBulk': 'Cancelling the download…',
+  'downloads.otherBulk': 'Another playlist is downloading',
 
   'ctx.playNext': 'Play next',
   'ctx.addToQueue': 'Add to queue',

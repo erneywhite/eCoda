@@ -8,6 +8,7 @@
   import { flip } from 'svelte/animate'
   import { fade, scale } from 'svelte/transition'
   import { prefersReducedMotion } from 'svelte/motion'
+  import { SvelteSet } from 'svelte/reactivity'
   import { BRAND_PALETTE, analyzeCover, type CoverPalette } from './cover-palette'
   import { quintOut } from 'svelte/easing'
   import wordmark from './assets/wordmark.png'
@@ -26,6 +27,7 @@
     cursorForAny,
     filterTailRows,
     listUpcoming,
+    locateCursor,
     pickNext,
     pickPrevInList,
     pickShuffleIndex,
@@ -58,6 +60,7 @@
     type KeyTargetInfo
   } from './lib/hotkeys'
   import { isDownloadable, pendingDownloads } from './lib/track-filters'
+  import { uniqueBy, uniqueSectionItems } from './lib/unique'
   import { normalizeStartTab, startEntry, type StartTab } from './lib/start-tab'
   import { updateDot, updateView, type UpdateAction } from './lib/update-view'
   import {
@@ -190,14 +193,22 @@
     applyEntry(entry)
   }
 
+  // A dialog, the add-to-playlist modal or the context menu is open:
+  // history navigation would change the view (and openPlaylistId) under
+  // it, so a confirm would act on another playlist than the one it asked
+  // about.
+  function modalOpen(): boolean {
+    return !!(confirmDialog || addModal || accessDialog || accountChooser || profileChooser || ctxMenu)
+  }
+
   function goBack(): void {
-    if (!canBack) return
+    if (!canBack || modalOpen()) return
     historyIndex--
     applyEntry(historyStack[historyIndex])
   }
 
   function goForward(): void {
-    if (!canForward) return
+    if (!canForward || modalOpen()) return
     historyIndex++
     applyEntry(historyStack[historyIndex])
   }
@@ -319,6 +330,9 @@
   let playlistView = $state<PlaylistView | null>(null)
   let playlistLoading = $state(false)
   let playlistError = $state<HumanError | null>(null)
+  // A continuation page failed: the open list is incomplete. The header
+  // shows a notice with Retry, and nothing is saved from such a list.
+  let playlistPartial = $state(false)
 
   // ---- artist view ----------------------------------------------------------
   // Lives alongside playlist state so the renderer can show either
@@ -426,16 +440,34 @@
     // Radio is ephemeral — no point persisting an override against a
     // RADIO_<id> key the next session won't re-derive the same way.
     if (isRadioId(openPlaylistId)) return
-    const order = playlistView.tracks.map(rowKey)
-    const pinned = order.filter((k) => playlistPinned.has(k))
-    const prependOnAdd = isPrependPlaylist(openPlaylistId)
+    const id = openPlaylistId
+    let order = playlistView.tracks.map(rowKey)
+    let pinned = order.filter((k) => playlistPinned.has(k))
+    const prependOnAdd = isPrependPlaylist(id)
     try {
-      await window.api.settings.setPlaylistOverride(openPlaylistId, {
+      // An incomplete list (a continuation page failed) must not rewrite
+      // the saved order: the rows that didn't load keep their saved place
+      // after the visible ones, and their pins stay.
+      if (playlistPartial) {
+        const prev = await window.api.settings.getPlaylistOverride(id)
+        if (!prev) {
+          // No saved order to fall back on: an order built from the loaded
+          // rows alone would make every unloaded row look "new" on the next
+          // full load (and jump to the top of prepend lists). The change
+          // stays for this view only.
+          showToast(t('playlist.partialNotSaved'))
+          return
+        }
+        const shown = new Set(order)
+        order = [...order, ...prev.order.filter((k) => !shown.has(k))]
+        pinned = [...pinned, ...prev.pinned.filter((k) => !shown.has(k))]
+      }
+      await window.api.settings.setPlaylistOverride(id, {
         order,
         pinned,
         prependOnAdd
       })
-      hasPlaylistOverride = true
+      if (openPlaylistId === id) hasPlaylistOverride = true
     } catch (err) {
       console.warn('savePlaylistOverride failed', err)
     }
@@ -446,16 +478,20 @@
   // confirm dialog guards against accidentally throwing away pins +
   // reshuffles that took the streamer hours to set up.
   async function resetPlaylistOrder(): Promise<void> {
-    if (!openPlaylistId || !hasPlaylistOverride) return
-    const ok = await askConfirm(t('playlist.resetConfirm'), { danger: true })
-    if (!ok) return
+    // Captured before the confirm: the reset applies to the playlist the
+    // user was asked about, never to one opened meanwhile.
     const id = openPlaylistId
+    if (!id || !hasPlaylistOverride) return
+    const ok = await askConfirm(t('playlist.resetConfirm'), { danger: true })
+    if (!ok || openPlaylistId !== id) return
     try {
       await window.api.settings.setPlaylistOverride(id, null)
     } catch (err) {
       console.warn('resetPlaylistOrder failed', err)
       return
     }
+    // Saved; the view only follows if it still shows that playlist.
+    if (openPlaylistId !== id) return
     hasPlaylistOverride = false
     playlistPinned = new Set()
     // Snapshot the currently-visible cover + title into playlistFallback
@@ -793,15 +829,26 @@
   // in and out of these sets.
   let downloadedIds = $state<Set<string>>(new Set())
   let downloadingIds = $state<Set<string>>(new Set())
-  let bulkProgress = $state<{ done: number; total: number; currentTitle: string } | null>(null)
+  // The running bulk download and the playlist it was started for. One
+  // batch at a time: other playlists show their Download button disabled.
+  let bulkProgress = $state<{ playlistId: string; done: number; total: number; currentTitle: string } | null>(null)
+  // Cancel pressed: the batch's IPC promise is still pending (main kills
+  // yt-dlp and winds the loop down). No new batch starts until it settles.
+  let bulkCancelling = $state(false)
   // After a bulk download wraps up: how many succeeded, the list of tracks
   // that didn't, and an inline "Retry failed" affordance. Banner sits below
-  // the bulk progress strip in the playlist header.
+  // the bulk progress strip in the header of the playlist it belongs to.
   let bulkResult = $state<{
+    playlistId: string
     ok: number
     total: number
     failed: Array<{ videoId: string; title: string; reason: string }>
+    // The failed rows themselves, so Retry doesn't depend on the open view.
+    retry: SearchResult[]
   } | null>(null)
+  const bulkBusy = $derived(bulkProgress != null || bulkCancelling)
+  // Bumped by disconnect: a batch that ends afterwards writes no banner.
+  let bulkGen = 0
   // Per-track error reasons captured during a bulk run so the playlist
   // rows can show a tooltip like "Sign in to confirm" next to the ✗ chip.
   let failedReasons = $state<Map<string, string>>(new Map())
@@ -906,28 +953,33 @@
   // whatever partial count it got, but the user doesn't have to wait
   // 100-300ms staring at a spinner they're trying to dismiss.
   function cancelBulkDownload(): void {
+    if (!bulkProgress) return
     void window.api.downloads.cancelAll()
     bulkProgress = null
+    bulkCancelling = true
     downloadPercent = new Map()
   }
 
   async function downloadCurrentPlaylist(): Promise<void> {
-    if (!playlistView || bulkProgress) return
+    if (!playlistView || !openPlaylistId || bulkBusy) return
     const pending = pendingDownloads(playlistView.tracks, downloadedIds)
     if (pending.length === 0) return
-    await runBulkDownload(pending)
+    await runBulkDownload(openPlaylistId, pending)
   }
 
-  async function runBulkDownload(tracks: SearchResult[]): Promise<void> {
-    bulkProgress = { done: 0, total: tracks.length, currentTitle: '' }
+  async function runBulkDownload(playlistId: string, tracks: SearchResult[]): Promise<void> {
+    bulkProgress = { playlistId, done: 0, total: tracks.length, currentTitle: '' }
     bulkResult = null
     // Reset per-track error map for fresh failures only — old ones from
     // other batches still appear on their original rows.
-    for (const t of tracks) {
-      const next = new Map(failedReasons)
-      next.delete(t.id)
-      failedReasons = next
+    const reasons = new Map(failedReasons)
+    for (const t of tracks) reasons.delete(t.id)
+    failedReasons = reasons
+    const result = (failed: Array<{ videoId: string; title: string; reason: string }>, ok: number) => {
+      const ids = new Set(failed.map((f) => f.videoId))
+      return { playlistId, ok, total: tracks.length, failed, retry: tracks.filter((t) => ids.has(t.id)) }
     }
+    const gen = bulkGen
     try {
       const summary = await window.api.downloads.playlist(
         tracks.map((t) => ({
@@ -937,29 +989,34 @@
           thumbnail: t.thumbnail
         }))
       )
-      bulkResult = { ok: summary.ok, total: tracks.length, failed: summary.failed }
+      // A disconnect meanwhile dropped the banner; don't bring it back.
+      if (gen === bulkGen) bulkResult = result(summary.failed, summary.ok)
     } catch (err) {
       console.warn('bulk download failed', err)
-      bulkResult = {
-        ok: 0,
-        total: tracks.length,
-        failed: tracks.map((t) => ({
-          videoId: t.id,
-          title: t.title,
-          reason: err instanceof Error ? err.message : String(err)
-        }))
+      if (gen === bulkGen) {
+        bulkResult = result(
+          tracks.map((t) => ({
+            videoId: t.id,
+            title: t.title,
+            reason: err instanceof Error ? err.message : String(err)
+          })),
+          0
+        )
       }
     } finally {
       bulkProgress = null
+      bulkCancelling = false
     }
   }
 
   async function retryFailedDownloads(): Promise<void> {
-    if (!playlistView || !bulkResult || bulkProgress) return
-    const failedIds = new Set(bulkResult.failed.map((f) => f.videoId))
-    const tracks = playlistView.tracks.filter((t) => failedIds.has(t.id)).filter(isDownloadable)
-    if (tracks.length === 0) return
-    await runBulkDownload(tracks)
+    if (!bulkResult || bulkBusy) return
+    const tracks = bulkResult.retry.filter(isDownloadable).filter((t) => !downloadedIds.has(t.id))
+    if (tracks.length === 0) {
+      bulkResult = null
+      return
+    }
+    await runBulkDownload(bulkResult.playlistId, tracks)
   }
 
   function handleDownloadProgress(p: DownloadProgress): void {
@@ -982,7 +1039,7 @@
       next.delete(p.videoId)
       downloadPercent = next
     }
-    if (bulkProgress) bulkProgress = { done: p.done, total: p.total, currentTitle: p.title }
+    if (bulkProgress) bulkProgress = { ...bulkProgress, done: p.done, total: p.total, currentTitle: p.title }
   }
 
   // ---- library view (Phase B: native via page-proxy) -----------------------
@@ -1189,7 +1246,7 @@
       pickShuffleIndex(p.sourceList, p.id, failedKeys, () => 0, listPlayed) < 0
     if (shuffleMode && !inTail && !shuffleDone) return { ...base, next: none, mode: 'shuffle' }
     if (shuffleDone && !inTail) return { ...base, next: none, mode: 'list' }
-    const next = listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, UP_NEXT_LIMIT)
+    const next = listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, UP_NEXT_LIMIT, failedKeys)
     return { ...base, next, mode: 'list' }
   })
   function playQueuedAt(i: number): void {
@@ -1280,7 +1337,8 @@
   let confirmStartPos = 0
   // Rows that failed to resolve or play. The picker steps over them until
   // some track actually plays; failStreak caps auto-skips in a row.
-  let failedKeys = new Set<string>()
+  // Reactive so Up next drops a row the moment it fails.
+  const failedKeys = new SvelteSet<string>()
   let failStreak = 0
   let recovery: RecoveryState | null = null
   // committedGen of the last track given up on. The error event and the
@@ -1331,7 +1389,24 @@
     if (pending?.gen === gen) {
       pending = null
       resolvingId = null
+      // The network came back while this request ran: the recovery that
+      // was waiting for it runs now (next task, so a commit that already
+      // replaced the track can clear the flag first).
+      if (recoverWhenOnline) setTimeout(recoverAfterOnline, 0)
     }
+  }
+  // Resumes the active track after the network returned, once no request
+  // is in flight. Called by the window 'online' event and when a request
+  // that blocked it ends ('online' fires only once).
+  function recoverAfterOnline(): void {
+    if (!recoverWhenOnline || pending || navigator.onLine === false) return
+    recoverWhenOnline = false
+    const el = audioEl
+    if (!playing?.streamUrl || !el) return
+    // An element in an error state keeps its readyState: it still needs
+    // a fresh URL.
+    if (el.readyState >= 3 && !el.error) return
+    void recoverActive('online')
   }
   // Two audio elements so we can crossfade between tracks. Their
   // "role" (active vs inactive) flips on each crossfade; `audioEl`
@@ -1487,41 +1562,69 @@
   let audioCtx: AudioContext | null = null
   let eqFilters: BiquadFilterNode[] = []
   let audioGraphReady = false
+  // Source node per <audio> element routed through the graph. The elements
+  // live inside {#if playing}: disconnect() unmounts them and the next play
+  // mounts NEW ones, which must be routed too. An element can be passed to
+  // createMediaElementSource only once, hence the map.
+  const eqSources = new Map<HTMLAudioElement, MediaElementAudioSourceNode>()
 
   function ensureAudioGraph(): void {
-    if (audioGraphReady) return
     if (!audioElA || !audioElB) return
     try {
-      const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-      audioCtx = new Ctx()
-      const srcA = audioCtx.createMediaElementSource(audioElA)
-      const srcB = audioCtx.createMediaElementSource(audioElB)
-      eqFilters = EQ_FREQS.map((freq, i) => {
-        const f = audioCtx!.createBiquadFilter()
-        f.type = i === 0 ? 'lowshelf' : i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking'
-        f.frequency.value = freq
-        if (f.type === 'peaking') f.Q.value = 1.41
-        f.gain.value = 0
-        return f
-      })
-      // Chain the filters in series, both sources feed the head, the
-      // tail goes to the speakers.
-      for (let i = 0; i < eqFilters.length - 1; i++) eqFilters[i].connect(eqFilters[i + 1])
-      srcA.connect(eqFilters[0])
-      srcB.connect(eqFilters[0])
-      eqFilters[eqFilters.length - 1].connect(audioCtx.destination)
-      audioGraphReady = true
-      applyEqGains()
-      // Route the brand-new context to the user-picked output device. Once
-      // audio flows through this graph the elements' sinkIds are bypassed —
-      // without this the output-device setting would silently die the moment
-      // the EQ comes on.
-      if (savedOutputDevice) void applyAudioSink(savedOutputDevice.id)
+      if (!audioCtx) {
+        const Ctx =
+          window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+        const ctx = new Ctx()
+        const filters = EQ_FREQS.map((freq, i) => {
+          const f = ctx.createBiquadFilter()
+          f.type = i === 0 ? 'lowshelf' : i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking'
+          f.frequency.value = freq
+          if (f.type === 'peaking') f.Q.value = 1.41
+          f.gain.value = 0
+          return f
+        })
+        // Chain the filters in series, the sources feed the head, the
+        // tail goes to the speakers.
+        for (let i = 0; i < filters.length - 1; i++) filters[i].connect(filters[i + 1])
+        filters[filters.length - 1].connect(ctx.destination)
+        audioCtx = ctx
+        eqFilters = filters
+        audioGraphReady = true
+        applyEqGains()
+        // Route the brand-new context to the user-picked output device. Once
+        // audio flows through this graph the elements' sinkIds are bypassed —
+        // without this the output-device setting would silently die the
+        // moment the EQ comes on.
+        if (savedOutputDevice) void applyAudioSink(savedOutputDevice.id)
+      }
+      // Unmounted elements leave the graph; mounted ones join it once.
+      for (const [el, node] of eqSources) {
+        if (el === audioElA || el === audioElB) continue
+        node.disconnect()
+        eqSources.delete(el)
+      }
+      for (const el of [audioElA, audioElB]) {
+        if (eqSources.has(el)) continue
+        const node = audioCtx.createMediaElementSource(el)
+        node.connect(eqFilters[0])
+        eqSources.set(el, node)
+      }
     } catch (err) {
       console.warn('[eq] audio graph setup failed:', err)
-      audioGraphReady = false
     }
   }
+
+  // Fresh elements (first play, after a disconnect) are routed through the
+  // EQ as soon as they mount, before their first src loads.
+  $effect(() => {
+    const a = audioElA
+    const b = audioElB
+    if (!a || !b || !untrack(() => eqEnabled)) return
+    untrack(() => {
+      ensureAudioGraph()
+      resumeAudioCtxIfNeeded()
+    })
+  })
 
   // Push the current gains (or flat-0 when disabled) onto the filters.
   // setTargetAtTime ramps smoothly so slider drags don't click.
@@ -1887,6 +1990,23 @@
   //    (track, playlist, view) combination changes — not on object churn.
   let lastManualScrollAt = 0
   let lastAutoScrollKey = ''
+
+  // Row of the open playlist that is playing. In the list the player walks,
+  // that is the cursor row (keyed by setVideoId || id), so a video listed
+  // twice lights up once, at the copy that actually plays. A queued track
+  // (the cursor stays on its list row), a tail track or a track from
+  // another list falls back to the first row with the same video id.
+  const playingRowIndex = $derived.by(() => {
+    const p = playing
+    const tracks = playlistView?.tracks
+    if (!p || !tracks || tracks.length === 0) return -1
+    if (openPlaylistId && openPlaylistId === p.sourceListId && p.cursor && !p.cursor.tail) {
+      const loc = locateCursor(tracks, p.cursor)
+      if (loc.exact && tracks[loc.index]?.id === p.id) return loc.index
+    }
+    return tracks.findIndex((r) => r.id === p.id)
+  })
+
   $effect(() => {
     const id = playing?.id
     const srcId = playing?.sourceListId
@@ -1896,7 +2016,11 @@
     // previous playlist). Without these deps the effect would fire once
     // against the stale/empty DOM and never retry.
     const rowCount = playlistView?.tracks.length ?? 0
-    const key = `${id}|${openPlaylistId}|${view}`
+    // Key on the playing row's identity, not its position: a drag, pin or
+    // removal above it shifts the index but must not re-scroll the list.
+    const playingRow = playingRowIndex >= 0 ? playlistView?.tracks[playingRowIndex] : undefined
+    const rowId = playingRow ? rowKey(playingRow) : ''
+    const key = `${id}|${rowId}|${openPlaylistId}|${view}`
     if (!id || miniMode || view !== 'playlist' || playlistLoading) return
     if (!openPlaylistId || openPlaylistId !== srcId) return
     if (rowCount === 0) return
@@ -1907,10 +2031,8 @@
       lastAutoScrollKey = key
       return
     }
-    // NB: with a duplicate videoId in the playlist this picks the FIRST
-    // matching row — consistent with the player itself (playNext's findIndex
-    // also collapses to the first instance), so the scroll follows the
-    // player's own notion of "current".
+    // Only one row carries .current (see playingRowIndex): with a video
+    // listed twice the scroll follows the copy that is really playing.
     const row = document.querySelector('.track-list .track-row.current')
     // Row not rendered yet → do NOT consume the key; the playlistView /
     // playlistLoading deps re-fire this effect when the rows land.
@@ -2209,6 +2331,19 @@
       currentTime = v
     }
     seeking = false
+  }
+  // The drag ended without a `change` (press on the thumb without moving,
+  // a right/middle click, a drag back to the start value, the input got
+  // disabled mid-drag): `seeking` must not stay latched, or the position
+  // freezes and crossfade / the stall watchdog stay off. Deferred one task
+  // so a `change` from the same release commits its value first.
+  function endSeek(): void {
+    if (!seeking) return
+    setTimeout(() => {
+      if (!seeking) return
+      seeking = false
+      if (audioEl) currentTime = audioEl.currentTime
+    }, 0)
   }
   function onVolumeInput(e: Event): void {
     // Dragging the slider up while muted unmutes — matches how every
@@ -2739,8 +2874,16 @@
     likeOverrides = next
   }
 
-  function rememberLikedMusic(tracks: SearchResult[]): void {
-    likedMusicIds = new Set(tracks.filter((t) => !t.unavailable).map((t) => t.id))
+  // A partial list (a continuation page failed) only adds ids: replacing
+  // the set with it would empty the hearts of every liked track past the
+  // failed page.
+  function rememberLikedMusic(tracks: SearchResult[], partial = false): void {
+    const ids = tracks.filter((t) => !t.unavailable).map((t) => t.id)
+    likedMusicIds = partial ? new Set([...likedMusicIds, ...ids]) : new Set(ids)
+  }
+  // `partial` arrives from main as an optional field of the playlist result.
+  function isPartial(data: unknown): boolean {
+    return !!(data as { partial?: boolean } | null)?.partial
   }
 
   // Bumped whenever the account may have changed (connect, disconnect,
@@ -2759,7 +2902,7 @@
     try {
       const data = await window.api.metadata.playlist('VLLM')
       if (gen !== accountGen) return
-      rememberLikedMusic(data.tracks)
+      rememberLikedMusic(data.tracks, isPartial(data))
     } catch (err) {
       console.warn('[likes] Liked Music prefetch failed:', err)
     }
@@ -2915,7 +3058,10 @@
   function filteredAddPlaylists(state: AddToPlaylistState): HomeItem[] {
     const q = state.query.trim().toLowerCase()
     if (q) {
-      return state.playlists.filter((p) => p.title.toLowerCase().includes(q))
+      return uniqueBy(
+        state.playlists.filter((p) => p.title.toLowerCase().includes(q)),
+        (p) => p.id
+      )
     }
     // No query: show recents first (in recent order), then the rest, deduped.
     const recentIds = new Set(state.recent.map((r) => r.id))
@@ -2923,7 +3069,7 @@
       .map((r) => state.playlists.find((p) => p.id === r.id))
       .filter((p): p is HomeItem => p != null)
     const rest = state.playlists.filter((p) => !recentIds.has(p.id))
-    return [...recentAsItems, ...rest]
+    return uniqueBy([...recentAsItems, ...rest], (p) => p.id)
   }
 
   // Removes a track from the currently-open playlist (right-click → "Remove
@@ -2933,26 +3079,46 @@
   // + toasts on failure. Guarded to the open editable playlist; setVideoId is
   // the row id edit_playlist needs.
   async function removeTrackFromOpenPlaylist(track: SearchResult): Promise<void> {
-    if (!playlistView || !openPlaylistId || !track.setVideoId) return
+    // The playlist is captured BEFORE the confirm: whatever happens to the
+    // view meanwhile, the edit goes to this playlist and nowhere else.
+    const id = openPlaylistId
+    const setVideoId = track.setVideoId
+    if (!playlistView || !id || !setVideoId) return
     const ok = await askConfirm(t('confirm.removeFromPlaylist', { title: track.title }), {
       danger: true,
       confirmLabel: t('ctx.removeFromPlaylist')
     })
     if (!ok) return
-    // Snapshot for revert, then drop the row optimistically.
-    const prevTracks = playlistView.tracks
-    const next = prevTracks.filter((tk) => tk.setVideoId !== track.setVideoId)
-    playlistView = { ...playlistView, tracks: next }
-    syncPlayingSourceList()
-    const done = await window.api.playlist.removeTrack(
-      openPlaylistId,
-      track.id,
-      track.setVideoId
-    )
+    // Drop the row optimistically, only from the view of that playlist.
+    let removedAt = -1
+    if (playlistView && openPlaylistId === id) {
+      removedAt = playlistView.tracks.findIndex((tk) => tk.setVideoId === setVideoId)
+      if (removedAt >= 0) {
+        playlistView = { ...playlistView, tracks: playlistView.tracks.filter((_, i) => i !== removedAt) }
+        syncPlayingSourceList()
+      }
+    }
+    // Unavailable rows carry a synthetic `__unavail__…` id; main removes
+    // them by setVideoId alone.
+    let done = false
+    try {
+      done = await window.api.playlist.removeTrack(id, track.id, setVideoId)
+    } catch (err) {
+      console.warn('[playlist] remove failed:', err)
+    }
     if (!done) {
-      // Restore the row in its original place and tell the user.
-      if (playlistView) {
-        playlistView = { ...playlistView, tracks: prevTracks }
+      // Put the row back where it was, but only into the same playlist and
+      // only if it isn't there already (a reload meanwhile). Another
+      // playlist opened meanwhile is left alone: just the toast.
+      if (
+        removedAt >= 0 &&
+        playlistView &&
+        openPlaylistId === id &&
+        !playlistView.tracks.some((tk) => tk.setVideoId === setVideoId)
+      ) {
+        const tracks = playlistView.tracks.slice()
+        tracks.splice(Math.min(removedAt, tracks.length), 0, track)
+        playlistView = { ...playlistView, tracks }
         syncPlayingSourceList()
       }
       showToast(t('toast.removeFromPlaylistFailed'))
@@ -2973,6 +3139,13 @@
   // entry can rebuild the view without having to crawl the source list
   // again. Cleared on auth disconnect alongside the other view caches.
   let radioSeedCache = $state<Map<string, SearchResult>>(new Map())
+  // Last loaded list per radio id: a Back/Forward revisit shows it again
+  // instead of fetching a different mix. Plain map, cleared with the seeds.
+  const radioListCache = new Map<string, SearchResult[]>()
+  // The radio id whose load may autoplay its seed. Only an explicit user
+  // action (Start radio, Retry) sets it; history navigation, a language
+  // switch or an auth refresh never restart the seed over what is playing.
+  let radioAutoplayId: string | null = null
 
   async function startRadioFromTrack(track: SearchResult): Promise<void> {
     if (!track.id || track.unavailable) return
@@ -2980,7 +3153,14 @@
     // look it up on history forward/back.
     radioSeedCache.set(track.id, track)
     radioSeedCache = new Map(radioSeedCache)
+    // A fresh start fetches a fresh mix.
+    radioListCache.delete(RADIO_PREFIX + track.id)
+    // navigate → applyEntry → loadPlaylistData reads the flag
+    // synchronously; it is cleared right after so a load that didn't
+    // happen (the radio is already open) can't leave it armed.
+    radioAutoplayId = RADIO_PREFIX + track.id
     navigate({ kind: 'playlist', id: RADIO_PREFIX + track.id })
+    radioAutoplayId = null
   }
 
   function openCtxMenu(
@@ -3183,6 +3363,16 @@
         openPlaylistId = null
         // Elsewhere it reloads on the next visit.
         if (view === 'playlist') void loadPlaylistData(id)
+      } else if (
+        openPlaylistId &&
+        playlistLoading &&
+        !isRadioId(openPlaylistId) &&
+        !isDownloadedId(openPlaylistId)
+      ) {
+        // Same account, load in flight: it may have gone out before the
+        // refreshed cookies were in. Redo it once it finishes (see
+        // loadPlaylistData), so a hover-play waiting on it still plays.
+        reloadAfterAuth = { id: openPlaylistId, ticket: playlistLoad.current }
       }
       if (view !== 'artist') {
         artistView = null
@@ -3224,14 +3414,8 @@
       window.api.history.flush().catch(() => {
         // Main logs failures; the 10-minute timer tries again.
       })
-      if (!recoverWhenOnline || pending) return
-      recoverWhenOnline = false
-      const el = audioEl
-      if (!playing?.streamUrl || !el) return
-      // An element in an error state keeps its readyState: it still needs
-      // a fresh URL.
-      if (el.readyState >= 3 && !el.error) return
-      void recoverActive('online')
+      // With a request in flight the flag stays set; endRequest retries.
+      recoverAfterOnline()
     }
     window.addEventListener('online', onOnline)
     // Focus that came from a press (not Tab) lets Space/arrows act as
@@ -3246,6 +3430,10 @@
     // that would otherwise leave dev-tools or Electron itself trying to
     // do something with the click.
     const onMouse = (e: MouseEvent): void => {
+      if ((e.button === 3 || e.button === 4) && modalOpen()) {
+        e.preventDefault()
+        return
+      }
       if (e.button === 3) {
         e.preventDefault()
         goBack()
@@ -3843,7 +4031,9 @@
     userPlayGen++
     pending = null
     resolvingId = null
-    failedKeys = new Set()
+    bulkGen++
+    bulkResult = null
+    failedKeys.clear()
     failStreak = 0
     recovery = null
     shufflePlan = null
@@ -3867,6 +4057,7 @@
     ctxMenu = null
     toast = null
     radioSeedCache = new Map()
+    radioListCache.clear()
     // Tear down any in-flight crossfade + clear both audio srcs so the
     // disconnected user doesn't hear leftover playback on next login.
     cancelCrossfade()
@@ -3888,7 +4079,7 @@
     try {
       const res = await window.api.metadata.libraryPlaylists()
       if (!tk.isCurrent()) return
-      libraryPlaylists = res
+      libraryPlaylists = { ...res, items: uniqueBy(res.items, (i) => i.id) }
       // Library landing returns Liked Music as a tile. If we found it,
       // refresh the pinned snapshot so the sidebar shortcut has a real
       // cover even before the user opens the playlist.
@@ -3929,7 +4120,7 @@
     try {
       const res = await window.api.metadata.home()
       if (!tk.isCurrent()) return
-      homeSections = res
+      homeSections = uniqueSectionItems(res)
     } catch (e) {
       if (!tk.isCurrent()) return
       homeError = presentError(e, 'home')
@@ -3981,7 +4172,7 @@
     try {
       const res = await window.api.metadata.artist(id)
       if (!tk.isCurrent()) return
-      artistView = res
+      artistView = { ...res, sections: uniqueSectionItems(res.sections) }
       // Once songs land, refresh download status so the per-row chips
       // render correctly on the artist's top-songs list.
       void refreshDownloadStatus(res.songs)
@@ -4036,7 +4227,7 @@
     try {
       const res = await window.api.metadata.search(q)
       if (!tk.isCurrent()) return
-      searchResults = res
+      searchResults = uniqueBy(res, (r) => r.id)
       searchedQuery = q
       searched = true
     } catch (e) {
@@ -4056,11 +4247,34 @@
   let playlistFallback: { title?: string; thumbnail?: string } | null = null
 
   // Resolves true when this load is still the current one and succeeded.
-  async function loadPlaylistData(id: string): Promise<boolean> {
+  // A same-account auth refresh landed while a playlist load was in flight
+  // (a startup reconnect slower than main's gate): that load may have run
+  // on the not-yet-refreshed session. It is redone once when it finishes.
+  let reloadAfterAuth: { id: string; ticket: number } | null = null
+
+  async function loadPlaylistData(id: string, opts: { autoplay?: boolean } = {}): Promise<boolean> {
+    const run = loadPlaylistDataOnce(id, opts)
+    // loadPlaylistDataOnce takes its ticket synchronously.
+    const ticket = playlistLoad.current
+    const ok = await run
+    const again = reloadAfterAuth
+    if (again && again.ticket === ticket) {
+      reloadAfterAuth = null
+      if (again.id === id && openPlaylistId === id && playlistLoad.current === ticket) {
+        const ok2 = await loadPlaylistDataOnce(id)
+        if (ok2) syncPlayingSourceList()
+        return ok2
+      }
+    }
+    return ok
+  }
+
+  async function loadPlaylistDataOnce(id: string, opts: { autoplay?: boolean } = {}): Promise<boolean> {
     const tk = playlistLoad.begin()
     openPlaylistId = id
     playlistLoading = true
     playlistError = null
+    playlistPartial = false
     // Reset per-playlist override state — it's recomputed below from
     // whatever's persisted in config for this id.
     playlistPinned = new Set()
@@ -4090,6 +4304,24 @@
       // A play request started while the list loads (any click) wins over
       // the seed autoplay.
       const genBefore = userPlayGen
+      const autoplay = !!opts.autoplay || radioAutoplayId === id
+      radioAutoplayId = null
+      // A revisit (Back/Forward, language switch) shows the list it left:
+      // the one playing if this radio plays, else the cached one.
+      if (!autoplay) {
+        const known = playing?.sourceListId === id ? playing.sourceList : radioListCache.get(id)
+        if (known && known.length > 0) {
+          playlistView = {
+            title: t('radio.title', { title: seed.title || seedId }),
+            subtitle: seed.artist,
+            thumbnail: seed.thumbnail,
+            tracks: known
+          }
+          void refreshDownloadStatus(known)
+          playlistLoading = false
+          return true
+        }
+      }
       try {
         const related = await window.api.metadata.radio(seedId)
         if (!tk.isCurrent()) return false
@@ -4097,6 +4329,12 @@
         // empty state shows (with Retry) instead of a one-row "radio".
         const hasRelated = related.some((r) => !r.unavailable && r.id !== seed.id)
         const tracks = hasRelated ? [seed, ...related] : []
+        if (hasRelated) {
+          radioListCache.delete(id)
+          radioListCache.set(id, tracks)
+          // Only recent radios are worth keeping (insertion order = age).
+          if (radioListCache.size > 20) radioListCache.delete(radioListCache.keys().next().value!)
+        }
         const title = t('radio.title', { title: seed.title || seedId })
         playlistView = {
           title,
@@ -4110,7 +4348,7 @@
         // hit browser-back and we re-entered loadPlaylistData) — yanking
         // playback back to the seed would be jarring.
         const playingThisRadio = playing?.sourceListId === id
-        if (hasRelated && !playingThisRadio && seed.id) {
+        if (autoplay && hasRelated && !playingThisRadio && seed.id) {
           if (playing && playing.id === seed.id) {
             // Radio started from the track that's already playing (the
             // Now-playing column, or the context menu on the current row):
@@ -4208,7 +4446,7 @@
     try {
       const data = await window.api.metadata.playlist(id)
       // Id-keyed global state: fine to record even if this load went stale.
-      if (isLikedMusicId(id)) rememberLikedMusic(data.tracks)
+      if (isLikedMusicId(id)) rememberLikedMusic(data.tracks, isPartial(data))
       if (!tk.isCurrent()) return false
       // Apply the user's saved override (reshuffle / drag / pin) on
       // top of YT's natural order. Liked Music is special-cased to
@@ -4226,6 +4464,8 @@
         thumbnail: finalThumb,
         tracks: merged
       }
+      playlistPartial = isPartial(data)
+      if (playlistPartial) console.warn(`[playlist] ${id} loaded partially: ${data.tracks.length} tracks`)
       // Once we have the track list, check which of them are already on
       // disk so the download badges render in the correct state.
       void refreshDownloadStatus(merged)
@@ -4421,6 +4661,8 @@
     recoverWhenOnline = false
     lastProgressTime = -1
     confirmProgress = 0
+    // A drag on the old track's seek bar doesn't carry over.
+    seeking = false
     // Shuffle prev walks this stack. Prev itself doesn't push: the target
     // was popped and the current track is left behind, so Prev, Prev walks
     // back instead of bouncing between two tracks.
@@ -4469,7 +4711,7 @@
     // like, a reorder) belongs to the same list: use its live array.
     const liveList = latestList(src.sourceList)
     let cursor = src.cursor
-    if (liveList !== src.sourceList && cursor && !cursor.tail) cursor = rebaseCursor(liveList, cursor, track.id)
+    if (liveList !== src.sourceList && cursor && !cursor.tail) cursor = rebaseCursor(liveList, cursor)
     const sameList =
       !!prevP &&
       (liveList === prevP.sourceList || (!!src.context?.id && src.context.id === prevP.sourceListId))
@@ -4826,16 +5068,16 @@
     if (p.cursor?.tail) {
       // Walking the tail (repeat 'all' leaves it for the list start).
       if (repeatMode === 'all') {
-        for (const u of listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, PREFETCH_AHEAD + 4)) {
-          if (!failedKeys.has(rowKeyOf(u.track))) add(u.track.id)
+        for (const u of listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, PREFETCH_AHEAD + 4, failedKeys)) {
+          add(u.track.id)
         }
       }
     } else if (shuffleMode) {
       const i = ensureShufflePlan()
       if (i !== undefined) add(p.sourceList[i].id)
     } else {
-      for (const u of listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, PREFETCH_AHEAD + 4)) {
-        if (!failedKeys.has(rowKeyOf(u.track))) add(u.track.id)
+      for (const u of listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, PREFETCH_AHEAD + 4, failedKeys)) {
+        add(u.track.id)
       }
     }
     // Similar tracks after the list's last rows. Repeat 'one' never leaves
@@ -5159,9 +5401,13 @@
     }
     // Only the ACTIVE audio's natural end advances the queue.
     if (key !== activeAudioKey) return
-    // If a crossfade is somehow still in progress on the active (incoming)
-    // element, let the fade resolve normally rather than double-advancing.
-    if (crossfadeActive) return
+    // The incoming track ended while the fade still ran (a track shorter
+    // than the fade, or a seek to its end): finish the fade now;
+    // finishCrossfade sees the ended element and advances.
+    if (crossfadeActive) {
+      finishCrossfade(key === 'a' ? 'b' : 'a', key)
+      return
+    }
     onAudioEnded()
   }
   function onAudioElementError(key: 'a' | 'b'): void {
@@ -5196,7 +5442,7 @@
     if (gaveUpForGen === committedGen) return
     if (deferUntilOnline(reason)) return
     if (crossfadeActive) cancelCrossfade()
-    const d = decideRecovery(recovery, committedGen, Date.now())
+    const d = decideRecovery(recovery, committedGen, confirmProgress)
     recovery = d.next
     if (d.action === 'retry') {
       void recoverActive(reason)
@@ -5377,8 +5623,6 @@
     const cursorAtPick = pick.source === 'queue' ? playing.cursor : pick.cursor
     const context = playingContext()
     const listAtPick = playing.sourceList
-    // The row the cursor points at: the current track for a queue pick.
-    const cursorId = pick.source === 'queue' ? playing.id : track.id
     const gen = beginRequest('crossfade', track.id)
     try {
       const r = await window.api.resolveAudio(track.id, { fresh: failedKeys.has(rowKeyOf(track)) })
@@ -5413,7 +5657,7 @@
         gen,
         track,
         r,
-        { sourceList: list, context, cursor: rebaseCursor(list, cursorAtPick, cursorId) },
+        { sourceList: list, context, cursor: rebaseCursor(list, cursorAtPick) },
         'fade',
         'crossfade'
       )
@@ -5450,6 +5694,9 @@
   }
 
   function finishCrossfade(fadingKey: 'a' | 'b', newKey: 'a' | 'b'): void {
+    // Called from the rAF step or from an `ended` / `error` handler; in the
+    // latter case a frame may still be scheduled.
+    if (crossfadeRaf != null) cancelAnimationFrame(crossfadeRaf)
     crossfadeRaf = null
     crossfadeActive = false
     crossfadeTriggered = false
@@ -5464,6 +5711,10 @@
     }
     if (newKey === 'a') gainA = 1
     else gainB = 1
+    // The incoming track already ended during the fade: its `ended` event
+    // was swallowed while the fade ran, and no more timeupdates arrive, so
+    // advance from here or playback stops silently.
+    if (newKey === activeAudioKey && audioOf(newKey)?.ended) onAudioEnded()
   }
 
   // Is a track from the currently-open playlist what's playing? Drives
@@ -5553,7 +5804,7 @@
     if (playing.sourceListId !== openPlaylistId) return
     const list = playlistView.tracks
     const old = playing.sourceList
-    playing = { ...playing, sourceList: list, cursor: rebaseCursor(list, playing.cursor, playing.id) }
+    playing = { ...playing, sourceList: list, cursor: rebaseCursor(list, playing.cursor) }
     // Skip a link that would close a cycle (A→B then B→A).
     if (old !== playing.sourceList && latestList(playing.sourceList) !== old) listSuccessor.set(old, playing.sourceList)
     shufflePlan = null
@@ -6208,7 +6459,8 @@
               <button class="empty-btn" onclick={openDownloaded}>{t('empty.openDownloaded')}</button>
             </div>
           {:else if homeSections && homeSections.length > 0}
-          {#each homeSections as section (section.title)}
+          <!-- Keyed by index: two shelves may share a title (or have none). -->
+          {#each homeSections as section, si (si + ':' + section.title)}
             <section class="section shelf">
               <div class="shelf-head">
                 <h3>{section.title}</h3>
@@ -6232,7 +6484,7 @@
                 </div>
               </div>
               <div class="shelf-row" use:shelfOverflow>
-                {#each section.items as item (item.id)}
+                {#each section.items as item, ii (ii + ':' + item.id)}
                   <button class="card-tile" onclick={() => openCard(item)} title={item.title}>
                     <div
                       class="tile-thumb"
@@ -6270,7 +6522,7 @@
           {#if searchResults.length > 0}
             <h3 class="results-title">{t('search.resultsFor', { query: searchedQuery })}</h3>
             <ul class="track-list">
-              {#each searchResults as r, i (r.id)}
+              {#each searchResults as r, i (i + ':' + r.id)}
                 <li class="track-li">
                   <button
                     class="track-row"
@@ -6469,7 +6721,21 @@
                            is on disk. Hidden on Downloaded view because by
                            definition everything is already cached there. -->
                       {#if !isDownloadedId(openPlaylistId) && !isRadioId(openPlaylistId)}
-                        {#if bulkProgress}
+                        {#if bulkCancelling}
+                          <!-- Cancel pressed: disabled until the old batch
+                               has really stopped, so a second click can't
+                               start a batch next to it. -->
+                          <button
+                            class="dl-icon-btn busy"
+                            disabled
+                            aria-label={t('downloads.cancellingBulk')}
+                            title={t('downloads.cancellingBulk')}
+                          >
+                            <span class="busy-content">
+                              <span class="spinner spinner-inline"></span>
+                            </span>
+                          </button>
+                        {:else if bulkProgress && bulkProgress.playlistId === openPlaylistId}
                           <!-- During a bulk download, the chip is clickable
                                and cancels the rest of the batch. Hover
                                swaps the spinner+count for a big ✕ so the
@@ -6491,11 +6757,14 @@
                                listed twice downloads once: neither counts. -->
                           {@const pendingCount = pendingDownloads(playlistView.tracks, downloadedIds).length}
                           {#if pendingCount > 0}
+                            <!-- Another playlist's batch is running: one at
+                                 a time. -->
                             <button
                               class="dl-icon-btn"
                               onclick={downloadCurrentPlaylist}
-                              aria-label={t('playlist.download.bulk', { n: pendingCount })}
-                              title={t('playlist.download.bulk', { n: pendingCount })}
+                              disabled={bulkBusy}
+                              aria-label={bulkBusy ? t('downloads.otherBulk') : t('playlist.download.bulk', { n: pendingCount })}
+                              title={bulkBusy ? t('downloads.otherBulk') : t('playlist.download.bulk', { n: pendingCount })}
                             >
                               <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
                                 <path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z" />
@@ -6541,7 +6810,7 @@
                       {/if}
                     </div>
 
-                    {#if bulkResult}
+                    {#if bulkResult && bulkResult.playlistId === openPlaylistId}
                       <div class="bulk-result" class:has-fail={bulkResult.failed.length > 0}>
                         <div class="bulk-result-line">
                           {t('downloads.summary.ok', {
@@ -6564,6 +6833,26 @@
                         </div>
                       </div>
                     {/if}
+                    {#if playlistPartial}
+                      {@const partialId = openPlaylistId}
+                      <div class="bulk-result has-fail" role="status">
+                        <div class="bulk-result-line">{t('playlist.partial')}</div>
+                        <div class="bulk-result-actions">
+                          <button
+                            class="dl-bulk retry"
+                            onclick={() => {
+                              // The full list replaces the partial one under
+                              // the player too.
+                              if (partialId) void loadPlaylistData(partialId).then((ok) => {
+                                if (ok) syncPlayingSourceList()
+                              })
+                            }}
+                          >
+                            {t('err.retry')}
+                          </button>
+                        </div>
+                      </div>
+                    {/if}
                   {/if}
                 {/if}
               </div>
@@ -6581,7 +6870,7 @@
             <p class="status error" role="alert">{errText(playlistError)}</p>
             {#if openPlaylistId}
               {@const retryId = openPlaylistId}
-              <button onclick={() => void loadPlaylistData(retryId)}>{t('err.retry')}</button>
+              <button onclick={() => void loadPlaylistData(retryId, { autoplay: isRadioId(retryId) })}>{t('err.retry')}</button>
             {/if}
           {/if}
           {#if !playlistLoading && !playlistError && playlistView && playlistView.tracks.length === 0}
@@ -6596,7 +6885,7 @@
             {:else if isRadioId(openPlaylistId)}
               {@const radioId = openPlaylistId}
               {@render emptyState(EMPTY_ICONS.radio, t('empty.radio'), t('empty.radioText'), [
-                { label: t('home.retry'), onClick: () => { if (radioId) void loadPlaylistData(radioId) }, primary: true }
+                { label: t('home.retry'), onClick: () => { if (radioId) void loadPlaylistData(radioId, { autoplay: true }) }, primary: true }
               ])}
             {:else}
               {@const kind = playlistEmptyKind(openPlaylistId, playlistView)}
@@ -6644,24 +6933,30 @@
                   ondragend={onRowDragEnd}
                   animate:flip={{ duration: motion(240), easing: quintOut }}
                 >
+                  <!-- Unavailable rows are aria-disabled, not disabled: a
+                       disabled button gets no contextmenu event, and the
+                       menu's «Remove from playlist» is how such a row is
+                       cleaned up. playTrack refuses them anyway. -->
                   <button
                     class="track-row"
-                    class:current={playing?.id === r.id}
-                    onclick={() =>
-                      playTrack(r, playlistView!.tracks, {
+                    class:current={idx === playingRowIndex}
+                    onclick={() => {
+                      if (r.unavailable) return
+                      void playTrack(r, playlistView!.tracks, {
                         id: openPlaylistId ?? undefined,
                         title: playlistView!.title
-                      })}
+                      })
+                    }}
                     oncontextmenu={(e) =>
                       openCtxMenu(e, r, playlistView!.tracks, {
                         id: openPlaylistId ?? undefined,
                         title: playlistView!.title
                       })}
-                    disabled={r.unavailable}
+                    aria-disabled={r.unavailable ? 'true' : undefined}
                     title={r.unavailable ? t('track.unavailable') : undefined}
                   >
                     <span class="row-num" aria-hidden="true">
-                      {#if playing?.id === r.id}
+                      {#if idx === playingRowIndex}
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4v16l13-8z" /></svg>
                       {:else}
                         {idx + 1}
@@ -6955,11 +7250,11 @@
             {#if artistView.songs.length === 0 && artistView.sections.length === 0 && !artistLoading}
               {@render emptyState(EMPTY_ICONS.artist, t('artist.empty'), null, [])}
             {/if}
-            {#each artistView.sections as section (section.title)}
+            {#each artistView.sections as section, si (si + ':' + section.title)}
               <div class="section">
                 <h3>{section.title}</h3>
                 <div class="grid">
-                  {#each section.items as item (item.id)}
+                  {#each section.items as item, ii (ii + ':' + item.id)}
                     <button class="card-tile" onclick={() => openCard(item)}>
                       <div
                         class="tile-thumb"
@@ -7557,7 +7852,7 @@
                   {/if}
                 {/snippet}
                 {#snippet licenseCtl()}
-                  <span class="set-value">MIT</span>
+                  <span class="set-value">AGPL-3.0-or-later</span>
                 {/snippet}
                 <section class="set-group">
                   {@render setRow(t('settings.log.title'), t('settings.log.hint'), logCtl)}
@@ -7629,7 +7924,7 @@
             <div class="section">
               <h3>{t('library.myPlaylists')}</h3>
               <div class="grid">
-                {#each libraryPlaylists.items as item (item.id)}
+                {#each libraryPlaylists.items as item, ii (ii + ':' + item.id)}
                   <button class="card-tile" onclick={() => openCard(item)}>
                     <div
                       class="tile-thumb"
@@ -7799,6 +8094,10 @@
             value={currentTime}
             oninput={onSeekInput}
             onchange={onSeekCommit}
+            onpointerup={endSeek}
+            onpointercancel={endSeek}
+            onlostpointercapture={endSeek}
+            onblur={endSeek}
             disabled={!duration}
             style:--p="{duration ? (currentTime / duration) * 100 : 0}%"
             aria-label={t('player.seek')}
@@ -8222,16 +8521,12 @@
             value={currentTime}
             aria-label={t('player.seek')}
             aria-valuetext={`${fmtTime(currentTime)} / ${fmtTime(duration)}`}
-            onpointerdown={() => (seeking = true)}
-            oninput={(e) => {
-              const v = parseFloat((e.currentTarget as HTMLInputElement).value)
-              if (Number.isFinite(v)) currentTime = v
-            }}
-            onchange={(e) => {
-              const v = parseFloat((e.currentTarget as HTMLInputElement).value)
-              if (Number.isFinite(v) && audioEl) audioEl.currentTime = v
-              seeking = false
-            }}
+            oninput={onSeekInput}
+            onchange={onSeekCommit}
+            onpointerup={endSeek}
+            onpointercancel={endSeek}
+            onlostpointercapture={endSeek}
+            onblur={endSeek}
           />
           {#if miniLayout === 'compact'}
             <!-- A: horizontal pill. Below the seek strip = a single row. -->
@@ -8474,7 +8769,7 @@
             <p class="add-empty">{t('addModal.noMatch')}</p>
           {:else}
             <div class="add-grid">
-              {#each shown as p (p.id)}
+              {#each shown as p, pi (pi + ':' + p.id)}
                 {@const busy = addModal.busyId === p.id}
                 <button
                   class="add-tile"
@@ -11464,7 +11759,7 @@
     text-align: left;
   }
 
-  .track-row:hover:not(:disabled) {
+  .track-row:hover:not(:disabled):not([aria-disabled='true']) {
     background: var(--surface-hover);
   }
 

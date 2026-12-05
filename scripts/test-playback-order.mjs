@@ -173,6 +173,8 @@ const next = (list, cursor, extra = {}) =>
   assert.deepEqual(ids(listUpcoming(dup, cur('A', 2), 'A', 'off', 10)), ['C'])
   assert.deepEqual(ids(listUpcoming(dup, cur('A', 2), 'A', 'all', 10)), ['C', 'B'])
   assert.deepEqual(ids(listUpcoming(list, cur('A', 0), 'A', 'off', 2)), ['B', 'C'])
+  // Failed rows are left out and don't eat into the limit.
+  assert.deepEqual(ids(listUpcoming(list, cur('A', 0), 'A', 'off', 2, new Set(['B']))), ['C', 'D'])
 }
 
 // 14. Rebase after a list change.
@@ -181,22 +183,34 @@ const next = (list, cursor, extra = {}) =>
   assert.deepEqual(rebaseCursor([A, C], cur('B', 1)), cur('B', 1))
   assert.equal(rebaseCursor([A], null), null)
   // A restored cursor keyed by a plain video id, live rows with setVideoIds:
-  // the id fallback re-keys it, so Next moves to the following row.
+  // the id fallback re-keys it by its own key, so Next moves to the
+  // following row.
   const live = [
     { id: 'X', setVideoId: 'sx' },
     { id: 'A', setVideoId: 'sa' },
     { id: 'Y', setVideoId: 'sy' }
   ]
   const restored = cur('A', 1)
-  assert.deepEqual(rebaseCursor(live, restored), restored)
-  const healed = rebaseCursor(live, restored, 'A')
+  const healed = rebaseCursor(live, restored)
   assert.deepEqual(healed, cur('sa', 1))
   assert.equal(next(live, healed, { currentId: 'A' }).track, live[2])
   // Nearest matching row to the old index wins among duplicates.
   const dupLive = [{ id: 'A', setVideoId: 'd0' }, B, C, { id: 'A', setVideoId: 'd3' }]
-  assert.deepEqual(rebaseCursor(dupLive, cur('A', 3), 'A'), cur('d3', 3))
+  assert.deepEqual(rebaseCursor(dupLive, cur('A', 3)), cur('d3', 3))
   // No row with that id: the cursor is kept.
-  assert.deepEqual(rebaseCursor([B, C], cur('A', 1), 'A'), cur('A', 1))
+  assert.deepEqual(rebaseCursor([B, C], cur('A', 1)), cur('A', 1))
+  // A queued track plays while the cursor sits on an earlier row, and that
+  // row is removed: the cursor must NOT jump onto the queued track's row
+  // (rows in between would be skipped). It stays at the old index, so the
+  // row that slid into its place comes next.
+  const r10 = { id: 'R10', setVideoId: 's10' }
+  const r11 = { id: 'R11', setVideoId: 's11' }
+  const r60 = { id: 'Q', setVideoId: 's60' }
+  const after = [{ id: 'R9', setVideoId: 's9' }, r11, r60]
+  const kept = rebaseCursor(after, cur('s10', 1))
+  assert.deepEqual(kept, cur('s10', 1))
+  assert.equal(next(after, kept, { currentId: 'Q' }).track, r11)
+  void r10
 }
 
 // 15. Autoplay tail after the list.
@@ -255,7 +269,7 @@ const next = (list, cursor, extra = {}) =>
   // Prev in the list ignores the tail.
   assert.equal(pickPrevInList([A, B], cur('B', 1), 'B', undefined, tail).track, A)
   // Tail cursors stay put through list rebases and sit after the list.
-  assert.deepEqual(rebaseCursor([B, A], tcur('S1', 0), 'S1'), tcur('S1', 0))
+  assert.deepEqual(rebaseCursor([B, A], tcur('S1', 0)), tcur('S1', 0))
   assert.deepEqual(locateCursor([A, B], tcur('S1', 0)), { index: 2, exact: false })
   assert.deepEqual(listUpcoming([A, B], tcur('S1', 0), 'S1', 'off', 5), [])
   // History entries find their row in either part.

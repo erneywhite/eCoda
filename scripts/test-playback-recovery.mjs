@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {
   MAX_AUTO_SKIPS,
   MAX_RECOVER_ATTEMPTS,
-  RECOVER_WINDOW_MS,
+  RECOVER_PROGRESS_SECONDS,
   STALL_TIMEOUT_MS,
   autoSkipDecision,
   classifyMediaError,
@@ -22,23 +22,32 @@ assert.equal(classifyMediaError(3, 'https://x'), 'recover')
 assert.equal(classifyMediaError(undefined, 'https://x'), 'recover')
 assert.equal(classifyMediaError(4, ''), 'ignore')
 
-// Attempts per track.
+// Attempts per track: the budget refills only through real playback.
 {
-  const t0 = 1_000_000
-  const a = decideRecovery(null, 7, t0)
+  const a = decideRecovery(null, 7, 0)
   assert.equal(a.action, 'retry')
   assert.equal(a.next.attempts, 1)
-  const b = decideRecovery(a.next, 7, t0 + 1000)
+  const b = decideRecovery(a.next, 7, 1)
   assert.equal(b.action, 'retry')
   assert.equal(b.next.attempts, 2)
-  const c = decideRecovery(b.next, 7, t0 + 2000)
+  const c = decideRecovery(b.next, 7, 2)
   assert.equal(c.action, 'give-up')
-  // The window elapsed: counting starts over.
-  const d = decideRecovery(b.next, 7, t0 + RECOVER_WINDOW_MS + 1000)
+  // No playback at all between failures (a stream that never delivers):
+  // give-up is reached no matter how long each cycle took.
+  const s1 = decideRecovery(null, 9, 0)
+  const s2 = decideRecovery(s1.next, 9, 0)
+  assert.equal(decideRecovery(s2.next, 9, 0).action, 'give-up')
+  // Real progress since the last attempt: counting starts over.
+  const d = decideRecovery(b.next, 7, 1 + RECOVER_PROGRESS_SECONDS)
   assert.equal(d.action, 'retry')
   assert.equal(d.next.attempts, 1)
+  // Progress is measured from the LAST attempt, not the first.
+  const f1 = decideRecovery(null, 3, 0)
+  const f2 = decideRecovery(f1.next, 3, RECOVER_PROGRESS_SECONDS - 1)
+  assert.equal(f2.next.attempts, 2)
+  assert.equal(decideRecovery(f2.next, 3, RECOVER_PROGRESS_SECONDS + 1).action, 'give-up')
   // A new track starts over.
-  const e = decideRecovery(b.next, 8, t0 + 2000)
+  const e = decideRecovery(b.next, 8, 2)
   assert.equal(e.action, 'retry')
   assert.equal(e.next.attempts, 1)
   assert.equal(e.next.trackGen, 8)
