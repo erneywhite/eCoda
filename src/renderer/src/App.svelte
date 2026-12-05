@@ -47,9 +47,11 @@
     autoSkipDecision,
     classifyMediaError,
     decideRecovery,
+    recoveryOnExplicitPlay,
     type RecoveryState
   } from './lib/playback-recovery'
   import { createLatest } from './lib/latest'
+  import { canKeepView, radioRetryAutoplay, type RadioLoadRecord } from './lib/playlist-reload'
   import { errorKeys, humanizeError, type ErrorContext, type HumanError } from './lib/human-error'
   import {
     activatesSpan,
@@ -2257,6 +2259,11 @@
     }
     const el = audioEl
     if (!el) return
+    // The track was given up on while playing and the auto-skip to its
+    // successor is already resolving: Play leaves it alone. Retrying here
+    // would supersede the skip with another resolve of the failed track and
+    // count the same failure twice toward the skip limit.
+    if (gaveUpForGen === committedGen && pending?.kind === 'auto') return
     // Play on a track that ended restarts it from 0:00: a new play for
     // history. The position goes back to 0 before any branch, so the
     // expiry re-resolve below (which resumes at the current position)
@@ -2271,7 +2278,26 @@
       currentTime = 0
     }
     // An explicit Play may retry a track that was given up on while paused.
+    // The recovery budget starts over (it refills only through playback,
+    // so it would stay spent forever while nothing plays).
+    const gaveUp = gaveUpForGen === committedGen
+    // Same rule as onAudioElementError: an aborted fetch (code 1) is not a
+    // failure and must not force a fresh re-resolve.
+    const mediaError = !!el.error && classifyMediaError(el.error.code, srcOf(activeAudioKey)) === 'recover'
+    recovery = recoveryOnExplicitPlay(recovery, gaveUp, mediaError)
     gaveUpForGen = 0
+    if ((gaveUp || mediaError) && playFailure?.kind === 'media' && playFailure.track.id === playing.id) {
+      playFailure = null
+      playStatus = 'playing'
+    }
+    // An element holding a media error can't play its current URL: go
+    // straight to a fresh re-resolve (handleMediaFailure also honours
+    // offline and an in-flight user/recover request).
+    if (mediaError) {
+      playIntent = true
+      handleMediaFailure('retry')
+      return
+    }
     // A URL about to expire (a long pause in the tray) is re-resolved up
     // front instead of waiting for a 403.
     if (playing.expiresAt && playing.expiresAt - Date.now() < EXPIRY_MARGIN_MS && !pending) {
@@ -4251,8 +4277,17 @@
   // (a startup reconnect slower than main's gate): that load may have run
   // on the not-yet-refreshed session. It is redone once when it finishes.
   let reloadAfterAuth: { id: string; ticket: number } | null = null
+  // The last radio load: its Retry repeats that load's autoplay choice.
+  let lastRadioLoad: RadioLoadRecord | null = null
 
-  async function loadPlaylistData(id: string, opts: { autoplay?: boolean } = {}): Promise<boolean> {
+  type PlaylistLoadOpts = {
+    autoplay?: boolean
+    // Reload of the list on screen: keep its rows, title and cover while
+    // fetching, and keep them (with a toast) if the reload fails.
+    keepView?: boolean
+  }
+
+  async function loadPlaylistData(id: string, opts: PlaylistLoadOpts = {}): Promise<boolean> {
     const run = loadPlaylistDataOnce(id, opts)
     // loadPlaylistDataOnce takes its ticket synchronously.
     const ticket = playlistLoad.current
@@ -4261,24 +4296,38 @@
     if (again && again.ticket === ticket) {
       reloadAfterAuth = null
       if (again.id === id && openPlaylistId === id && playlistLoad.current === ticket) {
-        const ok2 = await loadPlaylistDataOnce(id)
+        const run2 = loadPlaylistDataOnce(id, { keepView: true })
+        const ticket2 = playlistLoad.current
+        const ok2 = await run2
         if (ok2) syncPlayingSourceList()
-        return ok2
+        // A failed second pass keeps the first pass's rows on screen, so
+        // a play waiting on this load still has its list.
+        return ok2 || (ok && playlistLoad.current === ticket2 && !playlistError)
       }
     }
     return ok
   }
 
-  async function loadPlaylistDataOnce(id: string, opts: { autoplay?: boolean } = {}): Promise<boolean> {
+  async function loadPlaylistDataOnce(id: string, opts: PlaylistLoadOpts = {}): Promise<boolean> {
+    const keep = canKeepView(
+      !!opts.keepView && !isRadioId(id) && !isDownloadedId(id),
+      openPlaylistId,
+      id,
+      !!playlistError,
+      playlistView?.tracks.length ?? 0
+    )
+    const wasPartial = playlistPartial
     const tk = playlistLoad.begin()
     openPlaylistId = id
     playlistLoading = true
     playlistError = null
-    playlistPartial = false
-    // Reset per-playlist override state — it's recomputed below from
-    // whatever's persisted in config for this id.
-    playlistPinned = new Set()
-    hasPlaylistOverride = false
+    if (!keep) {
+      playlistPartial = false
+      // Reset per-playlist override state — it's recomputed below from
+      // whatever's persisted in config for this id.
+      playlistPinned = new Set()
+      hasPlaylistOverride = false
+    }
     // Radio "playlist": synthesise a view from the cached seed track +
     // a fresh getUpNext call. No override / pin / drag affordances apply
     // (the view is ephemeral). Auto-plays the seed after the related
@@ -4306,6 +4355,7 @@
       const genBefore = userPlayGen
       const autoplay = !!opts.autoplay || radioAutoplayId === id
       radioAutoplayId = null
+      lastRadioLoad = { id, autoplay, userPlayGen: genBefore }
       // A revisit (Back/Forward, language switch) shows the list it left:
       // the one playing if this radio plays, else the cached one.
       if (!autoplay) {
@@ -4434,13 +4484,17 @@
     // come back without a header thumbnail in the InnerTube response, and
     // the card-tile cover from the Library grid is a perfectly good
     // substitute.
-    const fallbackTitle = playlistFallback?.title ?? ''
-    const fallbackThumb = playlistFallback?.thumbnail ?? ''
-    playlistView = {
-      title: fallbackTitle,
-      subtitle: '',
-      thumbnail: fallbackThumb,
-      tracks: []
+    // A kept view (reload of the list on screen) is its own fallback.
+    const kept = keep ? playlistView : null
+    const fallbackTitle = kept?.title || playlistFallback?.title || ''
+    const fallbackThumb = kept?.thumbnail || playlistFallback?.thumbnail || ''
+    if (!kept) {
+      playlistView = {
+        title: fallbackTitle,
+        subtitle: '',
+        thumbnail: fallbackThumb,
+        tracks: []
+      }
     }
     playlistFallback = null
     try {
@@ -4486,6 +4540,13 @@
       }
     } catch (e) {
       if (!tk.isCurrent()) return false
+      if (kept) {
+        // The rows the user was working with stay, with their partial
+        // notice (and its Retry); the failure is only reported.
+        playlistPartial = wasPartial
+        showToast(errText(presentError(e, 'playlist')))
+        return false
+      }
       playlistError = presentError(e, 'playlist')
     } finally {
       if (tk.isCurrent()) playlistLoading = false
@@ -6843,7 +6904,8 @@
                             onclick={() => {
                               // The full list replaces the partial one under
                               // the player too.
-                              if (partialId) void loadPlaylistData(partialId).then((ok) => {
+                              // The partial rows stay on screen while it reloads.
+                              if (partialId) void loadPlaylistData(partialId, { keepView: true }).then((ok) => {
                                 if (ok) syncPlayingSourceList()
                               })
                             }}
@@ -6870,7 +6932,12 @@
             <p class="status error" role="alert">{errText(playlistError)}</p>
             {#if openPlaylistId}
               {@const retryId = openPlaylistId}
-              <button onclick={() => void loadPlaylistData(retryId, { autoplay: isRadioId(retryId) })}>{t('err.retry')}</button>
+              <button
+                onclick={() =>
+                  void loadPlaylistData(retryId, {
+                    autoplay: isRadioId(retryId) && radioRetryAutoplay(lastRadioLoad, retryId, userPlayGen)
+                  })}>{t('err.retry')}</button
+              >
             {/if}
           {/if}
           {#if !playlistLoading && !playlistError && playlistView && playlistView.tracks.length === 0}
@@ -6885,7 +6952,7 @@
             {:else if isRadioId(openPlaylistId)}
               {@const radioId = openPlaylistId}
               {@render emptyState(EMPTY_ICONS.radio, t('empty.radio'), t('empty.radioText'), [
-                { label: t('home.retry'), onClick: () => { if (radioId) void loadPlaylistData(radioId, { autoplay: true }) }, primary: true }
+                { label: t('home.retry'), onClick: () => { if (radioId) void loadPlaylistData(radioId, { autoplay: radioRetryAutoplay(lastRadioLoad, radioId, userPlayGen) }) }, primary: true }
               ])}
             {:else}
               {@const kind = playlistEmptyKind(openPlaylistId, playlistView)}

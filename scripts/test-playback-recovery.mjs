@@ -8,7 +8,8 @@ import {
   STALL_TIMEOUT_MS,
   autoSkipDecision,
   classifyMediaError,
-  decideRecovery
+  decideRecovery,
+  recoveryOnExplicitPlay
 } from '../src/renderer/src/lib/playback-recovery.ts'
 
 assert.equal(MAX_RECOVER_ATTEMPTS, 2)
@@ -51,6 +52,27 @@ assert.equal(classifyMediaError(4, ''), 'ignore')
   assert.equal(e.action, 'retry')
   assert.equal(e.next.attempts, 1)
   assert.equal(e.next.trackGen, 8)
+}
+
+// Explicit Play after a give-up: the budget starts over, so the next
+// failure (e.g. the rejected play() of the errored element) re-resolves.
+{
+  const a = decideRecovery(null, 5, 4)
+  const b = decideRecovery(a.next, 5, 4)
+  const c = decideRecovery(b.next, 5, 4)
+  assert.equal(c.action, 'give-up')
+  // Without a reset Play would hit give-up again at once (no progress).
+  assert.equal(decideRecovery(c.next, 5, 4).action, 'give-up')
+  const reset = recoveryOnExplicitPlay(c.next, true, false)
+  assert.equal(reset, null)
+  const r = decideRecovery(reset, 5, 4)
+  assert.equal(r.action, 'retry')
+  assert.equal(r.next.attempts, 1)
+  // A media error on the element alone also resets.
+  assert.equal(recoveryOnExplicitPlay(b.next, false, true), null)
+  // A plain Play on a healthy track keeps the state (no free attempts).
+  assert.equal(recoveryOnExplicitPlay(b.next, false, false), b.next)
+  assert.equal(recoveryOnExplicitPlay(null, false, false), null)
 }
 
 // Auto-skip cap.
