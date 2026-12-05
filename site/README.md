@@ -98,6 +98,17 @@ python3 /путь/к/refresh-stats.py /путь/к/корню/сайта/stats.j
   пресеты там же (копия `EQ_PRESETS` из `App.svelte`).
 - «Мини-плеер»: курсор кликает кнопки по долям размеров кадров (`BTN` в `scenes.ts`).
 
+## Картинка для соцсетей
+
+`public/img/social-preview.jpg` и `social-preview-ru.jpg` (1280×640) собираются из шаблона
+`tools/social/template.html`: те же шрифты, фон и главный скриншот, что на сайте. После
+пересъёмки скриншотов или смены текста их перерисовывает Electron из корня репозитория,
+без сети (из папки `site`):
+
+```sh
+..\node_modules\electron\dist\electron.exe tools\social\render.cjs
+```
+
 ## Что ещё отдаёт сайт
 
 - `robots.txt` (поисковики и ИИ-боты разрешены явно) и `sitemap.xml`;

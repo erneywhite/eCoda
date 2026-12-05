@@ -14,9 +14,8 @@ const path = t.htmlLang === 'ru' ? '/ru/' : '/';
 const abs = (p: string) => (site ? new URL(p, site).href : p);
 const ogLocale = t.htmlLang === 'ru' ? 'ru_RU' : 'en_US';
 const ogAlt = t.htmlLang === 'ru' ? 'en_US' : 'ru_RU';
-// shortcut: пока картинка для соцсетей — иконка; заменить на /img/social-preview.png (1280×640),
-// когда будет готов дизайн.
-const ogImage = { src: '/img/icon-512.png', w: 512, h: 512 };
+// Картинка для соцсетей на языке страницы. Шаблон и рендер — tools/social/ (см. README).
+const ogImage = { src: t.htmlLang === 'ru' ? '/img/social-preview-ru.jpg' : '/img/social-preview.jpg', w: 1280, h: 640 };
 ---
 
 <!doctype html>
@@ -50,7 +49,8 @@ const ogImage = { src: '/img/icon-512.png', w: 512, h: 512 };
     <meta property="og:image" content={abs(ogImage.src)} />
     <meta property="og:image:width" content={String(ogImage.w)} />
     <meta property="og:image:height" content={String(ogImage.h)} />
-    <meta property="og:image:alt" content="eCoda" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:alt" content={t.title} />
     <meta name="twitter:card" content={ogImage.w > ogImage.h ? 'summary_large_image' : 'summary'} />
     <meta name="twitter:title" content={t.title} />
     <meta name="twitter:description" content={t.description} />

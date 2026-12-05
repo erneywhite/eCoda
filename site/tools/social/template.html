@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<!-- Шаблон картинки для соцсетей (1280×640). Рендерит tools/social/render.cjs, язык — ?lang=ru. -->
+<style>
+@font-face{font-family:Unbounded;font-weight:200 900;src:url(../../node_modules/@fontsource-variable/unbounded/files/unbounded-latin-wght-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+2000-206F}
+@font-face{font-family:Unbounded;font-weight:200 900;src:url(../../node_modules/@fontsource-variable/unbounded/files/unbounded-cyrillic-wght-normal.woff2) format('woff2');unicode-range:U+0400-045F,U+0490-0491,U+04B0-04B1}
+@font-face{font-family:Onest;font-weight:100 900;src:url(../../node_modules/@fontsource-variable/onest/files/onest-latin-wght-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+2000-206F}
+@font-face{font-family:Onest;font-weight:100 900;src:url(../../node_modules/@fontsource-variable/onest/files/onest-cyrillic-wght-normal.woff2) format('woff2');unicode-range:U+0400-045F,U+0490-0491,U+04B0-04B1}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:1280px;height:640px;overflow:hidden;background:#0c0a10}
+body{position:relative;font-family:Onest,sans-serif;color:#f5f1f6}
+.bg{position:absolute;inset:-12%;width:124%;height:124%;object-fit:cover;filter:blur(44px) saturate(1.2);opacity:.9}
+.shade{position:absolute;inset:0;background:linear-gradient(100deg,rgba(12,10,16,.92) 0%,rgba(12,10,16,.75) 42%,rgba(12,10,16,.25) 75%,rgba(12,10,16,.1) 100%)}
+.copy{position:absolute;left:72px;top:70px;width:560px}
+.logo{height:54px;width:auto;display:block}
+h1{margin-top:44px;font:800 58px/1.04 Unbounded,sans-serif;letter-spacing:-.03em}
+h1 span{color:#f086a7}
+p{margin-top:28px;font-size:22px;line-height:1.45;color:#d2c8d6;max-width:500px}
+.meta{position:absolute;left:72px;bottom:56px;display:flex;gap:10px}
+.meta b{font-weight:600;font-size:17px;padding:8px 16px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14)}
+.shot{position:absolute;left:640px;top:96px;width:900px;height:auto;border-radius:12px;box-shadow:0 40px 120px -30px rgba(240,134,167,.55),0 30px 80px -20px rgba(0,0,0,.8)}
+.ru h1{font-size:52px}
+</style>
+</head>
+<body>
+<img class="bg" src="../../src/assets/ambient-sunset.webp" alt="" />
+<div class="shade"></div>
+<img class="shot" id="shot" alt="" />
+<div class="copy">
+  <img class="logo" src="../../../src/renderer/src/assets/wordmark.png" alt="" />
+  <h1 id="h1"></h1>
+  <p id="p"></p>
+</div>
+<div class="meta" id="meta"></div>
+<script>
+const ru = new URLSearchParams(location.search).get('lang') === 'ru';
+const T = ru
+  ? { h1: 'Твой YouTube Music <span>как обычное приложение</span>', p: 'Своё окно и свой плеер. Офлайн, кроссфейд, эквалайзер и мини-плеер.', meta: ['Windows', 'macOS', 'Бесплатно'], shot: 'home-ru.png' }
+  : { h1: 'Your YouTube Music, <span>as a real desktop app</span>', p: 'Its own window and its own player. Offline, crossfade, equalizer and a mini-player.', meta: ['Windows', 'macOS', 'Free'], shot: 'home.png' };
+if (ru) document.body.classList.add('ru');
+document.getElementById('h1').innerHTML = T.h1;
+document.getElementById('p').textContent = T.p;
+document.getElementById('meta').innerHTML = T.meta.map((m) => `<b>${m}</b>`).join('');
+document.getElementById('shot').src = '../../../docs/screenshots/' + T.shot;
+</script>
+</body>
+</html>
