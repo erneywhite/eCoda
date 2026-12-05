@@ -27,6 +27,7 @@
     cursorForAny,
     filterTailRows,
     listUpcoming,
+    locateCursor,
     pickNext,
     pickPrevInList,
     pickShuffleIndex,
@@ -59,6 +60,7 @@
     type KeyTargetInfo
   } from './lib/hotkeys'
   import { isDownloadable, pendingDownloads } from './lib/track-filters'
+  import { uniqueBy, uniqueSectionItems } from './lib/unique'
   import { normalizeStartTab, startEntry, type StartTab } from './lib/start-tab'
   import { updateDot, updateView, type UpdateAction } from './lib/update-view'
   import {
@@ -1381,7 +1383,24 @@
     if (pending?.gen === gen) {
       pending = null
       resolvingId = null
+      // The network came back while this request ran: the recovery that
+      // was waiting for it runs now (next task, so a commit that already
+      // replaced the track can clear the flag first).
+      if (recoverWhenOnline) setTimeout(recoverAfterOnline, 0)
     }
+  }
+  // Resumes the active track after the network returned, once no request
+  // is in flight. Called by the window 'online' event and when a request
+  // that blocked it ends ('online' fires only once).
+  function recoverAfterOnline(): void {
+    if (!recoverWhenOnline || pending || navigator.onLine === false) return
+    recoverWhenOnline = false
+    const el = audioEl
+    if (!playing?.streamUrl || !el) return
+    // An element in an error state keeps its readyState: it still needs
+    // a fresh URL.
+    if (el.readyState >= 3 && !el.error) return
+    void recoverActive('online')
   }
   // Two audio elements so we can crossfade between tracks. Their
   // "role" (active vs inactive) flips on each crossfade; `audioEl`
@@ -1965,6 +1984,23 @@
   //    (track, playlist, view) combination changes — not on object churn.
   let lastManualScrollAt = 0
   let lastAutoScrollKey = ''
+
+  // Row of the open playlist that is playing. In the list the player walks,
+  // that is the cursor row (keyed by setVideoId || id), so a video listed
+  // twice lights up once, at the copy that actually plays. A queued track
+  // (the cursor stays on its list row), a tail track or a track from
+  // another list falls back to the first row with the same video id.
+  const playingRowIndex = $derived.by(() => {
+    const p = playing
+    const tracks = playlistView?.tracks
+    if (!p || !tracks || tracks.length === 0) return -1
+    if (openPlaylistId && openPlaylistId === p.sourceListId && p.cursor && !p.cursor.tail) {
+      const loc = locateCursor(tracks, p.cursor)
+      if (loc.exact && tracks[loc.index]?.id === p.id) return loc.index
+    }
+    return tracks.findIndex((r) => r.id === p.id)
+  })
+
   $effect(() => {
     const id = playing?.id
     const srcId = playing?.sourceListId
@@ -1974,7 +2010,7 @@
     // previous playlist). Without these deps the effect would fire once
     // against the stale/empty DOM and never retry.
     const rowCount = playlistView?.tracks.length ?? 0
-    const key = `${id}|${openPlaylistId}|${view}`
+    const key = `${id}|${playingRowIndex}|${openPlaylistId}|${view}`
     if (!id || miniMode || view !== 'playlist' || playlistLoading) return
     if (!openPlaylistId || openPlaylistId !== srcId) return
     if (rowCount === 0) return
@@ -1985,10 +2021,8 @@
       lastAutoScrollKey = key
       return
     }
-    // NB: with a duplicate videoId in the playlist this picks the FIRST
-    // matching row — consistent with the player itself (playNext's findIndex
-    // also collapses to the first instance), so the scroll follows the
-    // player's own notion of "current".
+    // Only one row carries .current (see playingRowIndex): with a video
+    // listed twice the scroll follows the copy that is really playing.
     const row = document.querySelector('.track-list .track-row.current')
     // Row not rendered yet → do NOT consume the key; the playlistView /
     // playlistLoading deps re-fire this effect when the rows land.
@@ -3014,7 +3048,10 @@
   function filteredAddPlaylists(state: AddToPlaylistState): HomeItem[] {
     const q = state.query.trim().toLowerCase()
     if (q) {
-      return state.playlists.filter((p) => p.title.toLowerCase().includes(q))
+      return uniqueBy(
+        state.playlists.filter((p) => p.title.toLowerCase().includes(q)),
+        (p) => p.id
+      )
     }
     // No query: show recents first (in recent order), then the rest, deduped.
     const recentIds = new Set(state.recent.map((r) => r.id))
@@ -3022,7 +3059,7 @@
       .map((r) => state.playlists.find((p) => p.id === r.id))
       .filter((p): p is HomeItem => p != null)
     const rest = state.playlists.filter((p) => !recentIds.has(p.id))
-    return [...recentAsItems, ...rest]
+    return uniqueBy([...recentAsItems, ...rest], (p) => p.id)
   }
 
   // Removes a track from the currently-open playlist (right-click → "Remove
@@ -3316,6 +3353,16 @@
         openPlaylistId = null
         // Elsewhere it reloads on the next visit.
         if (view === 'playlist') void loadPlaylistData(id)
+      } else if (
+        openPlaylistId &&
+        playlistLoading &&
+        !isRadioId(openPlaylistId) &&
+        !isDownloadedId(openPlaylistId)
+      ) {
+        // Same account, load in flight: it may have gone out before the
+        // refreshed cookies were in. Redo it once it finishes (see
+        // loadPlaylistData), so a hover-play waiting on it still plays.
+        reloadAfterAuth = { id: openPlaylistId, ticket: playlistLoad.current }
       }
       if (view !== 'artist') {
         artistView = null
@@ -3357,14 +3404,8 @@
       window.api.history.flush().catch(() => {
         // Main logs failures; the 10-minute timer tries again.
       })
-      if (!recoverWhenOnline || pending) return
-      recoverWhenOnline = false
-      const el = audioEl
-      if (!playing?.streamUrl || !el) return
-      // An element in an error state keeps its readyState: it still needs
-      // a fresh URL.
-      if (el.readyState >= 3 && !el.error) return
-      void recoverActive('online')
+      // With a request in flight the flag stays set; endRequest retries.
+      recoverAfterOnline()
     }
     window.addEventListener('online', onOnline)
     // Focus that came from a press (not Tab) lets Space/arrows act as
@@ -4028,7 +4069,7 @@
     try {
       const res = await window.api.metadata.libraryPlaylists()
       if (!tk.isCurrent()) return
-      libraryPlaylists = res
+      libraryPlaylists = { ...res, items: uniqueBy(res.items, (i) => i.id) }
       // Library landing returns Liked Music as a tile. If we found it,
       // refresh the pinned snapshot so the sidebar shortcut has a real
       // cover even before the user opens the playlist.
@@ -4069,7 +4110,7 @@
     try {
       const res = await window.api.metadata.home()
       if (!tk.isCurrent()) return
-      homeSections = res
+      homeSections = uniqueSectionItems(res)
     } catch (e) {
       if (!tk.isCurrent()) return
       homeError = presentError(e, 'home')
@@ -4121,7 +4162,7 @@
     try {
       const res = await window.api.metadata.artist(id)
       if (!tk.isCurrent()) return
-      artistView = res
+      artistView = { ...res, sections: uniqueSectionItems(res.sections) }
       // Once songs land, refresh download status so the per-row chips
       // render correctly on the artist's top-songs list.
       void refreshDownloadStatus(res.songs)
@@ -4176,7 +4217,7 @@
     try {
       const res = await window.api.metadata.search(q)
       if (!tk.isCurrent()) return
-      searchResults = res
+      searchResults = uniqueBy(res, (r) => r.id)
       searchedQuery = q
       searched = true
     } catch (e) {
@@ -4196,7 +4237,29 @@
   let playlistFallback: { title?: string; thumbnail?: string } | null = null
 
   // Resolves true when this load is still the current one and succeeded.
+  // A same-account auth refresh landed while a playlist load was in flight
+  // (a startup reconnect slower than main's gate): that load may have run
+  // on the not-yet-refreshed session. It is redone once when it finishes.
+  let reloadAfterAuth: { id: string; ticket: number } | null = null
+
   async function loadPlaylistData(id: string, opts: { autoplay?: boolean } = {}): Promise<boolean> {
+    const run = loadPlaylistDataOnce(id, opts)
+    // loadPlaylistDataOnce takes its ticket synchronously.
+    const ticket = playlistLoad.current
+    const ok = await run
+    const again = reloadAfterAuth
+    if (again && again.ticket === ticket) {
+      reloadAfterAuth = null
+      if (again.id === id && openPlaylistId === id && playlistLoad.current === ticket) {
+        const ok2 = await loadPlaylistDataOnce(id)
+        if (ok2) syncPlayingSourceList()
+        return ok2
+      }
+    }
+    return ok
+  }
+
+  async function loadPlaylistDataOnce(id: string, opts: { autoplay?: boolean } = {}): Promise<boolean> {
     const tk = playlistLoad.begin()
     openPlaylistId = id
     playlistLoading = true
@@ -6386,7 +6449,8 @@
               <button class="empty-btn" onclick={openDownloaded}>{t('empty.openDownloaded')}</button>
             </div>
           {:else if homeSections && homeSections.length > 0}
-          {#each homeSections as section (section.title)}
+          <!-- Keyed by index: two shelves may share a title (or have none). -->
+          {#each homeSections as section, si (si + ':' + section.title)}
             <section class="section shelf">
               <div class="shelf-head">
                 <h3>{section.title}</h3>
@@ -6410,7 +6474,7 @@
                 </div>
               </div>
               <div class="shelf-row" use:shelfOverflow>
-                {#each section.items as item (item.id)}
+                {#each section.items as item, ii (ii + ':' + item.id)}
                   <button class="card-tile" onclick={() => openCard(item)} title={item.title}>
                     <div
                       class="tile-thumb"
@@ -6448,7 +6512,7 @@
           {#if searchResults.length > 0}
             <h3 class="results-title">{t('search.resultsFor', { query: searchedQuery })}</h3>
             <ul class="track-list">
-              {#each searchResults as r, i (r.id)}
+              {#each searchResults as r, i (i + ':' + r.id)}
                 <li class="track-li">
                   <button
                     class="track-row"
@@ -6865,7 +6929,7 @@
                        cleaned up. playTrack refuses them anyway. -->
                   <button
                     class="track-row"
-                    class:current={playing?.id === r.id}
+                    class:current={idx === playingRowIndex}
                     onclick={() => {
                       if (r.unavailable) return
                       void playTrack(r, playlistView!.tracks, {
@@ -6882,7 +6946,7 @@
                     title={r.unavailable ? t('track.unavailable') : undefined}
                   >
                     <span class="row-num" aria-hidden="true">
-                      {#if playing?.id === r.id}
+                      {#if idx === playingRowIndex}
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4v16l13-8z" /></svg>
                       {:else}
                         {idx + 1}
@@ -7176,11 +7240,11 @@
             {#if artistView.songs.length === 0 && artistView.sections.length === 0 && !artistLoading}
               {@render emptyState(EMPTY_ICONS.artist, t('artist.empty'), null, [])}
             {/if}
-            {#each artistView.sections as section (section.title)}
+            {#each artistView.sections as section, si (si + ':' + section.title)}
               <div class="section">
                 <h3>{section.title}</h3>
                 <div class="grid">
-                  {#each section.items as item (item.id)}
+                  {#each section.items as item, ii (ii + ':' + item.id)}
                     <button class="card-tile" onclick={() => openCard(item)}>
                       <div
                         class="tile-thumb"
@@ -7850,7 +7914,7 @@
             <div class="section">
               <h3>{t('library.myPlaylists')}</h3>
               <div class="grid">
-                {#each libraryPlaylists.items as item (item.id)}
+                {#each libraryPlaylists.items as item, ii (ii + ':' + item.id)}
                   <button class="card-tile" onclick={() => openCard(item)}>
                     <div
                       class="tile-thumb"
@@ -8695,7 +8759,7 @@
             <p class="add-empty">{t('addModal.noMatch')}</p>
           {:else}
             <div class="add-grid">
-              {#each shown as p (p.id)}
+              {#each shown as p, pi (pi + ':' + p.id)}
                 {@const busy = addModal.busyId === p.id}
                 <button
                   class="add-tile"

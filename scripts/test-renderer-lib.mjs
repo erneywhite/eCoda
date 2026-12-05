@@ -20,6 +20,7 @@ import {
   targetKind
 } from '../src/renderer/src/lib/hotkeys.ts'
 import { isDownloadable, pendingDownloads } from '../src/renderer/src/lib/track-filters.ts'
+import { uniqueBy, uniqueSectionItems } from '../src/renderer/src/lib/unique.ts'
 import { pluralForm, pluralRu, translate, translateCount } from '../src/renderer/src/i18n.ts'
 import { fallbackIndex, menuNavIndex, toastDuration, topmostIndex } from '../src/renderer/src/lib/dialog-focus.ts'
 import { emptyPlaylistKind } from '../src/renderer/src/lib/empty-playlist.ts'
@@ -343,6 +344,23 @@ const kindOf = (msg, opts) => humanizeError(msg, 'playback', opts).kind
   const ruSrc = readFileSync(new URL('../src/renderer/src/i18n.ts', import.meta.url), 'utf8').split('const EN')[0]
   const vy = ruSrc.match(/(?<![а-яё])(вы|вас|вам|ваш[а-яё]*)(?![а-яё])/iu)
   assert.equal(vy, null, `ru copy uses «вы»: ${vy?.[0]}`)
+}
+
+// YouTube lists deduped before a keyed {#each} sees them.
+{
+  const rows = [{ id: 'a', n: 1 }, { id: 'b' }, { id: 'a', n: 2 }, { id: '' }, { id: '' }]
+  const u = uniqueBy(rows, (r) => r.id)
+  assert.deepEqual(u.map((r) => r.id), ['a', 'b', '', ''])
+  assert.equal(u[0].n, 1)
+  const secs = [
+    { title: '', items: [{ id: 'x' }, { id: 'x' }, { id: 'y' }] },
+    { title: '', items: [{ id: 'x' }] }
+  ]
+  const out = uniqueSectionItems(secs)
+  assert.deepEqual(out[0].items.map((i) => i.id), ['x', 'y'])
+  // An untouched section keeps its identity.
+  assert.equal(out[1], secs[1])
+  assert.equal(secs[0].items.length, 3)
 }
 
 console.log('renderer-lib: all tests passed')
