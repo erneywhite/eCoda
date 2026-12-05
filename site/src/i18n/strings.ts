@@ -62,7 +62,6 @@ export interface Strings {
     points: Point[];
     /** Выдуманный чат стрима: ники, реплики и пара на смену трека. */
     chat: { title: string; users: string[]; lines: string[]; ask: string; answer: string };
-    cam: string;
   };
   steady: { title: string; text: string; lost: string; back: string; resumed: string };
   comfort: { title: string; items: ComfortItem[]; settingsAlt: string; settingsCaption: string };
@@ -199,14 +198,13 @@ export const strings: Record<Lang, Strings> = {
           'turn it up!',
           'is it free?',
           'eCoda, I think',
-          'raccoon is vibing 🦝',
+          'what a transition',
           'love the strip view',
           'gg',
         ],
         ask: 'what’s this track?',
         answer: 'it’s on the widget 🙂',
       },
-      cam: 'Streamer camera',
       points: [
         { title: 'In OBS', text: 'A Browser source the size of your scene, 1920 × 1080. Put the widget in any of nine spots and scale it from 50 to 150 %.' },
         { title: 'When to show it', text: 'All the time, or for a few seconds after the track changes. It can hide while the music is paused.' },
@@ -416,14 +414,13 @@ export const strings: Record<Lang, Strings> = {
           'сделай погромче!',
           'а это бесплатно?',
           'eCoda вроде',
-          'енот качает 🦝',
+          'какой переход красивый',
           'полоска снизу топ',
           'лайк',
         ],
         ask: 'что за трек?',
         answer: 'на виджете же написано 🙂',
       },
-      cam: 'Камера стримера',
       points: [
         { title: 'В OBS', text: 'Источник «Браузер» размером со сцену, 1920 × 1080. Виджет ставится в одну из девяти точек экрана, размер от 50 до 150 %.' },
         { title: 'Когда показывать', text: 'Всё время или несколько секунд после смены трека. На паузе может прятаться.' },

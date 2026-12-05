@@ -513,17 +513,12 @@ export function initScenes(data: SceneData) {
   for (let i = 0; i < 4; i++) say(chat.lines[i], undefined, false);
   let lineN = 4;
   const nextLine = () => say(chat.lines[lineN++ % chat.lines.length]);
-  const raccoon = $('[data-raccoon]', obs);
 
   function streamScene(motion: boolean) {
     if (!motion) {
       post({ type: 'run', on: false });
       return;
     }
-    // Енот качает головой в такт бочке спектра (120 ударов в минуту).
-    const bob = gsap.timeline({ repeat: -1, paused: true, defaults: { ease: 'sine.inOut' } });
-    bob.to(raccoon, { y: '4%', rotation: -3, duration: 0.25 }).to(raccoon, { y: '0%', rotation: 0, duration: 0.25 })
-      .to(raccoon, { y: '4%', rotation: 3, duration: 0.25 }).to(raccoon, { y: '0%', rotation: 0, duration: 0.25 });
     const talk = gsap.timeline({ repeat: -1, paused: true });
     talk.call(nextLine, [], 2.3);
     const views = viewBtns.map((b) => b.dataset.wview!);
@@ -551,13 +546,12 @@ export function initScenes(data: SceneData) {
       end: 'bottom top',
       onToggle: (s) => {
         post({ type: 'run', on: s.isActive });
-        [tl, bob, talk].forEach((x) => (s.isActive ? x.play() : x.pause()));
+        [tl, talk].forEach((x) => (s.isActive ? x.play() : x.pause()));
       },
     });
     return () => {
       st.kill();
-      [tl, bob, talk].forEach((x) => x.kill());
-      gsap.set(raccoon, { clearProps: 'transform' });
+      [tl, talk].forEach((x) => x.kill());
     };
   }
 

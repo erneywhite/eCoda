@@ -20,7 +20,6 @@ import miniSquare from '../../../docs/screenshots/mini-square.png';
 import miniStrip from '../../../docs/screenshots/mini-compact.png';
 import wordmark from '../../../src/renderer/src/assets/wordmark.png';
 import sunsetBlur from '../assets/ambient-sunset.webp';
-import raccoon from '../../../resources/icon.png';
 
 interface Props {
   lang: Lang;
@@ -322,10 +321,7 @@ const jsonLd = JSON.stringify({ '@context': 'https://schema.org', '@graph': grap
             </svg>
             <span class="obs-live">LIVE</span>
           </div>
-          <!-- Справа «стрим»: камера с енотом и выдуманный чат. Сам виджет — в iframe поверх. -->
-          <div class="obs-cam" aria-hidden="true">
-            <Image class="obs-raccoon" src={raccoon} alt="" width={320} data-raccoon />
-          </div>
+          <!-- Справа выдуманный чат стрима. Сам виджет — в iframe поверх. -->
           <div class="obs-chat" aria-hidden="true" data-chat data-chat-lines={JSON.stringify(t.stream.chat)}>
             <b>{t.stream.chat.title}</b>
             <ul data-chat-list></ul>

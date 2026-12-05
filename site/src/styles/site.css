@@ -977,36 +977,13 @@ h2 {
   font: 700 clamp(9px, 1.1vw, 14px) / 1.4 var(--font-body);
   letter-spacing: 0.08em;
 }
-/* Камера и чат стоят в кадре в долях сцены 1920×1080: справа, колонкой 340 px. */
+/* Чат стоит в кадре в долях сцены 1920×1080: справа, колонкой 340 px. */
 .obs {
   container-type: inline-size;
 }
-.obs-cam {
-  position: absolute;
-  top: 3.7%;
-  right: 1.6%;
-  width: 17.7%;
-  aspect-ratio: 4 / 3;
-  overflow: hidden;
-  border-radius: 1cqw;
-  background:
-    radial-gradient(60% 50% at 30% 20%, rgba(255, 109, 200, 0.35), transparent 70%),
-    radial-gradient(50% 60% at 80% 80%, rgba(79, 209, 197, 0.25), transparent 70%),
-    linear-gradient(160deg, #241338, #120a1e);
-  box-shadow: 0 0 0 0.15cqw rgba(255, 255, 255, 0.12);
-}
-.obs-raccoon {
-  position: absolute;
-  left: 50%;
-  bottom: -14%;
-  width: 82%;
-  height: auto;
-  translate: -50% 0;
-  transform-origin: 50% 90%;
-}
 .obs-chat {
   position: absolute;
-  top: 33%;
+  top: 3.7%;
   right: 1.6%;
   bottom: 3.7%;
   width: 17.7%;
@@ -1491,8 +1468,7 @@ html.js .tile {
   .obs {
     aspect-ratio: 1 / 1;
   }
-  /* На телефоне виден только низ сцены по центру: камера и чат туда не помещаются. */
-  .obs-cam,
+  /* На телефоне виден только низ сцены по центру: чат туда не помещается. */
   .obs-chat {
     display: none;
   }
