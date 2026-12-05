@@ -302,6 +302,21 @@ export function accountVerdict(entryAccount: string | undefined, a: ActiveAccoun
   return entryAccount === a.active ? 'send' : 'drop'
 }
 
+// A flush that would hold (active account unknown) may start an account
+// discovery itself when the last one failed or none ever ran: otherwise
+// plays queued offline wait until a restart, because nothing else re-runs
+// discovery once the network is back. At most once per this interval.
+export const ACCOUNT_RECHECK_INTERVAL_MS = 5 * 60 * 1000
+
+export function accountRecheckDue(
+  a: { active: string | null; needsDiscovery?: boolean },
+  now: number,
+  lastAt: number | null
+): boolean {
+  if (a.active !== null || a.needsDiscovery !== true) return false
+  return lastAt === null || now - lastAt >= ACCOUNT_RECHECK_INTERVAL_MS || now < lastAt
+}
+
 // Video ids of the first `limit` rows of a /browse FEmusic_history
 // response, in page order (dev probe).
 export function historyTopIds(response: unknown, limit = 5): string[] {

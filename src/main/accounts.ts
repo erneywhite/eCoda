@@ -80,6 +80,9 @@ interface Discovery {
 // is current (indices fresh); picks from that list are allowed.
 let partialListFresh = false
 let discoveryInflight: Promise<Discovery> | null = null
+// resolveActiveAccount runs (connected path) in progress. 0 with status
+// 'loading' means nothing is discovering: discovery never ran this session.
+let resolvesRunning = 0
 
 // Asked before an automatic account choice is saved. index.ts points it at
 // the profile state: while the browser profile is still to be chosen
@@ -139,13 +142,23 @@ export function getAccountState(): AccountState {
 // that is not known: discovery still running, or failed with a list that
 // may be stale, or nobody listed at that index. `known`: signed-in
 // accounts with a key in that list.
-export function activeAccountIdentity(): { active: string | null; known: number; selected: string | null } {
+// `needsDiscovery`: active is unknown and nothing will fix that by itself
+// (the last discovery failed with a stale list, or none ever ran), so a
+// caller that needs the account (history flush) may start one.
+export function activeAccountIdentity(): {
+  active: string | null
+  known: number
+  selected: string | null
+  needsDiscovery: boolean
+} {
   const fresh =
     state.status !== 'loading' && state.status !== 'not-connected' && (state.status !== 'error' || partialListFresh)
+  const stale = (state.status === 'error' && !partialListFresh) || state.status === 'loading'
   return {
     active: fresh ? accountAt(state.accounts, getActiveAuthUser()) : null,
     known: fresh ? state.accounts.filter((a) => !!a.channelId).length : 0,
-    selected: state.selectedChannelId
+    selected: state.selectedChannelId,
+    needsDiscovery: stale && resolvesRunning === 0
   }
 }
 
@@ -293,6 +306,15 @@ export async function resolveActiveAccount(
     })
   }
 
+  resolvesRunning++
+  try {
+    return await resolveConnected(reason, isCurrent)
+  } finally {
+    resolvesRunning--
+  }
+}
+
+async function resolveConnected(reason: AccountReason, isCurrent: () => boolean): Promise<boolean> {
   const gen = generation
   const superseded = (): boolean => gen !== generation || !isCurrent()
   if (!(await getBrowser())) {

@@ -149,6 +149,7 @@ import {
   onSessionRestored,
   reportPlay,
   setHistoryAccountProvider,
+  setHistoryAccountRecheck,
   startHistoryScheduler
 } from './history'
 import { historyTopIds } from './history-logic'
@@ -252,13 +253,18 @@ let mediaKeyModeAtBoot: MediaKeyMode = 'system'
 // the user keeps SOME media-key path instead of none. Surfaced to the
 // renderer via settings:getMediaKeyStatus.
 let globalModeFellBack = false
-try {
-  const rawCfg = readFileSync(join(app.getPath('userData'), 'config.json'), 'utf8')
-  if ((JSON.parse(rawCfg) as { mediaKeyMode?: string }).mediaKeyMode === 'global') {
-    mediaKeyModeAtBoot = 'global'
+// config.json.bak is the fallback config-store.ts restores from when the
+// main file is missing or broken; read it the same way here.
+for (const name of ['config.json', 'config.json.bak']) {
+  try {
+    const rawCfg = readFileSync(join(app.getPath('userData'), name), 'utf8')
+    if ((JSON.parse(rawCfg) as { mediaKeyMode?: string }).mediaKeyMode === 'global') {
+      mediaKeyModeAtBoot = 'global'
+    }
+    break
+  } catch {
+    // first run / unreadable config → try the backup, then default 'system'
   }
-} catch {
-  // first run / unreadable config → default 'system'
 }
 // macOS: without the Accessibility permission globalShortcut cannot register
 // media keys AT ALL. If we still disabled Chromium's handler we'd ship the
@@ -1636,6 +1642,17 @@ app.whenReady().then(async () => {
 // Queued plays are tagged with, and only sent to, the account they were
 // counted under (history.ts).
 setHistoryAccountProvider(activeAccountIdentity)
+// A flush held by an unknown account (the startup discovery failed offline)
+// runs discovery again itself; history.ts throttles it. Never while a
+// Connect / profile switch / session refresh rewrites the session: those
+// run their own discovery.
+setHistoryAccountRecheck(async () => {
+  await withProfileLock(async () => undefined)
+  if (connectsInFlight > 0 || reconnectInflight) return
+  const epoch = authEpoch
+  const changed = await resolveAccountBounded('session-refresh', () => epoch === authEpoch)
+  if (changed && epoch === authEpoch) notifyAccountSwitch()
+})
 
 // Rethrows any metadata failure as a CodedError, so the renderer finds an
 // ECODA_ERR code in the IPC rejection message.

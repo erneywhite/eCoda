@@ -31,16 +31,35 @@ try {
   assert.deepEqual(JSON.parse(readFileSync(backupPath(path), 'utf8')), { browser: 'firefox', volume: 0.5 })
   assert.equal(existsSync(`${path}.tmp`), false)
 
-  // Zero-length file (power loss): moved aside, the backup is used.
+  // Zero-length file (power loss): moved aside, the backup is used and
+  // written back to config.json at once.
   writeFileSync(path, '')
   r = await loadConfigFile(path, opts)
   assert.equal(r.source, 'backup')
   assert.equal(r.writable, true)
-  assert.equal(r.diskGood, false)
+  assert.equal(r.diskGood, true)
   assert.deepEqual(r.config, { browser: 'firefox', volume: 0.5 })
-  assert.equal(existsSync(path), false)
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { browser: 'firefox', volume: 0.5 })
   assert.ok(existsSync(corruptPath(path, 1234)))
   assert.equal(corruptPath(path, 1234), join(dir, 'config.corrupt-1234.json'))
+  // The next launch reads it as a normal file.
+  r = await loadConfigFile(path, opts)
+  assert.equal(r.source, 'file')
+
+  // config.json missing but a good .bak (a crash before the write-back):
+  // the backup, not a fresh install.
+  rmSync(path)
+  r = await loadConfigFile(path, opts)
+  assert.equal(r.source, 'backup')
+  assert.deepEqual(r.config, { browser: 'firefox', volume: 0.5 })
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { browser: 'firefox', volume: 0.5 })
+  // Missing with a broken .bak: a fresh start.
+  rmSync(path)
+  writeFileSync(backupPath(path), '')
+  r = await loadConfigFile(path, opts)
+  assert.deepEqual(r, { config: {}, source: 'missing', writable: true, diskGood: false })
+  writeFileSync(backupPath(path), JSON.stringify({ browser: 'firefox', volume: 0.5 }))
+  writeFileSync(path, JSON.stringify({ browser: 'chrome' }))
 
   // Garbage and no usable backup: moved aside, defaults.
   writeFileSync(path, '{"browser": "fire')

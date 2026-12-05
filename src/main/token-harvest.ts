@@ -4,7 +4,7 @@ import { isYouTubeAuthDomain } from './cookie-file'
 import { getLocale } from './auth'
 import { CodedError, codeFromUnknown } from './errors'
 import { classifyInnertubeResponse, loggedInFlag } from './innertube-response'
-import { noteAuthSuccess, withAuthRetry } from './session-refresh'
+import { authCallStarted, noteAuthSuccess, withAuthRetry } from './session-refresh'
 import { getActiveAuthUser, normalizeAuthUser, storeActiveAuthUser } from './auth-user'
 import { buildPlaybackPingUrl } from './history-logic'
 
@@ -383,6 +383,7 @@ export async function innertubeFetch(
   // Hold authenticated calls until the launch-time cookie refresh lands —
   // see setAuthReadyGate above. Resolved (or timed out) within seconds.
   await authReadyGate
+  const startedAt = authCallStarted()
   const result = await withAuthRetry(
     () => fetchWithProxyRecovery(endpoint, body, requireAuth, null, pin, brokenPinIsAuth),
     // A pinned page is retired by the refresh: never retry on it.
@@ -392,7 +393,7 @@ export async function innertubeFetch(
   // Only one that says so: a response without the logged_in flag (some
   // non-browse endpoints) passed the check without proving anything, and
   // clearing "expired" on it made the banner flap and reloaded the views.
-  if (requireAuth && loggedInFlag(result) === '1') noteAuthSuccess()
+  if (requireAuth && loggedInFlag(result) === '1') noteAuthSuccess(startedAt)
   return result
 }
 

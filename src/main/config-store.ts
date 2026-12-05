@@ -7,14 +7,18 @@
 // Why: any failed read used to become `{}`, and the next setter (window
 // bounds on move, which always happens) wrote `{ windowState }` over the
 // file: browser, profile, account, pins, playlist orders and EQ gone. Now:
-//  - missing file (fresh install): `{}`;
+//  - missing file: config.json.bak if it parses (the file was lost after a
+//    restore that never got written back), else `{}` (fresh install: a
+//    fresh install has no .bak);
 //  - locked file (EBUSY / EPERM / EACCES, antivirus or a backup tool):
 //    retried a few times; if it stays locked, `{}` is used in memory but
 //    writes are held back (`writable: false`) so the file is never replaced
 //    by a config built from nothing;
 //  - unparsable file (zero-length after a power loss, torn write): moved
 //    aside as config.corrupt-<ts>.json, then config.json.bak (a copy of the
-//    last good file, made before every write) is used if it parses;
+//    last good file, made before every write) is used if it parses and is
+//    written back to config.json at once, so a crash before the next
+//    setter does not lose it again;
 //  - writes: temp file, fsync, backup copy of the previous good file,
 //    rename (atomic on the same volume).
 
@@ -94,7 +98,10 @@ export async function loadConfigFile(path: string, opts: LoadOptions = {}): Prom
     log(`[config] ${basename(path)} unreadable (${errCode(err) || 'error'}): using defaults, not saving over it`)
     return { config: {}, source: 'unreadable', writable: false, diskGood: false }
   }
-  if (text === null) return { config: {}, source: 'missing', writable: true, diskGood: false }
+  if (text === null) {
+    const restored = await restoreFromBackup(path, log)
+    return restored ?? { config: {}, source: 'missing', writable: true, diskGood: false }
+  }
   const parsed = parseObject(text)
   if (parsed) return { config: parsed, source: 'file', writable: true, diskGood: true }
 
@@ -107,19 +114,34 @@ export async function loadConfigFile(path: string, opts: LoadOptions = {}): Prom
     log(`[config] ${basename(path)} could not be parsed nor moved aside (${errCode(err) || 'error'}): not saving over it`)
     return { config: {}, source: 'unreadable', writable: false, diskGood: false }
   }
+  const restored = await restoreFromBackup(path, log)
+  if (restored) return restored
+  log('[config] no usable backup: starting from defaults')
+  return { config: {}, source: 'reset', writable: true, diskGood: false }
+}
+
+// config.json is gone (missing, or a broken one was just moved aside): use
+// the .bak if it parses, and write it back as config.json right away.
+// null: no usable backup.
+async function restoreFromBackup(path: string, log: (m: string) => void): Promise<ConfigLoad | null> {
+  let bak: Record<string, unknown> | null = null
   try {
-    const bak = parseObject(await readFile(backupPath(path), 'utf8'))
-    if (bak) {
-      log(`[config] restored from ${basename(backupPath(path))}`)
-      // The backup is the only good copy until the next write recreates
-      // config.json: don't overwrite it from the (now missing) main file.
-      return { config: bak, source: 'backup', writable: true, diskGood: false }
-    }
+    bak = parseObject(await readFile(backupPath(path), 'utf8'))
   } catch {
     // No backup.
   }
-  log('[config] no usable backup: starting from defaults')
-  return { config: {}, source: 'reset', writable: true, diskGood: false }
+  if (!bak) return null
+  log(`[config] restored from ${basename(backupPath(path))}`)
+  try {
+    // No backup copy first: the .bak IS the good copy.
+    await writeConfigFile(path, JSON.stringify(bak, null, 2), false)
+    return { config: bak, source: 'backup', writable: true, diskGood: true }
+  } catch (err) {
+    log(`[config] could not write the restored config back (${errCode(err) || 'error'})`)
+    // The backup stays the only good copy until a write recreates
+    // config.json: don't overwrite it from the missing main file.
+    return { config: bak, source: 'backup', writable: true, diskGood: false }
+  }
 }
 
 // Writes atomically. `backupFirst`: the current file is a good config; copy

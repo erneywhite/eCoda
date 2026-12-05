@@ -129,3 +129,77 @@ export class BatchRegistry {
     return this.active.size
   }
 }
+
+// The rejection a cancelled download (or a cancelled request for one) ends
+// with.
+export function cancelledError(): Error {
+  return Object.assign(new Error('cancelled'), { cancelled: true, stderr: '', stdout: '' })
+}
+
+// Single-track (row) requests by video id. A row request wraps the promise
+// of the download it waits on, so the row's ✕ can end that request alone
+// (it rejects with cancelledError) without touching a process a bulk batch
+// or another request still needs. downloads.ts decides about the process.
+export class RowRequests {
+  private readonly byId = new Map<string, Set<() => void>>()
+
+  // `onDone`: runs once, when the request settles or is cancelled.
+  // `onCancel`: runs (before onDone) only when it is cancelled.
+  attach<T>(id: string, p: Promise<T>, onDone?: () => void, onCancel?: () => void): Promise<T> {
+    let set = this.byId.get(id)
+    if (!set) {
+      set = new Set()
+      this.byId.set(id, set)
+    }
+    const own = set
+    return new Promise<T>((resolve, reject) => {
+      let done = false
+      const finish = (): boolean => {
+        if (done) return false
+        done = true
+        own.delete(cancel)
+        if (own.size === 0 && this.byId.get(id) === own) this.byId.delete(id)
+        return true
+      }
+      const cancel = (): void => {
+        if (!finish()) return
+        onCancel?.()
+        onDone?.()
+        reject(cancelledError())
+      }
+      own.add(cancel)
+      p.then(
+        (v) => {
+          if (!finish()) return
+          onDone?.()
+          resolve(v)
+        },
+        (err: unknown) => {
+          if (!finish()) return
+          onDone?.()
+          reject(err)
+        }
+      )
+    })
+  }
+
+  // Cancels every row request for the id; returns how many there were.
+  cancel(id: string): number {
+    const set = this.byId.get(id)
+    if (!set) return 0
+    const all = [...set]
+    for (const c of all) c()
+    return all.length
+  }
+
+  count(id: string): number {
+    return this.byId.get(id)?.size ?? 0
+  }
+}
+
+// Whether a row ✕ may kill the track's yt-dlp process: not while a bulk
+// batch that is still going owns it, nor while another row request still
+// waits on it.
+export function rowCancelKills(e: { ownerLive: boolean; rowWaiters: number }): boolean {
+  return !e.ownerLive && e.rowWaiters <= 0
+}

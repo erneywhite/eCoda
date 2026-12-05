@@ -7,6 +7,8 @@ import {
   MAX_ATTEMPTS,
   QUEUE_CAP,
   QUEUE_MAX_AGE_MS,
+  ACCOUNT_RECHECK_INTERVAL_MS,
+  accountRecheckDue,
   buildPlaybackPingUrl,
   enqueuePlay,
   accountVerdict,
@@ -506,6 +508,23 @@ const ID2 = 'abcdefghijk'
   assert.equal(accountVerdict(undefined, { active: B, known: 1 }), 'send')
   assert.equal(accountVerdict(undefined, { active: B, known: 2 }), 'drop')
   assert.equal(accountVerdict(undefined, { active: B, known: 0 }), 'drop')
+}
+
+// ---- account re-discovery before a held flush ----
+{
+  const T = 10_000_000
+  const failed = { active: null, needsDiscovery: true }
+  // Never tried this run: due.
+  assert.equal(accountRecheckDue(failed, T, null), true)
+  // Throttled: not again within the interval, then again after it.
+  assert.equal(accountRecheckDue(failed, T + 60_000, T), false)
+  assert.equal(accountRecheckDue(failed, T + ACCOUNT_RECHECK_INTERVAL_MS, T), true)
+  // A clock that went backwards does not block it forever.
+  assert.equal(accountRecheckDue(failed, T - 1000, T), true)
+  // Account known, or a discovery already running / not failed: never.
+  assert.equal(accountRecheckDue({ active: 'UCa', needsDiscovery: true }, T, null), false)
+  assert.equal(accountRecheckDue({ active: null, needsDiscovery: false }, T, null), false)
+  assert.equal(accountRecheckDue({ active: null }, T, null), false)
 }
 
 console.log('test-history-logic: ok')

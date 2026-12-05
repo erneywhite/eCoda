@@ -1,6 +1,6 @@
 import { app } from 'electron'
 import { join, dirname, delimiter } from 'node:path'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, readdirSync, renameSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, readdirSync, statSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { getAudioQuality, type AudioQuality } from './auth'
 import { ytdlpInvocation } from './ytdlp'
@@ -10,14 +10,18 @@ import { assertVideoId, isHttpsUrl, isVideoId } from './validate'
 import {
   AUDIO_EXTS,
   BatchRegistry,
+  RowRequests,
   STALE_PARTIAL_MS,
+  cancelledError,
   finishedAudioFile,
   parseAudioFileName,
   parseManifest,
   partialFileId,
   partialFilesFor,
+  rowCancelKills,
   type DownloadBatch
 } from './download-logic'
+import { loadDurableSync, writeDurableSync } from './durable-file'
 
 // Cross-platform binary paths. Resolved at runtime (rather than via
 // Vite's `?asset` import) so the same compiled main bundle works on
@@ -49,16 +53,24 @@ interface InflightDownload {
   // The bulk batch that started it (its cancel kills the process). Cleared
   // when the process must outlive that batch's cancel.
   owner?: DownloadBatch
-  // Single-track (row) requests that joined it: a bulk cancel leaves the
-  // process running for them.
+  // Single-track (row) requests waiting on it (the one that started it
+  // included): a bulk cancel leaves the process running for them.
   rowWaiters: number
-  // Ended by a cancel: 'bulk' (the owner batch was cancelled; a later
-  // request for the track starts it again) or 'all' (quitting for an
-  // update; nothing restarts it). Also stops a download that has not
-  // spawned yt-dlp yet.
-  stopped: false | 'bulk' | 'all'
+  // Ended by a cancel: 'bulk' (the owner batch was cancelled) or 'row' (a
+  // row ✕ with no batch or other row left on it): a later request for the
+  // track starts it again. 'all' (quitting for an update): nothing restarts
+  // it. Also stops a download that has not spawned yt-dlp yet.
+  stopped: false | 'bulk' | 'row' | 'all'
 }
 const inflightDownloads = new Map<string, InflightDownload>()
+// Row requests by id, each cancellable on its own (row ✕).
+const rowRequests = new RowRequests()
+
+// A download dying from a cancel that a new request should start again
+// once it has ended.
+function restartable(e: InflightDownload): boolean {
+  return e.stopped === 'bulk' || e.stopped === 'row'
+}
 
 function killProcess(id: string, why: string): void {
   const proc = runningProcesses.get(id)
@@ -70,21 +82,29 @@ function killProcess(id: string, why: string): void {
   }
 }
 
-// Cancels a single in-flight download (per-track ↓ in the playlist row
-// or the player-bar chip). Returns true if a process was found and a
-// kill was attempted. The killed process's runYtdlp promise rejects
-// with the standard non-zero exit error; downloadOne propagates that
-// as a download failure, which the renderer interprets as "cancelled"
-// since we cleared its in-flight state at click time.
+// The row's ✕ (per-track ↓ in the playlist row or the player-bar chip).
+// Ends the row's request for the track: it rejects with cancelledError,
+// also while it waits for a cancelled download to end before starting
+// again (nothing is started for it then). The yt-dlp process is killed
+// only when nothing else needs it: a bulk batch still going that owns it
+// keeps it (the batch finishes the track), and so does another row
+// request. Returns true if a request was ended or a kill attempted.
 export function cancelDownload(videoId: string): boolean {
-  const proc = runningProcesses.get(videoId)
-  if (!proc) return false
-  try {
-    proc.kill()
-  } catch (err) {
-    console.warn(`[downloads] cancel kill failed for ${videoId}:`, err)
-    return false
+  const cancelled = rowRequests.cancel(videoId)
+  const entry = inflightDownloads.get(videoId)
+  if (!entry) {
+    // Nothing in flight under this id (the request was waiting to restart).
+    return cancelled > 0
   }
+  const ownerLive = !!entry.owner && !entry.owner.cancelled
+  if (!rowCancelKills({ ownerLive, rowWaiters: entry.rowWaiters })) {
+    console.log(`[downloads] row cancel ${videoId}: the download continues for a batch / another request`)
+    return cancelled > 0
+  }
+  // Also stops it before yt-dlp has spawned.
+  if (entry.stopped === false) entry.stopped = 'row'
+  if (!runningProcesses.has(videoId)) return true
+  killProcess(videoId, 'row cancel')
   return true
 }
 
@@ -311,44 +331,36 @@ function getManifestPath(): string {
   return join(getCacheDir(), 'manifest.json')
 }
 
+// The manifest on disk is a good copy (read and parsed, or just saved): the
+// next save keeps it as manifest.json.bak before replacing it. Not after a
+// failed read, so a torn file never overwrites a good backup.
+let manifestDiskGood = false
+
 function loadManifest(): Manifest {
   const path = getManifestPath()
-  if (!existsSync(path)) {
-    console.log(`[downloads] loadManifest: no file at ${path} — starting empty`)
-    return { version: 1, tracks: {} }
-  }
-  let raw: string
-  try {
-    raw = readFileSync(path, 'utf-8')
-  } catch (err) {
-    // Locked or unreadable right now: an empty manifest for this call, the
-    // file stays as it is. shortcut: a save in this state still writes over
-    // it; add a writable flag like config.json's if that ever shows up.
-    console.warn(`[downloads] loadManifest: read failed at ${path}:`, err)
-    return { version: 1, tracks: {} }
-  }
-  const m = parseManifest(raw)
-  if (m) return m as unknown as Manifest
-  // Torn or foreign file: move it aside (never write over it, the titles
-  // and covers of the whole offline library are in there), then start
-  // empty. "Check cache" re-adopts the audio files.
-  const aside = join(dirname(path), `manifest.corrupt-${Date.now()}.json`)
-  try {
-    renameSync(path, aside)
-    console.warn(`[downloads] loadManifest: unreadable manifest moved to ${aside}, starting empty`)
-  } catch (err) {
-    console.warn(`[downloads] loadManifest: unreadable manifest at ${path} could not be moved aside:`, err)
-  }
-  return { version: 1, tracks: {} }
+  // A broken file is moved aside as manifest.corrupt-<ts>.json (never
+  // written over: titles and covers of the whole offline library are in
+  // there) and manifest.json.bak used instead; without a usable backup the
+  // library starts empty and "Check cache" re-adopts the audio files.
+  // shortcut: a save while the file is locked (source 'unreadable') still
+  // writes over it; add a writable flag like config.json's if that ever
+  // shows up.
+  const r = loadDurableSync<Manifest>(
+    path,
+    (text) => parseManifest(text) as unknown as Manifest | null,
+    (m) => JSON.stringify(m, null, 2),
+    { log: (msg) => console.warn(`[downloads] loadManifest: ${msg}`) }
+  )
+  manifestDiskGood = r.diskGood
+  return r.value ?? { version: 1, tracks: {} }
 }
 
-// Atomic: temp file in the same folder, then rename. A crash or power loss
-// mid-write leaves either the old or the new manifest, never a torn one.
+// Durable (durable-file.ts): temp file + fsync + rename, the previous good
+// manifest kept as manifest.json.bak. A crash or power loss mid-write
+// leaves the old or the new manifest, or at worst the backup.
 function saveManifest(m: Manifest): void {
-  const path = getManifestPath()
-  const tmp = `${path}.tmp`
-  writeFileSync(tmp, JSON.stringify(m, null, 2), 'utf-8')
-  renameSync(tmp, path)
+  writeDurableSync(getManifestPath(), JSON.stringify(m, null, 2), manifestDiskGood)
+  manifestDiskGood = true
 }
 
 // True when a manifest extension names a finished audio file (entries
@@ -791,39 +803,48 @@ export function downloadOne(
     // Dying from a bulk cancel (a playlist download restarted right after
     // ✕ reaches the killed track first): wait for it to end, then start
     // the track again instead of reporting someone else's cancel.
-    if (running.stopped === 'bulk' && !owner?.cancelled) {
-      return running.run.then(
-        () => downloadOne(info, browser, onProgress, owner),
-        () => downloadOne(info, browser, onProgress, owner)
-      )
+    if (restartable(running) && !owner?.cancelled) {
+      // A row request waiting here is a row request like any other: its ✕
+      // ends it and nothing is started for it. Quitting for an update
+      // ('all' meanwhile) starts nothing either.
+      let rowCancelled = false
+      const restart = (): Promise<DownloadedTrack> => {
+        if (rowCancelled || running.stopped === 'all' || owner?.cancelled) return Promise.reject(cancelledError())
+        return downloadOne(info, browser, onProgress, owner)
+      }
+      const chained = running.run.then(restart, restart)
+      if (owner) return chained
+      return rowRequests.attach(id, chained, undefined, () => {
+        rowCancelled = true
+      })
     }
     if (owner) {
-      // A batch that only joined: if a bulk cancel of the batch that
-      // started it kills it, and this batch is still going, start again.
+      // A batch that only joined: if a cancel kills it (a bulk cancel of
+      // the batch that started it, or the ✕ of the row that did), and this
+      // batch is still going, start again.
       return running.run.catch((err: unknown) => {
-        if (running.stopped === 'bulk' && !owner.cancelled) return downloadOne(info, browser, onProgress, owner)
+        if (restartable(running) && !owner.cancelled) return downloadOne(info, browser, onProgress, owner)
         throw err
       })
     }
     running.rowWaiters++
-    return running.run.finally(() => {
+    return rowRequests.attach(id, running.run, () => {
       running.rowWaiters--
     })
   }
   if (owner) owner.current = id
   // `run` is filled in right below, before anything can read the entry.
-  const entry = { owner, rowWaiters: 0, stopped: false } as InflightDownload
+  const entry = { owner, rowWaiters: owner ? 0 : 1, stopped: false } as InflightDownload
   const run = doDownloadOne(info, browser, onProgress, () => entry.stopped !== false).finally(() => {
     if (inflightDownloads.get(id) === entry) inflightDownloads.delete(id)
     if (owner && owner.current === id) owner.current = null
   })
   entry.run = run
   inflightDownloads.set(id, entry)
-  return run
-}
-
-function cancelledError(): Error {
-  return Object.assign(new Error('cancelled'), { cancelled: true, stderr: '', stdout: '' })
+  if (owner) return run
+  return rowRequests.attach(id, run, () => {
+    entry.rowWaiters--
+  })
 }
 
 async function doDownloadOne(

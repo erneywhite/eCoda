@@ -33,6 +33,7 @@ import { expiredReason, isSessionRefreshed } from './session-refresh'
 import { innertubeFetch, isPinnedBroken, pinProxyWindow, sendPlaybackPing, type ProxyPin } from './token-harvest'
 import { isVideoId } from './validate'
 import {
+  accountRecheckDue,
   accountVerdict,
   enqueuePlay,
   failureAction,
@@ -62,12 +63,45 @@ let lastExpiredProbe = 0
 // Who reports go to (see accountVerdict). Wired by index.ts to the account
 // discovery, so this module does not import accounts.ts. `selected`: the
 // saved choice, used to tag a play queued while discovery is still running.
+// `needsDiscovery`: see accountRecheckDue.
 export interface HistoryAccounts extends ActiveAccount {
   selected: string | null
+  needsDiscovery?: boolean
 }
 let accountsNow: () => HistoryAccounts = () => ({ active: null, known: 0, selected: null })
 export function setHistoryAccountProvider(fn: () => HistoryAccounts): void {
   accountsNow = fn
+}
+
+// Runs a bounded account discovery (index.ts; skips itself while a Connect
+// or profile switch rewrites the session). Throttled and single-flight here.
+let accountRecheck: (() => Promise<void>) | null = null
+export function setHistoryAccountRecheck(fn: () => Promise<void>): void {
+  accountRecheck = fn
+}
+let lastAccountRecheck: number | null = null
+let accountRecheckInflight: Promise<void> | null = null
+
+// The accounts as the flush should judge them: when the active account is
+// unknown because discovery failed (or never ran), one discovery first.
+async function accountsForFlush(): Promise<HistoryAccounts> {
+  if (accountRecheckInflight) {
+    await accountRecheckInflight
+    return accountsNow()
+  }
+  const a = accountsNow()
+  const now = Date.now()
+  if (!accountRecheck || !accountRecheckDue(a, now, lastAccountRecheck)) return a
+  lastAccountRecheck = now
+  console.log('[history] active account unknown after a failed discovery: discovering again')
+  const run = accountRecheck()
+    .catch((err) => console.warn('[history] account discovery failed:', codeFromUnknown(err)))
+    .finally(() => {
+      accountRecheckInflight = null
+    })
+  accountRecheckInflight = run
+  await run
+  return accountsNow()
 }
 
 // The account a play counted now belongs to.
@@ -283,7 +317,14 @@ async function doFlush(reason: string, sessionProven: boolean): Promise<void> {
   let probed = false
   for (const entry of entries) {
     if (!(await canSend(gen, probe && !probed))) return
-    const verdict = accountVerdict(entry.account, accountsNow())
+    let verdict = accountVerdict(entry.account, accountsNow())
+    // The startup flush follows the startup discovery: running it again at
+    // once would only repeat that failure.
+    if (verdict === 'hold' && reason !== 'startup') {
+      verdict = accountVerdict(entry.account, await accountsForFlush())
+      // The discovery may have switched the account (which clears the queue).
+      if (!(await canSend(gen, probe && !probed))) return
+    }
     if (verdict === 'hold') {
       console.log(`[history] flush (${reason}) waits: active account not known yet`)
       return

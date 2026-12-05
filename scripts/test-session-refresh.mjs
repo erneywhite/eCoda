@@ -7,6 +7,7 @@ import {
   configureSessionRefresh,
   expiredReason,
   isSessionRefreshed,
+  authCallStarted,
   markSessionHealthy,
   noteAuthSuccess,
   refreshSession,
@@ -270,14 +271,59 @@ const authErr = () => Object.assign(new Error('ECODA_ERR:auth: x'), { code: 'aut
   assert.equal(s.recovered, 1)
   noteAuthSuccess()
   assert.equal(s.recovered, 1)
-  // The cooldown left by the rejection is gone: the next auth error may
-  // refresh at once, and a later expiry is reported again.
+  // The cooldown left by the rejection is kept: a flapping session must not
+  // rerun the whole refresh on every flip. A later auth error inside it
+  // stays quiet (cached 'error'), and is reported again once it is over.
   s.now += 2 * MIN
+  await withAuthRetry(async () => {
+    throw authErr()
+  }).catch(() => undefined)
+  assert.equal(s.refreshes, 1)
+  assert.deepEqual(s.expired, ['rejected'])
+  s.now += 9 * MIN
   await withAuthRetry(async () => {
     throw authErr()
   }).catch(() => undefined)
   assert.equal(s.refreshes, 2)
   assert.deepEqual(s.expired, ['rejected', 'rejected'])
+}
+
+// A success of a call that started before the expiry does not clear it.
+{
+  const s = setup(['logged-out'])
+  const before = authCallStarted()
+  s.now += 5 * SEC
+  await withAuthRetry(async () => {
+    throw authErr()
+  }).catch(() => undefined)
+  assert.equal(expiredReason(), 'logged-out')
+  noteAuthSuccess(before)
+  assert.equal(expiredReason(), 'logged-out')
+  assert.equal(s.recovered, 0)
+  // A call sent after the expiry does.
+  s.now += 1 * SEC
+  const after = authCallStarted()
+  noteAuthSuccess(after)
+  assert.equal(expiredReason(), null)
+  assert.equal(s.recovered, 1)
+  // Only one recovery per transition.
+  noteAuthSuccess(after)
+  assert.equal(s.recovered, 1)
+  // The logged-out cooldown survived the recovery: no refresh for 10 min.
+  s.now += 1 * MIN
+  assert.equal(await refreshSession('x'), 'logged-out')
+  assert.equal(s.refreshes, 1)
+}
+
+// A success while healthy changes nothing (no recovery, refresh window kept).
+{
+  const s = setup(['ok'])
+  assert.equal(await refreshSession('a'), 'ok')
+  noteAuthSuccess(authCallStarted())
+  assert.equal(s.recovered, 0)
+  s.now += 30 * SEC
+  assert.equal(await refreshSession('b'), 'ok')
+  assert.equal(s.refreshes, 1)
 }
 
 console.log('test-session-refresh: all passed')

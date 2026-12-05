@@ -39,6 +39,9 @@ let now: () => number = Date.now
 let inflight: Promise<RefreshOutcome> | null = null
 let last: { outcome: RefreshOutcome; at: number } | null = null
 let expired: ExpiredReason | null = null
+// When `expired` was set (now() clock). A success of a call that started
+// before it says nothing about the session after the expiry.
+let expiredAt = 0
 
 // Also resets all state, which keeps tests independent.
 export function configureSessionRefresh(o: RefreshConfig): void {
@@ -49,6 +52,13 @@ export function configureSessionRefresh(o: RefreshConfig): void {
   inflight = null
   last = null
   expired = null
+  expiredAt = 0
+}
+
+// Start time of an authenticated call, on this module's clock: pass it to
+// noteAuthSuccess when the call succeeds.
+export function authCallStarted(): number {
+  return now()
 }
 
 export function refreshSession(reason: string): Promise<RefreshOutcome> {
@@ -85,6 +95,7 @@ function isAuthError(e: unknown): boolean {
 function emitExpired(r: ExpiredReason): void {
   if (expired !== null) return
   expired = r
+  expiredAt = now()
   try {
     onExpired(r)
   } catch {
@@ -158,10 +169,17 @@ export function markSessionHealthy(): void {
 // not detected"), or a refresh misread as a logout. Without this the flag
 // stayed set for the rest of the run (history reporting suspended) because
 // no later auth error would ever trigger the refresh that clears it.
-export function noteAuthSuccess(): void {
+//
+// `startedAt` (authCallStarted): a call sent before the expiry proves
+// nothing about the session after it and is ignored. The failure cooldown
+// is kept: if YouTube flaps between logged-in and not, each flip must not
+// start a full cookie re-read. onRecovered fires once per expired ->
+// healthy transition (expired is cleared before it runs).
+export function noteAuthSuccess(startedAt?: number): void {
   if (expired === null) return
+  if (startedAt !== undefined && startedAt < expiredAt) return
   expired = null
-  last = null
+  if (last !== null && last.outcome === 'ok') last = null
   try {
     onRecovered()
   } catch {
