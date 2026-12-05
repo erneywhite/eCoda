@@ -187,7 +187,7 @@ export function initScenes(data: SceneData) {
       colourPin = ScrollTrigger.create({
         trigger: colour,
         start: 'top top',
-        end: `+=${n * 75}%`,
+        end: `+=${n * 35}%`,
         pin: '[data-colour-pin]',
         scrub: true,
         onUpdate: (s) => {
@@ -397,19 +397,11 @@ export function initScenes(data: SceneData) {
   }
   let miniVisible = false;
   function miniScene(motion: boolean) {
-    const replay = $('[data-mini-replay]', mini);
     if (!motion) {
-      replay.hidden = true;
       gsap.set(win, { autoAlpha: 0 });
       gsap.set([desk, sq], { opacity: 1, visibility: 'visible' });
       return () => gsap.set([win, desk, sq], { clearProps: 'all' });
     }
-    replay.hidden = false;
-    const onReplay = () => {
-      buildMini();
-      miniTl!.play(0);
-    };
-    replay.addEventListener('click', onReplay);
     const st = ScrollTrigger.create({
       trigger: mini,
       start: 'top 70%',
@@ -422,7 +414,6 @@ export function initScenes(data: SceneData) {
       },
     });
     return () => {
-      replay.removeEventListener('click', onReplay);
       st.kill();
       miniTl?.kill();
       miniTl = null;
@@ -472,6 +463,32 @@ export function initScenes(data: SceneData) {
     ScrollTrigger.create({ trigger: card, start: 'top 85%', end: 'bottom top', onToggle: (s) => (s.isActive ? tl.play() : tl.pause()) });
     return () => tl.kill();
   }
+
+  // ── Вопросы: плавное раскрытие ──────────────────────────────────────
+  // <details> открывается мгновенно, поэтому клик перехватываем и анимируем высоту ответа.
+  $$<HTMLDetailsElement>('.faq details').forEach((d) => {
+    const sum = $('summary', d);
+    const body = $('.faq-a', d);
+    let busy = false;
+    sum.addEventListener('click', (e) => {
+      if (reduce()) return;
+      e.preventDefault();
+      if (busy) return;
+      busy = true;
+      if (d.open) {
+        gsap.fromTo(body, { height: body.offsetHeight, opacity: 1 }, {
+          height: 0, opacity: 0, duration: 0.35, ease: 'power2.inOut',
+          onComplete: () => { d.open = false; gsap.set(body, { clearProps: 'height,opacity' }); busy = false; ScrollTrigger.refresh(); },
+        });
+      } else {
+        d.open = true;
+        gsap.fromTo(body, { height: 0, opacity: 0 }, {
+          height: 'auto', opacity: 1, duration: 0.4, ease: 'power2.out',
+          onComplete: () => { gsap.set(body, { clearProps: 'height,opacity' }); busy = false; ScrollTrigger.refresh(); },
+        });
+      }
+    });
+  });
 
   // ── Появление блоков ────────────────────────────────────────────────
   function reveals(motion: boolean) {

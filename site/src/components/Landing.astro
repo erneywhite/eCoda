@@ -55,7 +55,6 @@ const geo = EQ_GEOMETRY[lang];
 const em = (px: number, fs = 1) => `${(px / 16 / fs).toFixed(4)}em`;
 const FS = { hint: 0.8125, band: 0.68 };
 const credits = t.footer.credits
-  .replace('{artist}', '<a href="https://t.me/S_O_R_A_S" rel="noopener">S·O·R·A·S</a>')
   .replace('{ytdlp}', '<a href="https://github.com/yt-dlp/yt-dlp" rel="noopener">yt-dlp</a>')
   .replace('{ytjs}', '<a href="https://github.com/LuanRT/YouTube.js" rel="noopener">youtubei.js</a>');
 
@@ -278,8 +277,7 @@ const jsonLd = JSON.stringify({ '@context': 'https://schema.org', '@graph': grap
           <h2 set:html={accentize(t.mini.title)} />
           <p>{t.mini.text}</p>
         </div>
-        <div class="stage mini-stage" data-mini>
-          <button class="replay" type="button" data-mini-replay>{t.mini.replay}</button>
+        <div class="mini-stage" data-mini>
           <div class="desk" aria-hidden="true"><div></div><div></div><div></div><div></div><div></div></div>
           <div class="mini-win"><Image src={shots.home} alt="" widths={[720, 1080]} sizes="(min-width: 1180px) 900px, 90vw" /></div>
           <Image class="mini-strip" src={miniStrip} alt={t.mini.stripAlt} densities={[1]} />
@@ -379,7 +377,7 @@ const jsonLd = JSON.stringify({ '@context': 'https://schema.org', '@graph': grap
           {t.faq.items.map((f) => (
             <details data-reveal>
               <summary><span>{f.q}</span><Fragment set:html={svg('down')} /></summary>
-              <div class="faq-a">{f.a.map((p) => <p set:html={rich(p)} />)}</div>
+              <div class="faq-a"><div class="faq-in">{f.a.map((p) => <p set:html={rich(p)} />)}</div></div>
             </details>
           ))}
         </div>

@@ -47,7 +47,7 @@ export interface Strings {
     seconds: string;
     eqHint: string;
   };
-  mini: { title: string; text: string; replay: string; squareAlt: string; stripAlt: string };
+  mini: { title: string; text: string; squareAlt: string; stripAlt: string };
   steady: { title: string; text: string; lost: string; back: string; resumed: string };
   comfort: { title: string; items: ComfortItem[]; settingsAlt: string; settingsCaption: string };
   needs: { title: string; items: Point[]; privacy: string };
@@ -128,7 +128,6 @@ export const strings: Record<Lang, Strings> = {
     mini: {
       title: 'A mini-player |on top| of everything',
       text: 'One click shrinks eCoda into a small window that stays above other apps: a square with the cover or a thin strip. Skip tracks, like and change the volume without leaving what you’re doing.',
-      replay: 'Replay',
       squareAlt: 'Mini-player as a square with the cover',
       stripAlt: 'Mini-player as a strip',
     },
@@ -225,7 +224,7 @@ export const strings: Record<Lang, Strings> = {
       issues: 'Bugs and ideas',
       license: 'License: AGPL-3.0',
       disclaimer: 'eCoda is an unofficial client, not affiliated with YouTube or Google.',
-      credits: 'Raccoon and logo by {artist}. Built on {ytdlp} and {ytjs}.',
+      credits: 'Built on {ytdlp} and {ytjs}.',
       made: 'Made with 🦝 by Erney White',
     },
   },
@@ -280,7 +279,6 @@ export const strings: Record<Lang, Strings> = {
     mini: {
       title: 'Мини-плеер |поверх| всех окон',
       text: 'Один клик, и eCoda сворачивается в маленькое окно над остальными программами: квадратик с обложкой или тонкую полоску. Переключай треки, ставь лайки и крути громкость, не отрываясь от дела.',
-      replay: 'Повторить',
       squareAlt: 'Мини-плеер квадратиком с обложкой',
       stripAlt: 'Мини-плеер полоской',
     },
@@ -377,7 +375,7 @@ export const strings: Record<Lang, Strings> = {
       issues: 'Баги и идеи',
       license: 'Лицензия: AGPL-3.0',
       disclaimer: 'eCoda — неофициальный клиент, не связанный с YouTube или Google.',
-      credits: 'Енота и логотип нарисовал {artist}. Работает на {ytdlp} и {ytjs}.',
+      credits: 'Работает на {ytdlp} и {ytjs}.',
       made: 'Made with 🦝 by Erney White',
     },
   },

@@ -73,6 +73,8 @@ html {
   -webkit-text-size-adjust: 100%;
 }
 body {
+  -webkit-user-select: none;
+  user-select: none;
   font: 400 var(--text-base) / 1.6 var(--font-body);
   color: var(--ink-1);
   min-height: 100vh;
@@ -869,15 +871,9 @@ h2 {
 }
 
 /* Мини-плеер */
-.stage {
+.mini-stage {
   position: relative;
   isolation: isolate;
-  overflow: hidden;
-  border-radius: var(--radius-xl);
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid var(--hairline);
-}
-.mini-stage {
   height: clamp(380px, 52vw, 600px);
   margin-top: var(--space-12);
 }
@@ -955,24 +951,6 @@ h2 {
   opacity: 0;
   pointer-events: none;
 }
-.replay {
-  position: absolute;
-  right: 14px;
-  top: 14px;
-  z-index: 7;
-  height: 34px;
-  padding: 0 14px;
-  font-size: 13px;
-  font-weight: 600;
-  border-radius: var(--radius-pill);
-  background: rgba(0, 0, 0, 0.45);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  cursor: pointer;
-}
-.replay:hover {
-  border-color: var(--ink-2);
-}
-
 /* Не замолкает */
 .steady-grid {
   display: grid;
@@ -1237,6 +1215,9 @@ summary:hover span {
   color: var(--accent);
 }
 .faq-a {
+  overflow: hidden;
+}
+.faq-in {
   display: grid;
   gap: var(--space-3);
   padding-bottom: var(--space-6);
