@@ -5,6 +5,7 @@
 
   [![Download](https://img.shields.io/github/v/release/erneywhite/eCoda?label=Download&style=for-the-badge&color=a22ff0)](https://github.com/erneywhite/eCoda/releases/latest)
   [![License](https://img.shields.io/github/license/erneywhite/eCoda?style=for-the-badge&color=8a2be2)](LICENSE)
+  [![Website](https://img.shields.io/badge/Website-ecoda.erney.monster-c97df6?style=for-the-badge)](https://ecoda.erney.monster)
 </div>
 
 <p align="center"><b>English</b> · <a href="README.ru.md">Русский</a></p>
