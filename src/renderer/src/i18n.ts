@@ -282,6 +282,11 @@ const RU: Strings = {
   'settings.widget.copyFailed': 'Не получилось скопировать ссылку',
   'settings.widget.size': 'Размер источника в OBS: {w} × {h}',
   'settings.widget.howto': 'В OBS: Источники → + → Браузер, вставь ссылку и этот размер.',
+  'settings.widget.group.audio': 'Звук для OBS',
+  'settings.widget.audio.capture':
+    'Чтобы музыка шла в OBS отдельной дорожкой, добавь источник «Захват звука приложения» и выбери в нём eCoda.',
+  'settings.widget.audio.vod':
+    'Чтобы музыки не было в записи VOD, открой у этого источника «Расширенные свойства звука» и сними галочку с дорожки, которую OBS отдаёт в VOD.',
   'settings.account.connected': 'Подключён {browser}',
   'settings.account.hint':
     'eCoda берёт твою сессию YouTube из этого браузера. Если войдёшь там в другой аккаунт, нажми «Обновить список».',
@@ -768,6 +773,11 @@ const EN: Strings = {
   'settings.widget.copyFailed': 'Couldn’t copy the link',
   'settings.widget.size': 'OBS source size: {w} × {h}',
   'settings.widget.howto': 'In OBS: Sources → + → Browser, paste the link and use this size.',
+  'settings.widget.group.audio': 'Audio for OBS',
+  'settings.widget.audio.capture':
+    'To get the music as its own track in OBS, add an "Application Audio Capture" source and pick eCoda in it.',
+  'settings.widget.audio.vod':
+    'To keep the music out of the VOD, open "Advanced Audio Properties" for that source and untick the track OBS sends to the VOD.',
   'settings.account.connected': 'Connected: {browser}',
   'settings.account.hint':
     'eCoda reads your YouTube session from this browser. If you sign in to another account there, press "Refresh list".',

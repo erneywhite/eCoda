@@ -8298,6 +8298,19 @@
                       <p class="settings-hint">{t('settings.widget.howto')}</p>
                     </div>
                   </section>
+                  {#if !isMac}
+                    <!-- OBS 28+ captures one app's audio natively (Windows 10 2004+);
+                         the macOS path differs and is unverified, so Windows only. -->
+                    <h4 class="set-group-label">{t('settings.widget.group.audio')}</h4>
+                    <section class="set-group">
+                      <div class="set-row set-row-col">
+                        <div class="set-row-text">
+                          <p class="settings-hint">{t('settings.widget.audio.capture')}</p>
+                          <p class="settings-hint">{t('settings.widget.audio.vod')}</p>
+                        </div>
+                      </div>
+                    </section>
+                  {/if}
                 {/if}
               {:else if settingsSection === 'account'}
                 {@const av = acctView}
