@@ -28,7 +28,7 @@ export interface WidgetSettings {
   accentColor: string
   accentGradient: boolean
   accentColor2: string
-  plateMode: 'cover' | 'custom'
+  plateMode: 'cover' | 'dark' | 'light' | 'custom'
   plateColor: string
   plateGradient: boolean
   plateColor2: string
@@ -128,7 +128,7 @@ function oneOf<T extends string>(v: unknown, allowed: readonly T[]): T | undefin
 
 const SHOW_MODES = ['always', 'onChange'] as const
 const ACCENTS = ['cover', 'brand', 'custom'] as const
-const PLATE_MODES = ['cover', 'custom'] as const
+const PLATE_MODES = ['cover', 'dark', 'light', 'custom'] as const
 
 // '#rrggbb' (any case) → lower-case; anything else → undefined.
 export function normalizeHex(v: unknown): string | undefined {
@@ -158,7 +158,7 @@ function fieldValue(key: keyof WidgetSettings, v: unknown): unknown {
     case 'holdSec':
       return stepped(v, 5, 30, 1)
     case 'scale':
-      return stepped(v, 80, 150, 5)
+      return stepped(v, 50, 150, 5)
     case 'plate':
       return stepped(v, 0, 100, 5)
     default:

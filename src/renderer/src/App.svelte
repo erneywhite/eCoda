@@ -2420,7 +2420,7 @@
   ]
   const WIDGET_SHOW_MODES: WidgetSettings['showMode'][] = ['always', 'onChange']
   const WIDGET_ACCENTS: WidgetSettings['accent'][] = ['cover', 'brand', 'custom']
-  const WIDGET_PLATE_MODES: WidgetSettings['plateMode'][] = ['cover', 'custom']
+  const WIDGET_PLATE_MODES: WidgetSettings['plateMode'][] = ['cover', 'dark', 'light', 'custom']
   const widgetColorShown = $derived(widgetSettings ? widgetColorRows(widgetSettings) : null)
   const WIDGET_VIEW_LABELS: Record<WidgetView, string> = {
     card: 'settings.widget.view.card',
@@ -8355,7 +8355,7 @@
                 {#snippet widgetScaleCtl()}
                   {@render widgetSlider(
                     'scale',
-                    80,
+                    50,
                     150,
                     5,
                     t('settings.widget.scale.title'),
@@ -8625,11 +8625,7 @@
                   <div class="set-block stream-after">
                   <h4 class="set-group-label">{t('settings.widget.group.colors')}</h4>
                   <section class="set-group">
-                    {@render setRow(t('settings.widget.accent.title'), t('settings.widget.accent.hint'), widgetAccentCtl)}
-                    {#if widgetColorShown?.accentColor}
-                      {@render setRow(t('settings.widget.accentColor.title'), null, widgetAccentColorCtl)}
-                    {/if}
-                    {@render setRow(t('settings.widget.plateMode.title'), null, widgetPlateModeCtl)}
+                    {@render setRow(t('settings.widget.plateMode.title'), t('settings.widget.plateMode.hint'), widgetPlateModeCtl)}
                     {#if widgetColorShown?.plateColor}
                       {@render setRow(t('settings.widget.plateColor.title'), null, widgetPlateColorCtl)}
                     {/if}
@@ -8637,6 +8633,10 @@
                       {@render setRow(t('settings.widget.angle.title'), null, widgetAngleCtl)}
                     {/if}
                     {@render setRow(t('settings.widget.plate.title'), t('settings.widget.plate.hint'), widgetPlateCtl)}
+                    {@render setRow(t('settings.widget.accent.title'), t('settings.widget.accent.hint'), widgetAccentCtl)}
+                    {#if widgetColorShown?.accentColor}
+                      {@render setRow(t('settings.widget.accentColor.title'), null, widgetAccentColorCtl)}
+                    {/if}
                   </section>
                   </div>
                   <div class="set-block stream-after">

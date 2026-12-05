@@ -249,7 +249,11 @@ export function presetSwatch(look: {
   const plate =
     look.plateMode === 'custom'
       ? swatchCss(look.plateColor, look.plateGradient ? look.plateColor2 : null, look.plateAngle)
-      : SWATCH_COVER_PLATE
+      : look.plateMode === 'dark'
+        ? '#16141c'
+        : look.plateMode === 'light'
+          ? '#f5f3f8'
+          : SWATCH_COVER_PLATE
   const accent =
     look.accent === 'custom'
       ? swatchCss(look.accentColor, look.accentGradient ? look.accentColor2 : null, 90)

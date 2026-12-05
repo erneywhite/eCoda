@@ -306,4 +306,13 @@ import {
   assert.equal(ANCHORS.length, 9)
 }
 
+// Ready-made light background turns the text dark; dark keeps it white.
+{
+  const l = plateColors({ plateMode: 'light' })
+  assert.equal(textOnPlate([l.c1, l.c2], 85), 'dark')
+  const d = plateColors({ plateMode: 'dark' })
+  assert.equal(textOnPlate([d.c1, d.c2], 85), 'light')
+  assert.equal(plateColors({ plateMode: 'cover' }), null)
+}
+
 console.log('test-widget-core: ok')

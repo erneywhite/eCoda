@@ -103,7 +103,9 @@ import {
 // Clamping and steps.
 {
   const n = (o) => normalizeWidgetSettings(o)
-  assert.equal(n({ scale: 10 }).scale, 80)
+  assert.equal(n({ scale: 10 }).scale, 50)
+  assert.equal(n({ plateMode: 'light' }).plateMode, 'light')
+  assert.equal(n({ plateMode: 'dark' }).plateMode, 'dark')
   assert.equal(n({ scale: 999 }).scale, 150)
   assert.equal(n({ scale: 103 }).scale, 105)
   assert.equal(n({ scale: 102 }).scale, 100)

@@ -170,10 +170,17 @@ export function barColors(c1, c2, count) {
   return out
 }
 
+// Ready-made solid backgrounds for streams with a plain dark or light look.
+export const PLATE_DARK = '#16141c'
+export const PLATE_LIGHT = '#f5f3f8'
+
 // The backplate colours: { c1, c2, angle } (c2 === c1 for a solid colour),
 // or null when the plate follows the cover.
 export function plateColors(settings) {
-  if (!settings || settings.plateMode !== 'custom') return null
+  if (!settings) return null
+  if (settings.plateMode === 'dark') return { c1: PLATE_DARK, c2: PLATE_DARK, angle: 135 }
+  if (settings.plateMode === 'light') return { c1: PLATE_LIGHT, c2: PLATE_LIGHT, angle: 135 }
+  if (settings.plateMode !== 'custom') return null
   const c1 = hexOr(settings.plateColor, DEFAULT_SETTINGS.plateColor)
   const c2 = settings.plateGradient ? hexOr(settings.plateColor2, c1) : c1
   const a = Number(settings.plateAngle)
