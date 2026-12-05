@@ -184,11 +184,42 @@ export const WIDGET_PRESET_NAME_MAX = 40
 
 type LookLike = Partial<Record<(typeof WIDGET_LOOK_KEYS)[number], unknown>>
 
-// The current settings look exactly like this preset (every look field
-// equal; colours compared case-insensitively).
+// Look fields the widget actually uses for this look. Colour fields that
+// the current mode ignores (custom accent / plate colours while the cover
+// or brand colour is used, the second colour and the angle with the
+// gradient off) are left out, mirroring accentColors()/plateColors() in
+// src/main/widget/widget-core.js.
+function lookKeysInUse(l: LookLike): (typeof WIDGET_LOOK_KEYS)[number][] {
+  const accentCustom = l.accent === 'custom'
+  const plateCustom = l.plateMode === 'custom'
+  return WIDGET_LOOK_KEYS.filter((k) => {
+    switch (k) {
+      case 'accentColor':
+      case 'accentGradient':
+        return accentCustom
+      case 'accentColor2':
+        return accentCustom && l.accentGradient === true
+      case 'plateColor':
+      case 'plateGradient':
+        return plateCustom
+      case 'plateColor2':
+      case 'plateAngle':
+        return plateCustom && l.plateGradient === true
+      default:
+        return true
+    }
+  })
+}
+
+// The current settings look exactly like this preset: every field the
+// widget uses is equal (colours compared case-insensitively). The preset
+// still stores the full look, so applying it restores the hidden values.
 export function lookEquals(a: LookLike | null | undefined, b: LookLike | null | undefined): boolean {
   if (!a || !b) return false
-  for (const k of WIDGET_LOOK_KEYS) {
+  const keys = lookKeysInUse(a)
+  const keysB = lookKeysInUse(b)
+  if (keys.length !== keysB.length || keys.some((k, i) => k !== keysB[i])) return false
+  for (const k of keys) {
     const x = a[k]
     const y = b[k]
     if (typeof x === 'string' && typeof y === 'string' ? x.toLowerCase() !== y.toLowerCase() : x !== y) return false

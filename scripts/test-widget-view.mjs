@@ -255,6 +255,20 @@ assert.equal(widgetCover(''), '')
   assert.equal(lookEquals({ ...settings, plateGradient: true }, look), false)
   assert.equal(lookEquals(null, look), false)
   assert.equal(lookEquals(settings, undefined), false)
+  // Fields the current mode ignores don't count.
+  const coverLook = { ...look, accent: 'cover', plateMode: 'cover' }
+  assert.equal(lookEquals({ ...coverLook, plateColor: '#ff0000', plateGradient: true, plateAngle: 45 }, coverLook), true)
+  assert.equal(lookEquals({ ...coverLook, accentColor: '#ff0000', accentGradient: false }, coverLook), true)
+  assert.equal(lookEquals({ ...coverLook, plateMode: 'custom' }, coverLook), false)
+  assert.equal(lookEquals({ ...coverLook, accent: 'brand' }, coverLook), false)
+  // Second colour / angle matter only with the gradient on.
+  assert.equal(lookEquals({ ...settings, plateColor2: '#123456', plateAngle: 180 }, look), true)
+  assert.equal(lookEquals({ ...settings, accentGradient: false, accentColor2: '#abcdef' }, { ...look, accentGradient: false }), true)
+  assert.equal(lookEquals({ ...settings, accentColor2: '#abcdef' }, look), false)
+  const plateGrad = { ...look, plateGradient: true }
+  assert.equal(lookEquals({ ...plateGrad, plateAngle: 180 }, plateGrad), false)
+  assert.equal(lookEquals({ ...plateGrad, plateColor2: '#123456' }, plateGrad), false)
+  assert.equal(lookEquals({ ...settings, accentColor: '#999999' }, look), false)
 
   // Swatch: custom colours/gradients, brand, "from the cover".
   assert.deepEqual(presetSwatch(look), {

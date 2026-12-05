@@ -78,6 +78,7 @@
     SPECTRUM_INTERVAL_MS,
     WIDGET_HEARTBEAT_MS,
     WIDGET_PRESET_CAP,
+    WIDGET_PRESET_NAME_MAX,
     WIDGET_SLIDER_THROTTLE_MS,
     WIDGET_VIEWS,
     cleanPresetName,
@@ -2258,8 +2259,12 @@
     for (const th of Object.values(widgetColors)) th.cancel()
   }
 
-  async function presetCall(call: () => Promise<WidgetPreset[]>): Promise<boolean> {
-    presetBusy = true
+  // `lock` disables the preset buttons while the call runs. A rename
+  // committed on blur doesn't lock: the blur fires on mousedown of the next
+  // control, and disabling it then would swallow that click. Main
+  // serializes preset writes, so nothing overlaps there.
+  async function presetCall(call: () => Promise<WidgetPreset[]>, lock = true): Promise<boolean> {
+    if (lock) presetBusy = true
     try {
       widgetPresets = await call()
       return true
@@ -2268,7 +2273,7 @@
       showToast(t('settings.saveFailed'))
       return false
     } finally {
-      presetBusy = false
+      if (lock) presetBusy = false
     }
   }
 
@@ -2334,8 +2339,17 @@
     }
     presetEdit = null
     const p = widgetPresets.find((x) => x.id === e.target)
-    if (p && name && name !== p.name) await presetCall(() => window.api.widget.renamePreset(p.id, name))
+    if (p && name && name !== p.name) await presetCall(() => window.api.widget.renamePreset(p.id, name), false)
     if (fromKeyboard) void focusPresetControl(`rename-${e.target}`)
+  }
+  // Cap the field at WIDGET_PRESET_NAME_MAX code points, as main does.
+  // maxlength counts UTF-16 units and would cut emoji names in half.
+  function clampPresetName(e: Event): void {
+    const el = e.currentTarget as HTMLInputElement
+    const chars = Array.from(el.value)
+    if (chars.length <= WIDGET_PRESET_NAME_MAX) return
+    el.value = chars.slice(0, WIDGET_PRESET_NAME_MAX).join('')
+    if (presetEdit) presetEdit.value = el.value
   }
   function onPresetNameKey(e: KeyboardEvent): void {
     if (e.key === 'Enter') {
@@ -8598,10 +8612,10 @@
                                 <input
                                   class="widget-url preset-name-input"
                                   aria-label={t('settings.widget.presets.nameLabel')}
-                                  maxlength="40"
                                   bind:value={presetEdit.value}
                                   use:focusSelect
                                   onkeydown={onPresetNameKey}
+                                  oninput={clampPresetName}
                                   onblur={() => void commitPresetEdit(false)}
                                 />
                               {:else}
@@ -8667,10 +8681,10 @@
                           <input
                             class="widget-url preset-name-input"
                             aria-label={t('settings.widget.presets.nameLabel')}
-                            maxlength="40"
                             bind:value={presetEdit.value}
                             use:focusSelect
                             onkeydown={onPresetNameKey}
+                            oninput={clampPresetName}
                           />
                           <button
                             class="settings-btn small"
