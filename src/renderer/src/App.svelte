@@ -1679,22 +1679,25 @@
     })
   })
 
-  // The widget visualizer switched on (or loaded on) while the graph does not
-  // exist yet: same sequence as toggleEqualizer(true) without the gains.
-  // With no graph the crossorigin attribute was off, so a loaded track came
-  // without CORS and is reloaded; with a graph it was already on. With the
-  // EQ on, toggleEqualizer / the mount effect have built it already.
+  // The widget visualizer switched on (or loaded on): build the graph if it
+  // does not exist and route the mounted elements into it. ensureAudioGraph
+  // is idempotent, and it is called even when the graph exists: elements
+  // mounted while nothing needed the graph (EQ turned off earlier, then a
+  // disconnect and a new play) are not in it yet, and the analyser would
+  // get no input. Only a freshly built graph needs the reload: without a
+  // graph the crossorigin attribute was off, so a loaded track came without
+  // CORS; with a graph it was already on.
   $effect(() => {
     if (!widgetViz) return
     untrack(() => {
-      if (audioGraphReady || eqEnabled) return
+      const hadGraph = audioGraphReady
       void (async () => {
         await tick()
-        if (!widgetViz || audioGraphReady) return
+        if (!widgetViz) return
         ensureAudioGraph()
         if (!audioGraphReady) return
         resumeAudioCtxIfNeeded()
-        reloadActiveForEq()
+        if (!hadGraph) reloadActiveForEq()
       })()
     })
   })
@@ -1865,16 +1868,20 @@
       applyEqGains()
       return
     }
-    // Turning ON. The crossorigin attribute just flipped to 'anonymous'
-    // (reactive). If a track is already loaded it was fetched WITHOUT
-    // the CORS request, so its MediaElementSource would be tainted →
+    // Turning ON. With no graph yet the crossorigin attribute just flipped
+    // to 'anonymous' (reactive). If a track is already loaded it was fetched
+    // WITHOUT the CORS request, so its MediaElementSource would be tainted →
     // silent. Wait a tick for the attribute to hit the DOM, reload the
     // active element so it re-fetches with CORS, then build the graph.
+    // If the graph already exists (EQ was on earlier, or the widget
+    // visualizer built it), CORS stayed on and the track is already
+    // CORS-loaded: only the gains change, a reload would just cut the sound.
+    const hadGraph = audioGraphReady
     void (async () => {
       await tick()
       ensureAudioGraph()
       resumeAudioCtxIfNeeded()
-      reloadActiveForEq()
+      if (!hadGraph) reloadActiveForEq()
       applyEqGains()
     })()
   }
@@ -2137,7 +2144,16 @@
       widgetSettings = { ...saved, [field]: local === v ? saved[field] : local }
     } catch (err) {
       console.warn('[widget] save failed', err)
-      if (token === widgetSaveToken) showToast(t('settings.saveFailed'))
+      if (token !== widgetSaveToken) return
+      showToast(t('settings.saveFailed'))
+      // Show what main really stored, not the optimistic value (the size
+      // hint for the OBS source follows the scale).
+      try {
+        const stored = await window.api.widget.getSettings()
+        if (token === widgetSaveToken) widgetSettings = stored
+      } catch {
+        // keep the current view; the next save or reload will correct it
+      }
     }
   }
   function onWidgetSlider(field: WidgetSliderField, v: number, final: boolean): void {
