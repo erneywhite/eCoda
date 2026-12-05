@@ -44,7 +44,21 @@ const batches = new BatchRegistry()
 // Downloads in flight by video id: a second request for the same track (a
 // row click while a playlist download reaches it) joins the first instead
 // of starting a second yt-dlp on the same files.
-const inflightDownloads = new Map<string, Promise<DownloadedTrack>>()
+interface InflightDownload {
+  run: Promise<DownloadedTrack>
+  // The bulk batch that started it (its cancel kills the process). Cleared
+  // when the process must outlive that batch's cancel.
+  owner?: DownloadBatch
+  // Single-track (row) requests that joined it: a bulk cancel leaves the
+  // process running for them.
+  rowWaiters: number
+  // Ended by a cancel: 'bulk' (the owner batch was cancelled; a later
+  // request for the track starts it again) or 'all' (quitting for an
+  // update; nothing restarts it). Also stops a download that has not
+  // spawned yt-dlp yet.
+  stopped: false | 'bulk' | 'all'
+}
+const inflightDownloads = new Map<string, InflightDownload>()
 
 function killProcess(id: string, why: string): void {
   const proc = runningProcesses.get(id)
@@ -81,14 +95,28 @@ export function cancelDownload(videoId: string): boolean {
 export function cancelBulkDownloads(): void {
   const running = batches.size
   const ids = batches.cancelAll()
-  for (const id of ids) killProcess(id, 'bulk cancel')
-  if (running > 0) console.log(`[downloads] bulk cancel: ${running} batch(es), ${ids.length} process(es) killed`)
+  let killed = 0
+  for (const id of ids) {
+    const entry = inflightDownloads.get(id)
+    if (entry && entry.rowWaiters > 0) {
+      // A row download of the same track joined this one: it keeps going
+      // for the row, no longer tied to the cancelled batch.
+      entry.owner = undefined
+      continue
+    }
+    if (entry) entry.stopped = 'bulk'
+    killProcess(id, 'bulk cancel')
+    killed++
+  }
+  if (running > 0) console.log(`[downloads] bulk cancel: ${running} batch(es), ${killed} process(es) killed`)
 }
 
 // Everything, single downloads included: the app is about to install an
 // update and quit.
 export function cancelAllDownloads(): void {
   batches.cancelAll()
+  // Nothing restarts a download killed here (see downloadOne).
+  for (const entry of inflightDownloads.values()) entry.stopped = 'all'
   for (const id of [...runningProcesses.keys()]) killProcess(id, 'cancelAll')
   runningProcesses.clear()
 }
@@ -564,6 +592,7 @@ export function verifyCache(): CacheVerifyResult {
   // day whose track is not downloading right now are removed.
   const onDisk = new Set<string>()
   const fileByIdOnDisk = new Map<string, string>()
+  const namesById = new Map<string, string[]>()
   const now = Date.now()
   try {
     for (const name of readdirSync(cacheDir)) {
@@ -582,12 +611,21 @@ export function verifyCache(): CacheVerifyResult {
         continue
       }
       const parsed = parseAudioFileName(name)
-      if (!parsed || onDisk.has(parsed.id)) continue
+      if (!parsed) continue
       onDisk.add(parsed.id)
-      fileByIdOnDisk.set(parsed.id, findCachedFile(cacheDir, parsed.id) ?? name)
+      const names = namesById.get(parsed.id)
+      if (names) names.push(name)
+      else namesById.set(parsed.id, [name])
     }
   } catch (err) {
     console.warn('[downloads] verifyCache: readdir failed:', err)
+  }
+  // One directory read for the whole check (a readdir per track made it
+  // quadratic and blocked main on a big library). The newest file wins
+  // when a track has several, same as findCachedFile.
+  const newest = (a: string, b: string): number => mtimeOf(join(cacheDir, b)) - mtimeOf(join(cacheDir, a))
+  for (const [id, names] of namesById) {
+    fileByIdOnDisk.set(id, finishedAudioFile(names, id, newest) ?? names[0])
   }
 
   // Drop manifest entries whose file is missing on disk; point entries at
@@ -744,22 +782,55 @@ export function downloadOne(
   } catch (err) {
     return Promise.reject(err)
   }
+  // A batch cancelled while it waited (below) starts nothing new: its
+  // cancel has already run and would not kill the process.
+  if (owner?.cancelled) return Promise.reject(cancelledError())
   const id = info.videoId
   const running = inflightDownloads.get(id)
-  if (running) return running
+  if (running) {
+    // Dying from a bulk cancel (a playlist download restarted right after
+    // ✕ reaches the killed track first): wait for it to end, then start
+    // the track again instead of reporting someone else's cancel.
+    if (running.stopped === 'bulk' && !owner?.cancelled) {
+      return running.run.then(
+        () => downloadOne(info, browser, onProgress, owner),
+        () => downloadOne(info, browser, onProgress, owner)
+      )
+    }
+    if (owner) {
+      // A batch that only joined: if a bulk cancel of the batch that
+      // started it kills it, and this batch is still going, start again.
+      return running.run.catch((err: unknown) => {
+        if (running.stopped === 'bulk' && !owner.cancelled) return downloadOne(info, browser, onProgress, owner)
+        throw err
+      })
+    }
+    running.rowWaiters++
+    return running.run.finally(() => {
+      running.rowWaiters--
+    })
+  }
   if (owner) owner.current = id
-  const run = doDownloadOne(info, browser, onProgress).finally(() => {
-    if (inflightDownloads.get(id) === run) inflightDownloads.delete(id)
+  // `run` is filled in right below, before anything can read the entry.
+  const entry = { owner, rowWaiters: 0, stopped: false } as InflightDownload
+  const run = doDownloadOne(info, browser, onProgress, () => entry.stopped !== false).finally(() => {
+    if (inflightDownloads.get(id) === entry) inflightDownloads.delete(id)
     if (owner && owner.current === id) owner.current = null
   })
-  inflightDownloads.set(id, run)
+  entry.run = run
+  inflightDownloads.set(id, entry)
   return run
+}
+
+function cancelledError(): Error {
+  return Object.assign(new Error('cancelled'), { cancelled: true, stderr: '', stdout: '' })
 }
 
 async function doDownloadOne(
   info: TrackInfo,
   browser: string,
-  onProgress?: (percent: number) => void
+  onProgress: ((percent: number) => void) | undefined,
+  isStopped: () => boolean
 ): Promise<DownloadedTrack> {
   const cacheDir = getCacheDir()
   // Already downloaded? short-circuit — we don't re-download to a higher
@@ -773,6 +844,9 @@ async function doDownloadOne(
   const quality = await getAudioQuality()
   const formatSelector = formatSelectorFor(quality)
   const outTemplate = join(cacheDir, `${info.videoId}.%(ext)s`)
+  // Cancelled while the quality setting was read: there is no process to
+  // kill yet, so don't start one.
+  if (isStopped()) throw cancelledError()
   try {
     await runYtdlp(
       [

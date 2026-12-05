@@ -142,3 +142,20 @@ export async function writeConfigFile(path: string, data: string, backupFirst: b
   }
   await rename(tmp, path)
 }
+
+// config.json was unreadable at load and is readable again: the file keeps
+// what it holds, and only the keys changed in memory meanwhile (`touched`)
+// are laid over it; a touched key missing from memory was deleted there and
+// is deleted from the result too.
+export function mergeRecoveredConfig(
+  file: Record<string, unknown>,
+  memory: Record<string, unknown>,
+  touched: Iterable<string>
+): Record<string, unknown> {
+  const merged = { ...file }
+  for (const k of touched) {
+    if (Object.prototype.hasOwnProperty.call(memory, k)) merged[k] = memory[k]
+    else delete merged[k]
+  }
+  return merged
+}

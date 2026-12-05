@@ -3,7 +3,7 @@ import { MUSIC_PARTITION, ensureMusicSessionCookies } from './library-session'
 import { isYouTubeAuthDomain } from './cookie-file'
 import { getLocale } from './auth'
 import { CodedError, codeFromUnknown } from './errors'
-import { classifyInnertubeResponse } from './innertube-response'
+import { classifyInnertubeResponse, loggedInFlag } from './innertube-response'
 import { noteAuthSuccess, withAuthRetry } from './session-refresh'
 import { getActiveAuthUser, normalizeAuthUser, storeActiveAuthUser } from './auth-user'
 import { buildPlaybackPingUrl } from './history-logic'
@@ -389,7 +389,10 @@ export async function innertubeFetch(
     pin ? { retryInPlace: false } : {}
   )
   // A logged-in answer proves the session works (clears a stale "expired").
-  if (requireAuth) noteAuthSuccess()
+  // Only one that says so: a response without the logged_in flag (some
+  // non-browse endpoints) passed the check without proving anything, and
+  // clearing "expired" on it made the banner flap and reloaded the views.
+  if (requireAuth && loggedInFlag(result) === '1') noteAuthSuccess()
   return result
 }
 

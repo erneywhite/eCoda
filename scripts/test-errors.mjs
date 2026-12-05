@@ -140,6 +140,32 @@ for (const e of [
 ]) {
   assert.equal(codeFromUnknown(new Error(e)), 'network', e)
 }
+// Electron's loadURL rejection carries the code + negative errno too.
+assert.equal(
+  codeFromUnknown(Object.assign(new Error('load failed'), { code: 'ERR_FAILED', errno: -2 })),
+  'network'
+)
+// Node's own ERR_ codes are code bugs, not network trouble.
+let nodeErr
+try {
+  new URL('x')
+} catch (e) {
+  nodeErr = e
+}
+assert.equal(nodeErr.code, 'ERR_INVALID_URL')
+assert.equal(codeFromUnknown(nodeErr), 'unknown')
+try {
+  Buffer.from(5)
+} catch (e) {
+  nodeErr = e
+}
+assert.equal(nodeErr.code, 'ERR_INVALID_ARG_TYPE')
+assert.equal(codeFromUnknown(nodeErr), 'unknown')
+assert.equal(
+  codeFromUnknown(Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' })),
+  'unknown'
+)
+assert.equal(codeFromUnknown(new Error('bad ERR_STREAM_DESTROYED here')), 'unknown')
 // Our own tag is not a Chromium code.
 assert.equal(codeFromUnknown(new Error('ECODA_ERR_SOMETHING happened')), 'unknown')
 assert.equal(codeFromUnknown(new Error('XERR_FOO')), 'unknown')

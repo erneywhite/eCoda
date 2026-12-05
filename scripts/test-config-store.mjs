@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { backupPath, corruptPath, loadConfigFile, writeConfigFile } from '../src/main/config-store.ts'
+import { backupPath, corruptPath, loadConfigFile, mergeRecoveredConfig, writeConfigFile } from '../src/main/config-store.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'ecoda-config-'))
 const path = join(dir, 'config.json')
@@ -75,6 +75,17 @@ try {
   assert.ok(readdirSync(dir).every((f) => !f.startsWith('locked.corrupt')))
 } finally {
   rmSync(dir, { recursive: true, force: true })
+}
+
+// Recovery after an unreadable load: untouched keys come from the file,
+// touched ones from memory, a key deleted in memory is deleted.
+{
+  const file = { browser: 'firefox', pinnedPlaylists: [1, 2, 3], volume: 0.5, lang: 'ru' }
+  const memory = { volume: 0.8, windowState: { w: 1 } }
+  const merged = mergeRecoveredConfig(file, memory, ['volume', 'windowState', 'browser'])
+  assert.deepEqual(merged, { pinnedPlaylists: [1, 2, 3], volume: 0.8, lang: 'ru', windowState: { w: 1 } })
+  // Nothing touched: the file as is.
+  assert.deepEqual(mergeRecoveredConfig(file, memory, []), file)
 }
 
 console.log('test-config-store: all passed')

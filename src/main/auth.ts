@@ -13,7 +13,7 @@ import {
   type DefaultTab
 } from './settings-logic'
 import { addAnnounced } from './update-logic'
-import { loadConfigFile, writeConfigFile } from './config-store'
+import { loadConfigFile, mergeRecoveredConfig, writeConfigFile } from './config-store'
 
 // `kind` decides how the browser is handed to yt-dlp:
 //  - 'native'       — yt-dlp knows this browser; pass the id directly
@@ -570,38 +570,104 @@ let configWriteChain: Promise<void> = Promise.resolve()
 let configWritable = true
 // config.json on disk is a good config: copy it to .bak before replacing.
 let configDiskGood = false
+// While config.json is unreadable (configWritable false): the keys set or
+// deleted in memory since the load, and a shallow copy of the memory state
+// at the last write to compare the next one with (setters mutate the cached
+// object in place, so comparing with cachedConfig itself would see nothing).
+const unwritableTouched = new Set<string>()
+let unwritableSeen: Record<string, unknown> = {}
+// Throttles the re-read readConfig tries while the file is unreadable.
+const CONFIG_REREAD_MS = 2000
+let lastConfigReread = 0
+let configRecovery: Promise<boolean> | null = null
+// Keys the last recovery merged from memory (to save them once).
+let recoveredChangedKeys = 0
 
 async function readConfig(): Promise<Config> {
-  if (cachedConfig) return cachedConfig
+  if (cachedConfig) {
+    // The file was locked at load: read it again (at most every 2 s), so
+    // setters build on what it holds rather than on an empty config.
+    if (!configWritable && Date.now() - lastConfigReread >= CONFIG_REREAD_MS) {
+      lastConfigReread = Date.now()
+      if ((await recoverUnwritableConfig(configPath(), 0)) && recoveredChangedKeys > 0) {
+        // Save what was changed in memory meanwhile, merged into the file.
+        recoveredChangedKeys = 0
+        void writeConfig(cachedConfig).catch((err) => console.warn('[config] save after recovery failed:', err))
+      }
+    }
+    return cachedConfig
+  }
   if (!configLoad) {
     configLoad = loadConfigFile(configPath()).then((r) => {
       configWritable = r.writable
       configDiskGood = r.diskGood
       if (!cachedConfig) cachedConfig = r.config as Config
+      if (!configWritable) {
+        lastConfigReread = Date.now()
+        unwritableSeen = { ...cachedConfig }
+      }
       return cachedConfig
     })
   }
   return configLoad
 }
 
-// The file was unreadable at load: try again before the first write. On
-// success the changes made in memory meanwhile are laid over what the file
-// holds. Returns the config to write, or null to keep holding back.
-async function recoverUnwritableConfig(target: string): Promise<Config | null> {
-  const r = await loadConfigFile(target, { retries: 1 })
-  if (!r.writable) return null
-  configWritable = true
-  configDiskGood = r.diskGood
-  const merged = { ...(r.config as Config), ...(cachedConfig ?? {}) }
-  cachedConfig = merged
-  console.warn(`[config] config.json readable again (${r.source}): saving`)
-  return merged
+// Notes which top-level keys a write changes while the file is unreadable.
+function trackUnwritableChange(config: Config): void {
+  const next = config as Record<string, unknown>
+  for (const k of new Set([...Object.keys(unwritableSeen), ...Object.keys(next)])) {
+    if (!(k in next) || !(k in unwritableSeen) || next[k] !== unwritableSeen[k]) unwritableTouched.add(k)
+  }
+  unwritableSeen = { ...next }
+}
+
+// The file was unreadable at load: try again (from readConfig, throttled,
+// and before every write). On success the changes made in memory meanwhile
+// are merged into what the file holds. Single-flight. Returns true once the
+// config is writable again.
+function recoverUnwritableConfig(target: string, retries = 1): Promise<boolean> {
+  if (configWritable) return Promise.resolve(true)
+  if (!configRecovery) {
+    configRecovery = (async () => {
+      // A file still locked was already reported at load: don't log it
+      // again on every retry.
+      const r = await loadConfigFile(target, {
+        retries,
+        log: (m) => {
+          if (!m.includes('unreadable')) console.warn(m)
+        }
+      })
+      if (!r.writable || configWritable) return configWritable
+      // Pick up changes made while the file was being read.
+      if (cachedConfig) trackUnwritableChange(cachedConfig)
+      configWritable = true
+      configDiskGood = r.diskGood
+      const memory = (cachedConfig ?? {}) as Record<string, unknown>
+      const merged = mergeRecoveredConfig(r.config, memory, unwritableTouched)
+      // In place: a setter holding the cached object from readConfig sees
+      // the file's keys too instead of writing the empty-based copy back.
+      for (const k of Object.keys(memory)) if (!(k in merged)) delete memory[k]
+      Object.assign(memory, merged)
+      cachedConfig = memory as Config
+      recoveredChangedKeys = unwritableTouched.size
+      console.warn(
+        `[config] config.json readable again (${r.source}): ${unwritableTouched.size} changed key(s) merged`
+      )
+      unwritableTouched.clear()
+      unwritableSeen = {}
+      return true
+    })().finally(() => {
+      configRecovery = null
+    })
+  }
+  return configRecovery
 }
 
 async function writeConfig(config: Config): Promise<void> {
   // Update the in-memory source of truth synchronously, BEFORE any await, so
   // a read-modify-write setter whose readConfig() resolves right after this
   // sees the new value rather than clobbering it with a stale snapshot.
+  if (!configWritable) trackUnwritableChange(config)
   cachedConfig = config
   const target = configPath()
   const run = configWriteChain.then(async () => {

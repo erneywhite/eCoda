@@ -191,19 +191,48 @@ function errorText(err: unknown): string {
   return String(err)
 }
 
-// Any Chromium net error code ("net::ERR_CONNECTION_RESET", "ERR_CERT_…",
+// Any Chromium net error ("net::ERR_CONNECTION_RESET", "ERR_CERT_…",
 // "ERR_SSL_…", "ERR_EMPTY_RESPONSE", "ERR_ABORTED", …), as BrowserWindow
 // loadURL and the network stack report them. None of them says anything
-// about the request itself: the page or the connection failed to load. The
-// lookbehind keeps our own "ECODA_ERR:" tag from matching.
-const CHROMIUM_NET_ERROR_RE = /(?<![A-Za-z0-9_])(?:net::)?ERR_[A-Z][A-Z0-9_]*/
+// about the request itself: the page or the connection failed to load.
+//
+// Node uses the same ERR_ prefix for its own codes (ERR_INVALID_URL,
+// ERR_INVALID_ARG_TYPE, ERR_STREAM_PREMATURE_CLOSE, …), and those are code
+// bugs, not network trouble. So only the Chromium shapes count: the "net::"
+// prefix, or Electron's load error message "ERR_X (-N) loading 'url'" with
+// its negative net error number (also carried as `errno`). An ERR_ code
+// property alone is never enough. The lookbehind keeps our own "ECODA_ERR:"
+// tag from matching.
+const CHROMIUM_NET_MESSAGE_RE =
+  /(?<![A-Za-z0-9_])(?:net::ERR_[A-Z][A-Z0-9_]*|ERR_[A-Z][A-Z0-9_]* \(-\d+\))/
+
+function isChromiumNetError(err: unknown): boolean {
+  if (err == null) return false
+  if (typeof err === 'string') return CHROMIUM_NET_MESSAGE_RE.test(err)
+  if (typeof err !== 'object') return false
+  const e = err as { message?: unknown; code?: unknown; errno?: unknown; cause?: unknown }
+  if (typeof e.message === 'string' && CHROMIUM_NET_MESSAGE_RE.test(e.message)) return true
+  // Electron's loadURL rejection: code 'ERR_X' plus a negative net errno.
+  if (
+    typeof e.code === 'string' &&
+    /^ERR_[A-Z][A-Z0-9_]*$/.test(e.code) &&
+    typeof e.errno === 'number' &&
+    e.errno < 0
+  )
+    return true
+  if (e.cause && typeof e.cause === 'object') {
+    const c = e.cause as { message?: unknown }
+    if (typeof c.message === 'string' && CHROMIUM_NET_MESSAGE_RE.test(c.message)) return true
+  }
+  return false
+}
 
 // For youtubei.js / fetch / Electron load errors that carry no code of ours.
 export function codeFromUnknown(err: unknown): ErrorCode {
   if (isCoded(err)) return err.code
   const text = errorText(err)
   if (NETWORK_MARKERS.some((m) => text.includes(m))) return 'network'
-  return CHROMIUM_NET_ERROR_RE.test(text) ? 'network' : 'unknown'
+  return isChromiumNetError(err) ? 'network' : 'unknown'
 }
 
 // Passes a coded error through unchanged; wraps anything else.
