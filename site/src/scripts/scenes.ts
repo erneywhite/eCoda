@@ -72,10 +72,8 @@ export function initScenes(data: SceneData) {
   window.addEventListener('scroll', onScroll, { passive: true });
   onScroll();
 
-  // ── Разделы: рельса справа и шторка в шапке ─────────────────────────
+  // ── Разделы: шторка в шапке (узко) ──────────────────────────────────
   // Переходы по якорям плавные сами: их перехватывает Lenis (anchors).
-  const rail = $('[data-rail]');
-  const railLinks = $$<HTMLAnchorElement>('[data-rail-link]');
   const secBtn = $<HTMLButtonElement>('[data-sec-btn]');
   const secSheet = $('[data-sec-sheet]');
   const secLinks = $$<HTMLAnchorElement>('[data-sec-link]');
@@ -97,25 +95,22 @@ export function initScenes(data: SceneData) {
       secBtn.focus();
     }
   });
-  const markSection = (id: string | null) => {
-    railLinks.forEach((a) => a.classList.toggle('on', a.dataset.railLink === id));
-    secLinks.forEach((a) => a.classList.toggle('on', a.dataset.secLink === id));
+  const sectionEls = secLinks.map((a) => document.getElementById(a.dataset.secLink!)!);
+  // Текущий раздел: последний, чей верх выше 40 % экрана; в самом низу — последний.
+  const activeSection = () => {
+    let active = -1;
+    sectionEls.forEach((el, i) => {
+      if (el.getBoundingClientRect().top <= window.innerHeight * 0.4) active = i;
+    });
+    const max = document.documentElement.scrollHeight - window.innerHeight;
+    if (max > 0 && window.scrollY >= max - 2) active = sectionEls.length - 1;
+    return active;
   };
-  // Создаются после закрепления сцены обложек: иначе границы разделов ниже неё сбиты.
-  function sectionTriggers() {
-    const list = railLinks.map((a) => a.dataset.railLink!);
-    const triggers = list.map((id) =>
-      ScrollTrigger.create({
-        trigger: `#${id}`,
-        start: 'top 50%',
-        end: 'bottom 50%',
-        onToggle: (s) => s.isActive && markSection(id),
-      }),
-    );
-    // Над первым разделом (герой) ни одна засечка не подсвечена.
-    triggers.push(ScrollTrigger.create({ trigger: `#${list[0]}`, start: 'top 50%', onLeaveBack: () => markSection(null) }));
-    return () => triggers.forEach((t) => t.kill());
-  }
+  const markSheet = () => {
+    const i = activeSection();
+    secLinks.forEach((a, k) => a.classList.toggle('on', k === i));
+  };
+  window.addEventListener('scroll', markSheet, { passive: true });
 
   // ── Плавная прокрутка ───────────────────────────────────────────────
   // Lenis сглаживает колесо, прокрутка остаётся родной (sticky и якоря работают).
@@ -127,6 +122,97 @@ export function initScenes(data: SceneData) {
     gsap.ticker.lagSmoothing(0);
   }
   const scrollTo = (y: number) => (lenis ? lenis.scrollTo(y, { duration: 1 }) : window.scrollTo({ top: y }));
+
+  // ── Рельса (как у Clipwire): полоса прогресса прокрутки с рисками разделов ──
+  function initRail() {
+    if (!window.matchMedia('(min-width: 1024px) and (pointer: fine)').matches) return;
+    const railEl = $('[data-rail]');
+    document.documentElement.classList.add('has-rail');
+    const fill = $('[data-rail-fill]');
+    const ticks = $$<HTMLButtonElement>('[data-rail-tick]');
+    const targets = ticks.map((b) => document.getElementById(b.dataset.target!)!);
+    const HEADER = 84;
+    const maxScroll = () => Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    const topOf = (i: number) => Math.min(maxScroll(), targets[i].getBoundingClientRect().top + window.scrollY - HEADER);
+    const update = () => {
+      const p = Math.min(1, Math.max(0, window.scrollY / maxScroll()));
+      fill.style.transform = `scaleY(${p})`;
+      const active = activeSection();
+      ticks.forEach((b, i) => {
+        b.classList.toggle('on', i === active);
+        if (i === active) b.setAttribute('aria-current', 'true');
+        else b.removeAttribute('aria-current');
+      });
+    };
+    const layout = () => {
+      const m = maxScroll();
+      ticks.forEach((b, i) => (b.style.top = `${(Math.max(0, topOf(i)) / m) * 100}%`));
+      update();
+    };
+    const go = (y: number) => {
+      if (lenis) lenis.scrollTo(y, { duration: 1.1, easing: (t: number) => 1 - Math.pow(1 - t, 4) });
+      else window.scrollTo({ top: y });
+    };
+    ticks.forEach((b, i) => b.addEventListener('click', () => go(topOf(i))));
+
+    // Клик по полосе едет плавно (рядом с риской — к её разделу), перетаскивание
+    // двигает страницу сразу, как обычный ползунок.
+    const SNAP = 14;
+    let down: { y: number } | null = null;
+    let dragging = false;
+    const ratio = (clientY: number) => {
+      const r = railEl.getBoundingClientRect();
+      return Math.min(1, Math.max(0, (clientY - r.top) / r.height));
+    };
+    const nearestTick = (clientY: number) => {
+      let best = -1;
+      let dist = SNAP;
+      ticks.forEach((t, i) => {
+        const r = t.getBoundingClientRect();
+        const d = Math.abs(r.top + r.height / 2 - clientY);
+        if (d <= dist) {
+          dist = d;
+          best = i;
+        }
+      });
+      return best;
+    };
+    railEl.addEventListener('pointerdown', (e) => {
+      if ((e.target as Element).closest('[data-rail-tick]')) return;
+      down = { y: e.clientY };
+      try {
+        railEl.setPointerCapture(e.pointerId);
+      } catch {
+        /* без захвата перетаскивание просто кончится на краю полосы */
+      }
+    });
+    railEl.addEventListener('pointermove', (e) => {
+      if (!down) return;
+      if (!dragging && Math.abs(e.clientY - down.y) < 4) return;
+      dragging = true;
+      const y = ratio(e.clientY) * maxScroll();
+      if (lenis) lenis.scrollTo(y, { immediate: true });
+      else window.scrollTo(0, y);
+    });
+    railEl.addEventListener('pointerup', (e) => {
+      if (down && !dragging) {
+        const i = nearestTick(e.clientY);
+        go(i >= 0 ? topOf(i) : ratio(e.clientY) * maxScroll());
+      }
+      down = null;
+      dragging = false;
+    });
+    railEl.addEventListener('pointercancel', () => {
+      down = null;
+      dragging = false;
+    });
+    window.addEventListener('scroll', update, { passive: true });
+    // Сцена обложек закреплена и удлиняет страницу: риски пересчитываются после refresh.
+    ScrollTrigger.addEventListener('refresh', layout);
+    window.addEventListener('resize', layout);
+    layout();
+  }
+  initRail();
 
   // Логотип ведёт на эту же страницу: вместо перезагрузки плавно едем наверх.
   $<HTMLAnchorElement>('.logo').addEventListener('click', (e) => {
@@ -686,7 +772,6 @@ export function initScenes(data: SceneData) {
     }
     const cleanups = [colourScene(wide && motion, motion), musicScene(motion), soundScene(motion), miniScene(motion), streamScene(motion), steadyScene(motion)];
     paletteTriggers();
-    cleanups.push(sectionTriggers());
     return () => cleanups.forEach((c) => c && c());
   });
 

@@ -342,82 +342,124 @@ h2 {
 .sec-sheet a.on {
   color: var(--accent);
 }
+/* Рельса (как у Clipwire): заменяет полосу прокрутки на широком экране с мышью.
+   Риски стоят там, где на странице начинается раздел. */
 .rail {
-  position: fixed;
-  right: var(--space-5);
-  top: 50%;
-  z-index: 40;
   display: none;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 2px;
-  translate: 0 -50%;
 }
-.rail a {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-3);
-  height: 22px;
-  text-decoration: none;
+@media (min-width: 1024px) and (pointer: fine) {
+  html.has-rail {
+    scrollbar-width: none;
+  }
+  html.has-rail::-webkit-scrollbar {
+    display: none;
+  }
+  html.has-rail .rail {
+    display: block;
+    position: fixed;
+    z-index: 45;
+    right: 14px;
+    top: 50%;
+    width: 32px;
+    height: min(64vh, 560px);
+    translate: 0 -50%;
+    cursor: pointer;
+    touch-action: none;
+  }
 }
-.rail i {
+@media (max-width: 1023px), (pointer: coarse) {
+  .sec-btn {
+    display: inline-flex;
+  }
+}
+.rail-track {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+.rail-fill {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(var(--accent), var(--accent-2));
+  transform-origin: center top;
+  transform: scaleY(0);
+}
+.rail-tick {
+  position: absolute;
+  left: 0;
+  width: 32px;
+  height: 16px;
+  margin-top: -8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.rail-tick::before {
+  content: '';
+  position: absolute;
+  top: 7px;
+  left: 50%;
   width: 14px;
   height: 2px;
+  margin-left: -7px;
   border-radius: 2px;
-  background: rgba(255, 255, 255, 0.3);
-  transition: width 0.25s var(--ease-out), background 0.25s;
+  background: var(--ink-3);
+  transition:
+    width 0.2s var(--ease-out),
+    margin-left 0.2s var(--ease-out),
+    background 0.2s;
 }
-.rail span {
+.rail-tick.on::before {
+  width: 24px;
+  margin-left: -12px;
+  background: var(--accent);
+}
+.rail-tick:focus-visible {
+  outline-offset: 0;
+}
+.rail-tip {
+  position: absolute;
+  right: 38px;
+  top: 50%;
+  translate: 6px -50%;
+  opacity: 0;
+  pointer-events: none;
+  white-space: nowrap;
+  padding: 3px 10px;
   font-size: 13px;
   font-weight: 500;
   color: var(--ink-1);
-  white-space: nowrap;
-  padding: 3px 10px;
+  background: rgba(16, 12, 20, 0.88);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-pill);
-  background: rgba(16, 12, 20, 0.78);
-  opacity: 0;
-  translate: 6px 0;
-  transition: opacity 0.2s, translate 0.2s var(--ease-out);
+  transition:
+    opacity 0.2s,
+    translate 0.2s var(--ease-out);
 }
-.rail a:hover i,
-.rail a:focus-visible i {
-  width: 22px;
-  background: var(--ink-1);
-}
-.rail a.on i {
-  width: 30px;
-  background: var(--accent);
-}
-.rail a:hover span,
-.rail a:focus-visible span {
-  opacity: 1;
-  translate: 0 0;
-}
-/* Наведение на рельсу: видны все подписи, под курсором и текущая ярче. */
-.rail:hover span,
-.rail:focus-within span {
-  opacity: 0.75;
-  translate: 0 0;
-}
-.rail a.on span,
-.rail a:hover span {
+.rail-tick.on .rail-tip {
   color: var(--accent);
 }
-.rail:hover a:hover span,
-.rail a:focus-visible span {
+.rail-tick:focus-visible .rail-tip {
   opacity: 1;
-  color: var(--ink-1);
+  translate: 0 -50%;
 }
-/* Рельса только там, где ей хватает поля справа от текста и есть мышь. */
-@media (min-width: 1320px) and (pointer: fine) {
-  .rail {
-    display: flex;
+@media (hover: hover) and (pointer: fine) {
+  .rail-tick:hover::before {
+    background: var(--ink-1);
   }
-}
-@media (max-width: 1319px), (pointer: coarse) {
-  .sec-btn {
-    display: inline-flex;
+  .rail-tick.on:hover::before {
+    background: var(--accent);
+  }
+  .rail-tick:hover .rail-tip {
+    opacity: 1;
+    translate: 0 -50%;
   }
 }
 

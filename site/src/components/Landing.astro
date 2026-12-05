@@ -152,9 +152,16 @@ const jsonLd = JSON.stringify({ '@context': 'https://schema.org', '@graph': grap
     </div>
   </header>
 
-  <!-- Рельса разделов на широком экране: засечка на раздел, текущий подсвечен. -->
+  <!-- Рельса вместо полосы прокрутки (как у Clipwire): прогресс страницы и риски разделов. -->
   <nav class="rail" aria-label={t.nav.sections} data-rail>
-    {t.nav.list.map((s) => <a href={`#${s.id}`} data-rail-link={s.id}><span>{s.label}</span><i></i></a>)}
+    <span class="rail-track" aria-hidden="true"><span class="rail-fill" data-rail-fill></span></span>
+    {
+      t.nav.list.map((s) => (
+        <button type="button" class="rail-tick" data-rail-tick data-target={s.id} aria-label={s.label}>
+          <span class="rail-tip" aria-hidden="true">{s.label}</span>
+        </button>
+      ))
+    }
   </nav>
 
   <main id="main">
