@@ -8585,7 +8585,13 @@
                   <div class="set-block stream-after">
                   <h4 class="set-group-label">{t('settings.widget.group.options')}</h4>
                   <section class="set-group">
-                    {@render setRow(t('settings.widget.showMode.title'), null, widgetShowModeCtl)}
+                    {@render setRow(
+                      t('settings.widget.showMode.title'),
+                      ws.showMode === 'onChange'
+                        ? t('settings.widget.showMode.hint.onChange', { n: ws.holdSec })
+                        : t('settings.widget.showMode.hint.always'),
+                      widgetShowModeCtl
+                    )}
                     {#if ws.showMode === 'onChange'}
                       {@render setRow(t('settings.widget.hold.title'), null, widgetHoldCtl)}
                     {/if}

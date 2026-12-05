@@ -24,6 +24,7 @@ import {
   WIDGET_LOOK_KEYS,
   WIDGET_PRESET_CAP,
   WIDGET_CANVAS,
+  WIDGET_CANVAS_MIN,
   applyLook,
   deletePresetIn,
   lookOf,
@@ -36,7 +37,8 @@ import {
 
 // One OBS source size for every view: the largest box at the largest scale.
 {
-  assert.deepEqual(WIDGET_CANVAS, { w: 1230, h: 810 })
+  assert.deepEqual(WIDGET_CANVAS, { w: 1920, h: 1080 })
+  assert.deepEqual(WIDGET_CANVAS_MIN, { w: 1230, h: 810 })
   for (const s of Object.values(WIDGET_BASE_SIZES)) {
     assert.ok(s.w * 1.5 <= WIDGET_CANVAS.w && s.h * 1.5 <= WIDGET_CANVAS.h)
   }

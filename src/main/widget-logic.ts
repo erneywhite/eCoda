@@ -96,7 +96,10 @@ export const WIDGET_ANCHORS: readonly WidgetAnchor[] = [
 // One OBS source size for every view: the largest view box at the largest
 // scale (150 %). The page places the widget in the chosen corner/edge, so
 // switching views or scale never means resizing the source in OBS.
-export const WIDGET_CANVAS = {
+// Recommended size = a full 1080p scene, so the anchor is a point on the
+// screen; any size at least as big as the largest box at 150 % works.
+export const WIDGET_CANVAS = { w: 1920, h: 1080 }
+export const WIDGET_CANVAS_MIN = {
   w: Math.max(...Object.values(WIDGET_BASE_SIZES).map((s) => s.w)) * 1.5,
   h: Math.max(...Object.values(WIDGET_BASE_SIZES).map((s) => s.h)) * 1.5
 }

@@ -454,11 +454,13 @@ setInterval(refresh, 250)
 
 function onSettings(data) {
   if (!data || typeof data !== 'object') return
-  const prevMode = settings.showMode
+  const hadSettings = gotSettings
   settings = { ...DEFAULT_SETTINGS, ...data }
   gotSettings = true
-  // Switching to «on change» shows the current track once for the hold time.
-  if (prevMode !== settings.showMode && settings.showMode === 'onChange') {
+  // In «on change» mode the widget is usually hidden; any settings change
+  // after the first frame shows it for the hold time, so the streamer sees
+  // what the change did right in OBS.
+  if (hadSettings && settings.showMode === 'onChange') {
     model = { ...model, changedAt: Date.now() }
   }
   applySettingsToStage()
