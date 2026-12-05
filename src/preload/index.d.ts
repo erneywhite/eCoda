@@ -238,6 +238,16 @@ export interface EqualizerState {
 
 // OBS widget (main: src/main/widget-logic.ts / widget.ts).
 export type WidgetView = 'card' | 'strip' | 'cover' | 'text'
+export type WidgetAnchor =
+  | 'top-left'
+  | 'top'
+  | 'top-right'
+  | 'left'
+  | 'center'
+  | 'right'
+  | 'bottom-left'
+  | 'bottom'
+  | 'bottom-right'
 
 export interface WidgetSettings {
   enabled: boolean // default false
@@ -258,6 +268,7 @@ export interface WidgetSettings {
   plateGradient: boolean // default false; custom plate goes plateColor → plateColor2
   plateColor2: string // '#rrggbb', default '#2a1838'
   plateAngle: number // 0..345, multiple of 15, default 135 (CSS linear-gradient angle)
+  anchor: WidgetAnchor // where the widget sits inside the OBS source, default 'bottom-left'
 }
 
 // A saved look: only how the widget looks, not when it shows.
@@ -291,7 +302,8 @@ export interface WidgetStatus {
   url: string | null // 'http://127.0.0.1:<port>/' when running, else null
   clients: number // open SSE connections (the Settings preview iframe counts)
   error: 'port-busy' | 'failed' | null
-  baseSizes: Record<WidgetView, { w: number; h: number }> // OBS source size at scale 100, incl. margins
+  baseSizes: Record<WidgetView, { w: number; h: number }> // widget box + margins per view at scale 100
+  canvas: { w: number; h: number } // the one OBS source size for every view and scale
 }
 
 export interface WidgetNowPlaying {

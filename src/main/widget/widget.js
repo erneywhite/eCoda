@@ -7,6 +7,7 @@ import {
   DARK_PLATE,
   DEFAULT_SETTINGS,
   accentColors,
+  anchorOf,
   applyState,
   barColors,
   createShowModel,
@@ -306,7 +307,10 @@ function drawFrame(now, dt) {
 }
 
 function applySettingsToStage() {
-  stage.style.transform = `scale(${settings.scale / 100})`
+  stage.style.zoom = String(settings.scale / 100)
+  // The Settings preview shows the widget box itself (the 3x3 picker shows
+  // the position), so it stays in the top-left corner there.
+  document.body.dataset.anchor = query.preview ? 'top-left' : anchorOf(settings)
   stage.style.setProperty('--plate', String(settings.plate / 100))
   // Plate colours are registered custom properties, so a change crossfades.
   const pc = plateColors(settings)

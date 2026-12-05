@@ -30,7 +30,9 @@ import {
   settleSwap,
   smoothBars,
   spectrumTarget,
-  strings
+  strings,
+  anchorOf,
+  ANCHORS
 } from '../src/main/widget/widget-core.js'
 
 // Query.
@@ -294,6 +296,14 @@ import {
   assert.equal(textOnPlate(['#ffffff', 'junk'], 100), 'dark')
   assert.equal(textOnPlate('junk', 100), 'light')
   assert.equal(textOnPlate([], 100), 'light')
+}
+
+// Anchor: valid values pass, anything else → bottom-left.
+{
+  assert.equal(anchorOf({ anchor: 'top-right' }), 'top-right')
+  assert.equal(anchorOf({ anchor: 'x' }), 'bottom-left')
+  assert.equal(anchorOf(null), 'bottom-left')
+  assert.equal(ANCHORS.length, 9)
 }
 
 console.log('test-widget-core: ok')

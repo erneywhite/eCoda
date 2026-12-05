@@ -23,6 +23,7 @@ import {
   widgetUrl,
   WIDGET_LOOK_KEYS,
   WIDGET_PRESET_CAP,
+  WIDGET_CANVAS,
   applyLook,
   deletePresetIn,
   lookOf,
@@ -32,6 +33,18 @@ import {
   renamePresetIn,
   savePresetIn
 } from '../src/main/widget-logic.ts'
+
+// One OBS source size for every view: the largest box at the largest scale.
+{
+  assert.deepEqual(WIDGET_CANVAS, { w: 1230, h: 810 })
+  for (const s of Object.values(WIDGET_BASE_SIZES)) {
+    assert.ok(s.w * 1.5 <= WIDGET_CANVAS.w && s.h * 1.5 <= WIDGET_CANVAS.h)
+  }
+  assert.equal(normalizeWidgetSettings({ anchor: 'top-right' }).anchor, 'top-right')
+  assert.equal(normalizeWidgetSettings({ anchor: 'middle' }).anchor, 'bottom-left')
+  assert.equal(mergeWidgetSettings({ anchor: 'top' }, { anchor: 'nope' }).anchor, 'top')
+  assert.ok(WIDGET_LOOK_KEYS.includes('anchor'))
+}
 
 // Defaults: missing or garbage → the contract defaults, widget off.
 {
@@ -57,7 +70,8 @@ import {
     plateColor: '#16141c',
     plateGradient: false,
     plateColor2: '#2a1838',
-    plateAngle: 135
+    plateAngle: 135,
+    anchor: 'bottom-left'
   })
   const g = normalizeWidgetSettings({
     enabled: 'yes',

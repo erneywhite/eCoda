@@ -3,6 +3,16 @@
 // node scripts/test-widget-logic.mjs
 
 export type WidgetView = 'card' | 'strip' | 'cover' | 'text'
+export type WidgetAnchor =
+  | 'top-left'
+  | 'top'
+  | 'top-right'
+  | 'left'
+  | 'center'
+  | 'right'
+  | 'bottom-left'
+  | 'bottom'
+  | 'bottom-right'
 
 export interface WidgetSettings {
   enabled: boolean
@@ -23,6 +33,7 @@ export interface WidgetSettings {
   plateGradient: boolean
   plateColor2: string
   plateAngle: number
+  anchor: WidgetAnchor
 }
 
 export interface WidgetNowPlaying {
@@ -57,7 +68,8 @@ export const WIDGET_DEFAULTS: WidgetSettings = {
   plateColor: '#16141c',
   plateGradient: false,
   plateColor2: '#2a1838',
-  plateAngle: 135
+  plateAngle: 135,
+  anchor: 'bottom-left'
 }
 
 // OBS source size at scale 100: the widget box plus a 20 px margin on
@@ -67,6 +79,26 @@ export const WIDGET_BASE_SIZES: Record<WidgetView, { w: number; h: number }> = {
   strip: { w: 820, h: 104 },
   cover: { w: 340, h: 540 },
   text: { w: 600, h: 140 }
+}
+
+export const WIDGET_ANCHORS: readonly WidgetAnchor[] = [
+  'top-left',
+  'top',
+  'top-right',
+  'left',
+  'center',
+  'right',
+  'bottom-left',
+  'bottom',
+  'bottom-right'
+]
+
+// One OBS source size for every view: the largest view box at the largest
+// scale (150 %). The page places the widget in the chosen corner/edge, so
+// switching views or scale never means resizing the source in OBS.
+export const WIDGET_CANVAS = {
+  w: Math.max(...Object.values(WIDGET_BASE_SIZES).map((s) => s.w)) * 1.5,
+  h: Math.max(...Object.values(WIDGET_BASE_SIZES).map((s) => s.h)) * 1.5
 }
 
 export const WIDGET_DEFAULT_PORT = 47823
@@ -111,6 +143,8 @@ function fieldValue(key: keyof WidgetSettings, v: unknown): unknown {
       return oneOf(v, ACCENTS)
     case 'plateMode':
       return oneOf(v, PLATE_MODES)
+    case 'anchor':
+      return oneOf(v, WIDGET_ANCHORS)
     case 'accentColor':
     case 'accentColor2':
     case 'plateColor':
@@ -357,7 +391,8 @@ export const WIDGET_LOOK_KEYS = [
   'plateColor',
   'plateGradient',
   'plateColor2',
-  'plateAngle'
+  'plateAngle',
+  'anchor'
 ] as const satisfies readonly (keyof WidgetSettings)[]
 
 export type WidgetLook = Pick<WidgetSettings, (typeof WIDGET_LOOK_KEYS)[number]>

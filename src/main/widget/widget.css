@@ -80,11 +80,34 @@ body {
   cursor: default;
 }
 
+/* The OBS source is one fixed size for every view; the widget sits in the
+   corner/edge the user picked (data-anchor on <body>), 20 px from the edge. */
+body {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  padding: 20px;
+  box-sizing: border-box;
+  justify-content: flex-start;
+  align-items: flex-end;
+}
+body[data-anchor$='left'] { justify-content: flex-start; }
+body[data-anchor$='right'] { justify-content: flex-end; }
+body[data-anchor='top'],
+body[data-anchor='center'],
+body[data-anchor='bottom'] { justify-content: center; }
+body[data-anchor^='top'] { align-items: flex-start; }
+body[data-anchor^='bottom'] { align-items: flex-end; }
+body[data-anchor='left'],
+body[data-anchor='center'],
+body[data-anchor='right'] { align-items: center; }
+
 #stage {
-  position: absolute;
-  left: 20px;
-  top: 20px;
-  transform-origin: top left;
+  position: relative;
+  flex: none;
+  /* zoom (not transform: scale) so the scaled box takes real layout space
+     and the anchor alignment above stays exact. */
+  zoom: 1;
   --accent: #c97df6;
   --accent2: #c97df6;
   --plate: 0.85;

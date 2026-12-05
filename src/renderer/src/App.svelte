@@ -2403,12 +2403,21 @@
     const boxH = widgetPreviewH || WIDGET_PREVIEW_H
     return { w, h, k: previewFit(w, h, boxW, boxH) }
   })
-  const widgetObsSize = $derived(
-    widgetSettings && widgetStatus
-      ? obsSize(widgetStatus.baseSizes?.[widgetSettings.view], widgetSettings.scale)
-      : null
-  )
+  // One source size for every view and scale (main's WIDGET_CANVAS); the
+  // widget sits in the chosen corner of it.
+  const widgetObsSize = $derived(widgetStatus?.canvas ? obsSize(widgetStatus.canvas, 100) : null)
   const widgetLine = $derived(widgetStatusLine(widgetStatus))
+  const WIDGET_ANCHORS: WidgetSettings['anchor'][] = [
+    'top-left',
+    'top',
+    'top-right',
+    'left',
+    'center',
+    'right',
+    'bottom-left',
+    'bottom',
+    'bottom-right'
+  ]
   const WIDGET_SHOW_MODES: WidgetSettings['showMode'][] = ['always', 'onChange']
   const WIDGET_ACCENTS: WidgetSettings['accent'][] = ['cover', 'brand', 'custom']
   const WIDGET_PLATE_MODES: WidgetSettings['plateMode'][] = ['cover', 'custom']
@@ -8353,6 +8362,20 @@
                     t('settings.widget.percent', { n: widgetSettings?.scale ?? 100 })
                   )}
                 {/snippet}
+                {#snippet widgetAnchorCtl()}
+                  <div class="widget-anchor" role="group" aria-label={t('settings.widget.anchor.title')}>
+                    {#each WIDGET_ANCHORS as a (a)}
+                      <button
+                        class="widget-anchor-cell"
+                        class:active={widgetSettings?.anchor === a}
+                        aria-pressed={widgetSettings?.anchor === a}
+                        aria-label={t(`settings.widget.anchor.${a}`)}
+                        title={t(`settings.widget.anchor.${a}`)}
+                        onclick={() => void changeWidget({ anchor: a })}
+                      ><span class="widget-anchor-dot"></span></button>
+                    {/each}
+                  </div>
+                {/snippet}
                 {#snippet widgetPlateCtl()}
                   {@render widgetSlider(
                     'plate',
@@ -8574,6 +8597,11 @@
                     )}
                     {@render setRow(t('settings.widget.hideOnPause.title'), null, widgetHideCtl)}
                     {@render setRow(t('settings.widget.scale.title'), null, widgetScaleCtl)}
+                    {@render setRow(
+                      t('settings.widget.anchor.title'),
+                      t('settings.widget.anchor.hint'),
+                      widgetAnchorCtl
+                    )}
                   </section>
                   </div>
                   <div class="set-block stream-after">
@@ -12207,6 +12235,43 @@
     color: var(--ink-2);
     font-size: var(--text-sm);
     text-align: center;
+  }
+  /* 3x3 position picker: one cell per corner/edge of the OBS source. */
+  .widget-anchor {
+    display: grid;
+    grid-template-columns: repeat(3, 22px);
+    grid-auto-rows: 16px;
+    gap: 3px;
+    padding: 4px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    background: rgba(0, 0, 0, 0.25);
+  }
+  .widget-anchor .widget-anchor-cell {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: var(--surface-1);
+    color: inherit;
+    min-width: 0;
+  }
+  .widget-anchor .widget-anchor-cell:hover {
+    background: var(--surface-2);
+  }
+  .widget-anchor .widget-anchor-cell.active {
+    background: rgba(var(--accent-rgb), 0.35);
+  }
+  .widget-anchor-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ink-3);
+  }
+  .widget-anchor-cell.active .widget-anchor-dot {
+    background: var(--accent);
   }
   .widget-audio-hints {
     display: flex;

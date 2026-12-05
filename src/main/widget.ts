@@ -35,6 +35,7 @@ import {
   sanitizeNowPlaying,
   sanitizeSpectrum,
   WIDGET_BASE_SIZES,
+  WIDGET_CANVAS,
   WIDGET_DEFAULTS,
   widgetUrl,
   type WidgetNowPlaying,
@@ -51,6 +52,7 @@ export interface WidgetStatus {
   clients: number
   error: 'port-busy' | 'failed' | null
   baseSizes: Record<WidgetView, { w: number; h: number }>
+  canvas: { w: number; h: number }
 }
 
 let getWindow: () => BrowserWindow | null = () => null
@@ -104,7 +106,8 @@ function status(): WidgetStatus {
     url: port !== null ? widgetUrl(port) : null,
     clients: server?.clients() ?? 0,
     error: lastError,
-    baseSizes: WIDGET_BASE_SIZES
+    baseSizes: WIDGET_BASE_SIZES,
+    canvas: WIDGET_CANVAS
   }
 }
 

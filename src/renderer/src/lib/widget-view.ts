@@ -176,7 +176,8 @@ export const WIDGET_LOOK_KEYS = [
   'plateColor',
   'plateGradient',
   'plateColor2',
-  'plateAngle'
+  'plateAngle',
+  'anchor'
 ] as const
 
 export const WIDGET_PRESET_CAP = 20

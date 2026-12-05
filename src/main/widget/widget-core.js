@@ -28,7 +28,20 @@ export const DEFAULT_SETTINGS = {
   plateGradient: false,
   plateColor2: '#2a1838',
   plateAngle: 135,
+  anchor: 'bottom-left',
   lang: 'ru'
+}
+
+export const ANCHORS = [
+  'top-left', 'top', 'top-right',
+  'left', 'center', 'right',
+  'bottom-left', 'bottom', 'bottom-right'
+]
+
+// Where the widget sits inside the (fixed-size) OBS source.
+export function anchorOf(settings) {
+  const a = settings && settings.anchor
+  return ANCHORS.includes(a) ? a : DEFAULT_SETTINGS.anchor
 }
 
 // Dark plate of the strip / cover title plate when the backplate follows
