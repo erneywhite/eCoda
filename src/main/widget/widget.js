@@ -15,6 +15,7 @@ import {
   placeholderState,
   progressFraction,
   setConnected,
+  settleSwap,
   smoothBars,
   spectrumTarget,
   strings
@@ -36,6 +37,7 @@ let ui = null // DOM refs of the current view
 let builtFor = '' // view + visualizer the DOM was built for
 let visible = false
 let swapTimers = []
+let swapTarget = null // track a running change animation moves to
 let rafId = 0
 let lastFrame = 0
 
@@ -168,6 +170,9 @@ function rebuildIfNeeded() {
   const key = `${view()}|${settings.visualizer}`
   if (key === builtFor) return
   builtFor = key
+  // A rebuild in the middle of a track change finishes the change instead
+  // of dropping it, or the old track would stay drawn.
+  shown = settleSwap(shown, swapTarget, state)
   cancelSwap()
   stage.textContent = ''
   ui = BUILDERS[view()](settings.visualizer)
@@ -177,6 +182,7 @@ function rebuildIfNeeded() {
   void ui.root.offsetWidth // commit the hidden state so showing it fades in
   visible = false
   drawTrack(shown, true)
+  updateAccent()
 }
 
 // ---- drawing ------------------------------------------------------------------
@@ -282,6 +288,7 @@ function updateAccent() {
 function cancelSwap() {
   for (const t of swapTimers) clearTimeout(t)
   swapTimers = []
+  swapTarget = null
   if (ui) ui.content.classList.remove('out', 'enter', 'in')
 }
 
@@ -300,6 +307,7 @@ function changeTrack(next) {
     updateAccent()
     return
   }
+  swapTarget = next
   const c = ui.content
   c.classList.add('out')
   later(250, () => {
@@ -307,7 +315,8 @@ function changeTrack(next) {
     updateAccent()
   })
   later(650, () => {
-    shown = state && state.id === next.id ? state : next
+    shown = settleSwap(shown, next, state)
+    swapTarget = null
     drawTrack(shown, false)
     c.classList.remove('out')
     c.classList.add('enter')
@@ -318,6 +327,7 @@ function changeTrack(next) {
   later(1000, () => {
     c.classList.remove('in')
     swapTimers = []
+    swapTarget = null
   })
 }
 
@@ -379,7 +389,7 @@ function onSettings(data) {
 function onState(data) {
   const s = data && typeof data === 'object' && typeof data.id === 'string' ? data : null
   const now = Date.now()
-  const r = applyState(model, s, now, settings.showMode)
+  const r = applyState(model, s, now, settings)
   model = r.model
   state = s
   if (!s) {
@@ -394,7 +404,10 @@ function onState(data) {
     refresh()
     return
   }
-  if (r.isNew || !shown) {
+  // A drawn track that isn't the current one with no change running (a
+  // swap was cut short somewhere) is redrawn like a new track.
+  const stale = !!shown && s.id !== shown.id && swapTimers.length === 0
+  if (r.isNew || !shown || stale) {
     // Not visible yet (first track, or «on change» was hidden): swap at
     // once, the widget then fades in with the new track.
     const wasVisible = visible

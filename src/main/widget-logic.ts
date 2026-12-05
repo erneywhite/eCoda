@@ -235,6 +235,27 @@ export function hostAllowed(host: unknown, port: number): boolean {
   return h === `127.0.0.1:${port}` || h === `localhost:${port}`
 }
 
+// Cross-site guard on top of the Host check: a web page in the user's
+// browser can still aim requests at 127.0.0.1:<port> with a correct Host
+// (e.g. <img src=…/cover/<id>> to probe the downloads). OBS and the page's
+// own subresources send `Sec-Fetch-Site: none` / `same-origin` (or no
+// header at all); the Settings iframe loads `/` as a cross-site navigation.
+// So: a foreign Origin is always refused; a same-site/cross-site request is
+// allowed only as a navigation to `/` (static HTML, no data in it).
+export function fetchAllowed(
+  path: string,
+  headers: { site?: unknown; mode?: unknown; origin?: unknown },
+  port: number
+): boolean {
+  const { site, mode, origin } = headers
+  if (typeof origin === 'string') {
+    const o = origin.toLowerCase()
+    if (o !== `http://127.0.0.1:${port}` && o !== `http://localhost:${port}`) return false
+  }
+  if (site === undefined || site === 'none' || site === 'same-origin') return true
+  return path === '/' && mode === 'navigate'
+}
+
 export function widgetUrl(port: number): string {
   return `http://127.0.0.1:${port}/`
 }

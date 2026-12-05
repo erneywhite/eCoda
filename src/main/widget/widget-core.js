@@ -129,8 +129,10 @@ export function createShowModel() {
 
 // A `state` event arrived. Returns the next model and whether this is a new
 // track (an id different from the last one shown; a reconnect resending
-// the same id is not).
-export function applyState(model, state, now, showMode) {
+// the same id is not). `settings` needs showMode and hideOnPause.
+export function applyState(model, state, now, settings) {
+  const showMode = settings && settings.showMode
+  const hideOnPause = !!(settings && settings.hideOnPause)
   const m = { ...model }
   if (!state) return { model: m, isNew: false }
   const first = m.lastId === null
@@ -144,9 +146,17 @@ export function applyState(model, state, now, showMode) {
     // track loaded paused gets its own 1.5 s.
     if (m.pausedAt === null || isNew) m.pausedAt = first ? -Infinity : now
   } else {
-    // Back from a pause long enough to have hidden the widget: in
-    // onChange mode show it again for the hold time.
-    if (m.pausedAt !== null && !isNew && showMode === 'onChange' && now - m.pausedAt >= PAUSE_HIDE_MS) {
+    // Back from a pause that really hid the widget (hideOnPause on and the
+    // pause lasted long enough): in onChange mode show it again for the
+    // hold time. Without hideOnPause the pause hid nothing, so nothing
+    // comes back.
+    if (
+      m.pausedAt !== null &&
+      !isNew &&
+      showMode === 'onChange' &&
+      hideOnPause &&
+      now - m.pausedAt >= PAUSE_HIDE_MS
+    ) {
       m.changedAt = now
     }
     m.pausedAt = null
@@ -168,4 +178,13 @@ export function isVisible(model, state, settings, preview, now) {
   }
   if (settings.showMode === 'onChange' && now - model.changedAt >= settings.holdSec * 1000) return false
   return true
+}
+
+// The track to draw when a running track-change animation is cut short (the
+// view or the visualizer was rebuilt mid-swap): the swap target, or the
+// latest state if it is the same track with fresher numbers. Without a
+// pending swap the drawn track stays.
+export function settleSwap(shown, pending, state) {
+  if (!pending) return shown
+  return state && state.id === pending.id ? state : pending
 }

@@ -40,10 +40,10 @@ const assets = {
   coverPath: (id) => (id === 'dQw4w9WgXcQ' ? coverFile : null)
 }
 
-function req(port, path, { method = 'GET', host } = {}) {
+function req(port, path, { method = 'GET', host, headers = {} } = {}) {
   return new Promise((resolve, reject) => {
     const r = request(
-      { host: '127.0.0.1', port, path, method, headers: { host: host ?? `127.0.0.1:${port}` } },
+      { host: '127.0.0.1', port, path, method, headers: { host: host ?? `127.0.0.1:${port}`, ...headers } },
       (res) => {
         const chunks = []
         res.on('data', (c) => chunks.push(c))
@@ -156,6 +156,48 @@ try {
     assert.equal(p.status, 405)
     assert.equal(p.headers.allow, 'GET, HEAD')
     assert.equal((await req(port, '/', { method: 'DELETE' })).status, 405)
+  }
+
+  // Cross-site guard: a web page can't probe covers or open the stream,
+  // the Settings iframe can still load the page.
+  {
+    const xs = (mode) => ({ headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': mode } })
+    assert.equal((await req(port, '/cover/dQw4w9WgXcQ', xs('no-cors'))).status, 403)
+    assert.equal((await req(port, '/events', xs('cors'))).status, 403)
+    assert.equal((await req(port, '/widget.js', xs('no-cors'))).status, 403)
+    assert.equal((await req(port, '/', xs('navigate'))).status, 200)
+    assert.equal((await req(port, '/cover/dQw4w9WgXcQ', { headers: { origin: 'https://evil.example' } })).status, 403)
+    const own = { headers: { 'sec-fetch-site': 'same-origin', origin: `http://127.0.0.1:${port}` } }
+    assert.equal((await req(port, '/cover/dQw4w9WgXcQ', own)).status, 200)
+    assert.equal((await req(port, '/cover/dQw4w9WgXcQ', { headers: { 'sec-fetch-site': 'none' } })).status, 200)
+  }
+
+  // Backpressure: a client that stops reading doesn't make the server
+  // buffer without limit. Spectrum frames are skipped for it; other frames
+  // queue until SSE_MAX_BUFFER, then it is dropped. A reading client stays.
+  {
+    const reader = await openSse(port)
+    const stuck = await openSse(port)
+    stuck.res.pause()
+    await until(() => srv.clients() === 2, 'two clients for backpressure')
+    for (let i = 0; i < 20000; i++) srv.sendSpectrum(new Array(32).fill(i % 100))
+    await wait(50)
+    assert.equal(srv.clients(), 2, 'spectrum floods alone never drop a client')
+    const bigTitle = 'x'.repeat(290)
+    for (let i = 0; i < 200000 && srv.clients() === 2; i++) {
+      srv.setState(
+        { id: 'dQw4w9WgXcQ', title: bigTitle, artist: bigTitle, cover: '', duration: 100, position: i % 100, paused: false, accent: '#112233', next: null },
+        i
+      )
+      // Small bursts so the reading client (same process) keeps up.
+      if (i % 50 === 0) await new Promise((r) => setImmediate(r))
+    }
+    await until(() => srv.clients() === 1, 'stuck client dropped')
+    assert.equal(reader.closed, false)
+    reader.req.destroy()
+    stuck.req.destroy()
+    await until(() => srv.clients() === 0, 'backpressure clients gone')
+    srv.setState(null, 0)
   }
 
   // SSE: first frames, broadcast, client count.

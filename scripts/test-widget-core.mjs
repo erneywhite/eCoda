@@ -19,6 +19,7 @@ import {
   placeholderState,
   progressFraction,
   setConnected,
+  settleSwap,
   smoothBars,
   spectrumTarget,
   strings
@@ -133,56 +134,66 @@ import {
   assert.equal(isVisible(m, null, always, true, 0), true)
 
   // always: visible while a track plays.
-  let r = applyState(m, playing('a'), 1000, 'always')
+  let r = applyState(m, playing('a'), 1000, always)
   assert.equal(r.isNew, true)
   m = r.model
   assert.equal(isVisible(m, playing('a'), always, false, 1_000_000), true)
 
   // Same id again (e.g. after a reconnect) is not a new track.
-  r = applyState(m, playing('a'), 2000, 'always')
+  r = applyState(m, playing('a'), 2000, always)
   assert.equal(r.isNew, false)
   m = r.model
 
   // Pause: visible for 1.5 s, then hidden (hideOnPause); back on play.
-  r = applyState(m, paused('a'), 10_000, 'always')
+  r = applyState(m, paused('a'), 10_000, always)
   m = r.model
   assert.equal(isVisible(m, paused('a'), always, false, 10_000 + PAUSE_HIDE_MS - 1), true)
   assert.equal(isVisible(m, paused('a'), always, false, 10_000 + PAUSE_HIDE_MS), false)
   assert.equal(isVisible(m, paused('a'), { ...always, hideOnPause: false }, false, 99_999), true)
   assert.equal(isVisible(m, paused('a'), always, true, 99_999), true, 'preview ignores hideOnPause')
-  r = applyState(m, playing('a'), 20_000, 'always')
+  r = applyState(m, playing('a'), 20_000, always)
   m = r.model
   assert.equal(m.pausedAt, null)
   assert.equal(isVisible(m, playing('a'), always, false, 20_001), true)
 
   // A page opened while the music is paused stays hidden (no flash).
-  let fresh = applyState(createShowModel(), paused('z'), 500, 'always').model
+  let fresh = applyState(createShowModel(), paused('z'), 500, always).model
   assert.equal(isVisible(fresh, paused('z'), always, false, 501), false)
 
   // onChange: shown for holdSec after a new track, then hidden.
-  let c = applyState(createShowModel(), playing('a'), 0, 'onChange').model
+  let c = applyState(createShowModel(), playing('a'), 0, onChange).model
   assert.equal(isVisible(c, playing('a'), onChange, false, 9_999), true)
   assert.equal(isVisible(c, playing('a'), onChange, false, 10_000), false)
-  const r2 = applyState(c, playing('b'), 30_000, 'onChange')
+  const r2 = applyState(c, playing('b'), 30_000, onChange)
   assert.equal(r2.isNew, true)
   c = r2.model
   assert.equal(isVisible(c, playing('b'), onChange, false, 35_000), true)
   assert.equal(isVisible(c, playing('b'), onChange, false, 40_000), false)
   // A resend of the same track doesn't restart the hold.
-  c = applyState(c, playing('b'), 41_000, 'onChange').model
+  c = applyState(c, playing('b'), 41_000, onChange).model
   assert.equal(isVisible(c, playing('b'), onChange, false, 41_001), false)
   // Back from a long pause: shown again for the hold time.
-  c = applyState(c, paused('b'), 50_000, 'onChange').model
-  c = applyState(c, playing('b'), 60_000, 'onChange').model
+  c = applyState(c, paused('b'), 50_000, onChange).model
+  c = applyState(c, playing('b'), 60_000, onChange).model
   assert.equal(isVisible(c, playing('b'), onChange, false, 61_000), true)
   assert.equal(isVisible(c, playing('b'), onChange, false, 70_000), false)
   // A short pause (< 1.5 s) doesn't.
-  c = applyState(c, paused('b'), 80_000, 'onChange').model
-  c = applyState(c, playing('b'), 80_500, 'onChange').model
+  c = applyState(c, paused('b'), 80_000, onChange).model
+  c = applyState(c, playing('b'), 80_500, onChange).model
   assert.equal(isVisible(c, playing('b'), onChange, false, 80_600), false)
 
+  // onChange without hideOnPause: a pause hides nothing, so play after a
+  // long pause doesn't bring the widget back.
+  const onChangeKeep = { ...onChange, hideOnPause: false }
+  let k = applyState(createShowModel(), playing('a'), 0, onChangeKeep).model
+  assert.equal(isVisible(k, playing('a'), onChangeKeep, false, 10_000), false)
+  k = applyState(k, paused('a'), 20_000, onChangeKeep).model
+  k = applyState(k, playing('a'), 22_000, onChangeKeep).model
+  assert.equal(isVisible(k, playing('a'), onChangeKeep, false, 22_001), false)
+  assert.equal(k.changedAt, 0)
+
   // Disconnect: the last frame stays for 5 s, then hides; reconnect restores.
-  let d = applyState(createShowModel(), playing('a'), 0, 'always').model
+  let d = applyState(createShowModel(), playing('a'), 0, always).model
   d = setConnected(d, false, 1000)
   d = setConnected(d, false, 3000) // a second error doesn't restart the clock
   assert.equal(d.disconnectedAt, 1000)
@@ -193,12 +204,23 @@ import {
 
   // applyState doesn't mutate the model it was given.
   const m0 = createShowModel()
-  applyState(m0, playing('q'), 1, 'always')
+  applyState(m0, playing('q'), 1, always)
   assert.equal(m0.lastId, null)
   // null state keeps the last id (so a later resend isn't "new").
-  const kept = applyState(applyState(m0, playing('q'), 1, 'always').model, null, 2, 'always')
+  const kept = applyState(applyState(m0, playing('q'), 1, always).model, null, 2, always)
   assert.equal(kept.model.lastId, 'q')
-  assert.equal(applyState(kept.model, playing('q'), 3, 'always').isNew, false)
+  assert.equal(applyState(kept.model, playing('q'), 3, always).isNew, false)
+}
+
+// A swap cut short by a rebuild settles on the new track.
+{
+  const oldT = { id: 'old', position: 1 }
+  const nextT = { id: 'new', position: 0 }
+  const fresher = { id: 'new', position: 0.4 }
+  assert.equal(settleSwap(oldT, null, fresher), oldT, 'no swap running: keep')
+  assert.equal(settleSwap(oldT, nextT, fresher), fresher, 'same id: latest state')
+  assert.equal(settleSwap(oldT, nextT, null), nextT, 'stopped mid-swap: swap target')
+  assert.equal(settleSwap(oldT, nextT, { id: 'third' }), nextT)
 }
 
 console.log('test-widget-core: ok')

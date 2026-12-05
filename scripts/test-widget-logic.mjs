@@ -6,6 +6,7 @@ import {
   BRAND_ACCENT,
   WIDGET_BASE_SIZES,
   WIDGET_DEFAULTS,
+  fetchAllowed,
   hostAllowed,
   mergeWidgetSettings,
   normalizeWidgetPort,
@@ -244,6 +245,30 @@ import {
   assert.equal(hostAllowed('127.0.0.1.evil.com:47823', 47823), false)
   assert.equal(hostAllowed('[::1]:47823', 47823), false)
   assert.equal(hostAllowed(undefined, 47823), false)
+}
+
+// Cross-site guard.
+{
+  const P = 47823
+  // OBS / direct open, the page's own subresources, old clients without the header.
+  assert.equal(fetchAllowed('/cover/dQw4w9WgXcQ', { site: 'none' }, P), true)
+  assert.equal(fetchAllowed('/events', { site: 'same-origin', mode: 'cors' }, P), true)
+  assert.equal(fetchAllowed('/widget.js', {}, P), true)
+  // The Settings iframe (file:// or the dev server) navigates to `/`.
+  assert.equal(fetchAllowed('/', { site: 'cross-site', mode: 'navigate' }, P), true)
+  assert.equal(fetchAllowed('/', { site: 'same-site', mode: 'navigate' }, P), true)
+  // A web page probing covers or opening the stream.
+  assert.equal(fetchAllowed('/cover/dQw4w9WgXcQ', { site: 'cross-site', mode: 'no-cors' }, P), false)
+  assert.equal(fetchAllowed('/cover/dQw4w9WgXcQ', { site: 'same-site', mode: 'no-cors' }, P), false)
+  assert.equal(fetchAllowed('/events', { site: 'cross-site', mode: 'cors' }, P), false)
+  assert.equal(fetchAllowed('/', { site: 'cross-site', mode: 'no-cors' }, P), false)
+  assert.equal(fetchAllowed('/widget.js', { site: 'cross-site', mode: 'navigate' }, P), false)
+  // Origin: own origin fine, anything else refused.
+  assert.equal(fetchAllowed('/events', { site: 'same-origin', origin: `http://127.0.0.1:${P}` }, P), true)
+  assert.equal(fetchAllowed('/events', { origin: `http://LOCALHOST:${P}` }, P), true)
+  assert.equal(fetchAllowed('/events', { origin: 'https://evil.example' }, P), false)
+  assert.equal(fetchAllowed('/events', { origin: 'null' }, P), false)
+  assert.equal(fetchAllowed('/', { site: 'cross-site', mode: 'navigate', origin: 'https://evil.example' }, P), false)
 }
 
 console.log('test-widget-logic: ok')

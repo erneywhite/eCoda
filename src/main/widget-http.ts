@@ -7,6 +7,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { readFile } from 'node:fs/promises'
 import type { AddressInfo, Socket } from 'node:net'
 import {
+  fetchAllowed,
   hostAllowed,
   isVideoIdLike,
   sseFrame,
@@ -51,6 +52,10 @@ export const WIDGET_CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https:; " +
   "font-src 'self'; connect-src 'self'"
 
+// A client whose unsent output grows past this (a frozen page, a stuck
+// OBS browser process) is dropped; EventSource reconnects on its own.
+export const SSE_MAX_BUFFER = 256 * 1024
+
 const COMMON_HEADERS = {
   'Cache-Control': 'no-store',
   'X-Content-Type-Options': 'nosniff',
@@ -76,9 +81,18 @@ export function createWidgetServer(opts: WidgetServerOptions): WidgetServer {
     }
   }
 
-  const broadcast = (frame: string): void => {
+  // `droppable` frames (spectrum) are skipped for a client that hasn't
+  // drained the previous ones yet; anything else is queued, and a client
+  // over SSE_MAX_BUFFER is cut off (its 'close' handler removes it).
+  const broadcast = (frame: string, droppable = false): void => {
     for (const res of sse) {
-      if (!res.writableEnded) res.write(frame)
+      if (res.writableEnded || res.destroyed) continue
+      if (res.writableLength > SSE_MAX_BUFFER) {
+        res.destroy()
+        continue
+      }
+      if (droppable && res.writableNeedDrain) continue
+      res.write(frame)
     }
   }
 
@@ -151,6 +165,15 @@ export function createWidgetServer(opts: WidgetServerOptions): WidgetServer {
     }
     // The router ignores the query string; the page reads it itself.
     const path = (req.url ?? '/').split('?')[0].split('#')[0]
+    const fetchInfo = {
+      site: req.headers['sec-fetch-site'],
+      mode: req.headers['sec-fetch-mode'],
+      origin: req.headers.origin
+    }
+    if (!fetchAllowed(path, fetchInfo, port)) {
+      plain(req, res, 403, 'Forbidden')
+      return
+    }
     switch (path) {
       case '/':
         send(req, res, 200, 'text/html; charset=utf-8', assets.html, {
@@ -278,7 +301,7 @@ export function createWidgetServer(opts: WidgetServerOptions): WidgetServer {
       broadcast(stateFrame)
     },
     sendSpectrum: (bands) => {
-      if (sse.size > 0) broadcast(sseFrame('spectrum', bands))
+      if (sse.size > 0) broadcast(sseFrame('spectrum', bands), true)
     }
   }
 }
