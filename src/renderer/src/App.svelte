@@ -191,14 +191,22 @@
     applyEntry(entry)
   }
 
+  // A dialog, the add-to-playlist modal or the context menu is open:
+  // history navigation would change the view (and openPlaylistId) under
+  // it, so a confirm would act on another playlist than the one it asked
+  // about.
+  function modalOpen(): boolean {
+    return !!(confirmDialog || addModal || accessDialog || accountChooser || profileChooser || ctxMenu)
+  }
+
   function goBack(): void {
-    if (!canBack) return
+    if (!canBack || modalOpen()) return
     historyIndex--
     applyEntry(historyStack[historyIndex])
   }
 
   function goForward(): void {
-    if (!canForward) return
+    if (!canForward || modalOpen()) return
     historyIndex++
     applyEntry(historyStack[historyIndex])
   }
@@ -320,6 +328,9 @@
   let playlistView = $state<PlaylistView | null>(null)
   let playlistLoading = $state(false)
   let playlistError = $state<HumanError | null>(null)
+  // A continuation page failed: the open list is incomplete. The header
+  // shows a notice with Retry, and nothing is saved from such a list.
+  let playlistPartial = $state(false)
 
   // ---- artist view ----------------------------------------------------------
   // Lives alongside playlist state so the renderer can show either
@@ -427,16 +438,28 @@
     // Radio is ephemeral — no point persisting an override against a
     // RADIO_<id> key the next session won't re-derive the same way.
     if (isRadioId(openPlaylistId)) return
-    const order = playlistView.tracks.map(rowKey)
-    const pinned = order.filter((k) => playlistPinned.has(k))
-    const prependOnAdd = isPrependPlaylist(openPlaylistId)
+    const id = openPlaylistId
+    let order = playlistView.tracks.map(rowKey)
+    let pinned = order.filter((k) => playlistPinned.has(k))
+    const prependOnAdd = isPrependPlaylist(id)
     try {
-      await window.api.settings.setPlaylistOverride(openPlaylistId, {
+      // An incomplete list (a continuation page failed) must not rewrite
+      // the saved order: the rows that didn't load keep their saved place
+      // after the visible ones, and their pins stay.
+      if (playlistPartial) {
+        const prev = await window.api.settings.getPlaylistOverride(id)
+        if (prev) {
+          const shown = new Set(order)
+          order = [...order, ...prev.order.filter((k) => !shown.has(k))]
+          pinned = [...pinned, ...prev.pinned.filter((k) => !shown.has(k))]
+        }
+      }
+      await window.api.settings.setPlaylistOverride(id, {
         order,
         pinned,
         prependOnAdd
       })
-      hasPlaylistOverride = true
+      if (openPlaylistId === id) hasPlaylistOverride = true
     } catch (err) {
       console.warn('savePlaylistOverride failed', err)
     }
@@ -447,16 +470,20 @@
   // confirm dialog guards against accidentally throwing away pins +
   // reshuffles that took the streamer hours to set up.
   async function resetPlaylistOrder(): Promise<void> {
-    if (!openPlaylistId || !hasPlaylistOverride) return
-    const ok = await askConfirm(t('playlist.resetConfirm'), { danger: true })
-    if (!ok) return
+    // Captured before the confirm: the reset applies to the playlist the
+    // user was asked about, never to one opened meanwhile.
     const id = openPlaylistId
+    if (!id || !hasPlaylistOverride) return
+    const ok = await askConfirm(t('playlist.resetConfirm'), { danger: true })
+    if (!ok || openPlaylistId !== id) return
     try {
       await window.api.settings.setPlaylistOverride(id, null)
     } catch (err) {
       console.warn('resetPlaylistOrder failed', err)
       return
     }
+    // Saved; the view only follows if it still shows that playlist.
+    if (openPlaylistId !== id) return
     hasPlaylistOverride = false
     playlistPinned = new Set()
     // Snapshot the currently-visible cover + title into playlistFallback
@@ -794,15 +821,26 @@
   // in and out of these sets.
   let downloadedIds = $state<Set<string>>(new Set())
   let downloadingIds = $state<Set<string>>(new Set())
-  let bulkProgress = $state<{ done: number; total: number; currentTitle: string } | null>(null)
+  // The running bulk download and the playlist it was started for. One
+  // batch at a time: other playlists show their Download button disabled.
+  let bulkProgress = $state<{ playlistId: string; done: number; total: number; currentTitle: string } | null>(null)
+  // Cancel pressed: the batch's IPC promise is still pending (main kills
+  // yt-dlp and winds the loop down). No new batch starts until it settles.
+  let bulkCancelling = $state(false)
   // After a bulk download wraps up: how many succeeded, the list of tracks
   // that didn't, and an inline "Retry failed" affordance. Banner sits below
-  // the bulk progress strip in the playlist header.
+  // the bulk progress strip in the header of the playlist it belongs to.
   let bulkResult = $state<{
+    playlistId: string
     ok: number
     total: number
     failed: Array<{ videoId: string; title: string; reason: string }>
+    // The failed rows themselves, so Retry doesn't depend on the open view.
+    retry: SearchResult[]
   } | null>(null)
+  const bulkBusy = $derived(bulkProgress != null || bulkCancelling)
+  // Bumped by disconnect: a batch that ends afterwards writes no banner.
+  let bulkGen = 0
   // Per-track error reasons captured during a bulk run so the playlist
   // rows can show a tooltip like "Sign in to confirm" next to the ✗ chip.
   let failedReasons = $state<Map<string, string>>(new Map())
@@ -907,28 +945,33 @@
   // whatever partial count it got, but the user doesn't have to wait
   // 100-300ms staring at a spinner they're trying to dismiss.
   function cancelBulkDownload(): void {
+    if (!bulkProgress) return
     void window.api.downloads.cancelAll()
     bulkProgress = null
+    bulkCancelling = true
     downloadPercent = new Map()
   }
 
   async function downloadCurrentPlaylist(): Promise<void> {
-    if (!playlistView || bulkProgress) return
+    if (!playlistView || !openPlaylistId || bulkBusy) return
     const pending = pendingDownloads(playlistView.tracks, downloadedIds)
     if (pending.length === 0) return
-    await runBulkDownload(pending)
+    await runBulkDownload(openPlaylistId, pending)
   }
 
-  async function runBulkDownload(tracks: SearchResult[]): Promise<void> {
-    bulkProgress = { done: 0, total: tracks.length, currentTitle: '' }
+  async function runBulkDownload(playlistId: string, tracks: SearchResult[]): Promise<void> {
+    bulkProgress = { playlistId, done: 0, total: tracks.length, currentTitle: '' }
     bulkResult = null
     // Reset per-track error map for fresh failures only — old ones from
     // other batches still appear on their original rows.
-    for (const t of tracks) {
-      const next = new Map(failedReasons)
-      next.delete(t.id)
-      failedReasons = next
+    const reasons = new Map(failedReasons)
+    for (const t of tracks) reasons.delete(t.id)
+    failedReasons = reasons
+    const result = (failed: Array<{ videoId: string; title: string; reason: string }>, ok: number) => {
+      const ids = new Set(failed.map((f) => f.videoId))
+      return { playlistId, ok, total: tracks.length, failed, retry: tracks.filter((t) => ids.has(t.id)) }
     }
+    const gen = bulkGen
     try {
       const summary = await window.api.downloads.playlist(
         tracks.map((t) => ({
@@ -938,29 +981,34 @@
           thumbnail: t.thumbnail
         }))
       )
-      bulkResult = { ok: summary.ok, total: tracks.length, failed: summary.failed }
+      // A disconnect meanwhile dropped the banner; don't bring it back.
+      if (gen === bulkGen) bulkResult = result(summary.failed, summary.ok)
     } catch (err) {
       console.warn('bulk download failed', err)
-      bulkResult = {
-        ok: 0,
-        total: tracks.length,
-        failed: tracks.map((t) => ({
-          videoId: t.id,
-          title: t.title,
-          reason: err instanceof Error ? err.message : String(err)
-        }))
+      if (gen === bulkGen) {
+        bulkResult = result(
+          tracks.map((t) => ({
+            videoId: t.id,
+            title: t.title,
+            reason: err instanceof Error ? err.message : String(err)
+          })),
+          0
+        )
       }
     } finally {
       bulkProgress = null
+      bulkCancelling = false
     }
   }
 
   async function retryFailedDownloads(): Promise<void> {
-    if (!playlistView || !bulkResult || bulkProgress) return
-    const failedIds = new Set(bulkResult.failed.map((f) => f.videoId))
-    const tracks = playlistView.tracks.filter((t) => failedIds.has(t.id)).filter(isDownloadable)
-    if (tracks.length === 0) return
-    await runBulkDownload(tracks)
+    if (!bulkResult || bulkBusy) return
+    const tracks = bulkResult.retry.filter(isDownloadable).filter((t) => !downloadedIds.has(t.id))
+    if (tracks.length === 0) {
+      bulkResult = null
+      return
+    }
+    await runBulkDownload(bulkResult.playlistId, tracks)
   }
 
   function handleDownloadProgress(p: DownloadProgress): void {
@@ -983,7 +1031,7 @@
       next.delete(p.videoId)
       downloadPercent = next
     }
-    if (bulkProgress) bulkProgress = { done: p.done, total: p.total, currentTitle: p.title }
+    if (bulkProgress) bulkProgress = { ...bulkProgress, done: p.done, total: p.total, currentTitle: p.title }
   }
 
   // ---- library view (Phase B: native via page-proxy) -----------------------
@@ -2782,8 +2830,16 @@
     likeOverrides = next
   }
 
-  function rememberLikedMusic(tracks: SearchResult[]): void {
-    likedMusicIds = new Set(tracks.filter((t) => !t.unavailable).map((t) => t.id))
+  // A partial list (a continuation page failed) only adds ids: replacing
+  // the set with it would empty the hearts of every liked track past the
+  // failed page.
+  function rememberLikedMusic(tracks: SearchResult[], partial = false): void {
+    const ids = tracks.filter((t) => !t.unavailable).map((t) => t.id)
+    likedMusicIds = partial ? new Set([...likedMusicIds, ...ids]) : new Set(ids)
+  }
+  // `partial` arrives from main as an optional field of the playlist result.
+  function isPartial(data: unknown): boolean {
+    return !!(data as { partial?: boolean } | null)?.partial
   }
 
   // Bumped whenever the account may have changed (connect, disconnect,
@@ -2802,7 +2858,7 @@
     try {
       const data = await window.api.metadata.playlist('VLLM')
       if (gen !== accountGen) return
-      rememberLikedMusic(data.tracks)
+      rememberLikedMusic(data.tracks, isPartial(data))
     } catch (err) {
       console.warn('[likes] Liked Music prefetch failed:', err)
     }
@@ -2976,26 +3032,46 @@
   // + toasts on failure. Guarded to the open editable playlist; setVideoId is
   // the row id edit_playlist needs.
   async function removeTrackFromOpenPlaylist(track: SearchResult): Promise<void> {
-    if (!playlistView || !openPlaylistId || !track.setVideoId) return
+    // The playlist is captured BEFORE the confirm: whatever happens to the
+    // view meanwhile, the edit goes to this playlist and nowhere else.
+    const id = openPlaylistId
+    const setVideoId = track.setVideoId
+    if (!playlistView || !id || !setVideoId) return
     const ok = await askConfirm(t('confirm.removeFromPlaylist', { title: track.title }), {
       danger: true,
       confirmLabel: t('ctx.removeFromPlaylist')
     })
     if (!ok) return
-    // Snapshot for revert, then drop the row optimistically.
-    const prevTracks = playlistView.tracks
-    const next = prevTracks.filter((tk) => tk.setVideoId !== track.setVideoId)
-    playlistView = { ...playlistView, tracks: next }
-    syncPlayingSourceList()
-    const done = await window.api.playlist.removeTrack(
-      openPlaylistId,
-      track.id,
-      track.setVideoId
-    )
+    // Drop the row optimistically, only from the view of that playlist.
+    let removedAt = -1
+    if (playlistView && openPlaylistId === id) {
+      removedAt = playlistView.tracks.findIndex((tk) => tk.setVideoId === setVideoId)
+      if (removedAt >= 0) {
+        playlistView = { ...playlistView, tracks: playlistView.tracks.filter((_, i) => i !== removedAt) }
+        syncPlayingSourceList()
+      }
+    }
+    // Unavailable rows carry a synthetic `__unavail__…` id; main removes
+    // them by setVideoId alone.
+    let done = false
+    try {
+      done = await window.api.playlist.removeTrack(id, track.id, setVideoId)
+    } catch (err) {
+      console.warn('[playlist] remove failed:', err)
+    }
     if (!done) {
-      // Restore the row in its original place and tell the user.
-      if (playlistView) {
-        playlistView = { ...playlistView, tracks: prevTracks }
+      // Put the row back where it was, but only into the same playlist and
+      // only if it isn't there already (a reload meanwhile). Another
+      // playlist opened meanwhile is left alone: just the toast.
+      if (
+        removedAt >= 0 &&
+        playlistView &&
+        openPlaylistId === id &&
+        !playlistView.tracks.some((tk) => tk.setVideoId === setVideoId)
+      ) {
+        const tracks = playlistView.tracks.slice()
+        tracks.splice(Math.min(removedAt, tracks.length), 0, track)
+        playlistView = { ...playlistView, tracks }
         syncPlayingSourceList()
       }
       showToast(t('toast.removeFromPlaylistFailed'))
@@ -3303,6 +3379,10 @@
     // that would otherwise leave dev-tools or Electron itself trying to
     // do something with the click.
     const onMouse = (e: MouseEvent): void => {
+      if ((e.button === 3 || e.button === 4) && modalOpen()) {
+        e.preventDefault()
+        return
+      }
       if (e.button === 3) {
         e.preventDefault()
         goBack()
@@ -3900,6 +3980,8 @@
     userPlayGen++
     pending = null
     resolvingId = null
+    bulkGen++
+    bulkResult = null
     failedKeys.clear()
     failStreak = 0
     recovery = null
@@ -4119,6 +4201,7 @@
     openPlaylistId = id
     playlistLoading = true
     playlistError = null
+    playlistPartial = false
     // Reset per-playlist override state — it's recomputed below from
     // whatever's persisted in config for this id.
     playlistPinned = new Set()
@@ -4290,7 +4373,7 @@
     try {
       const data = await window.api.metadata.playlist(id)
       // Id-keyed global state: fine to record even if this load went stale.
-      if (isLikedMusicId(id)) rememberLikedMusic(data.tracks)
+      if (isLikedMusicId(id)) rememberLikedMusic(data.tracks, isPartial(data))
       if (!tk.isCurrent()) return false
       // Apply the user's saved override (reshuffle / drag / pin) on
       // top of YT's natural order. Liked Music is special-cased to
@@ -4308,6 +4391,8 @@
         thumbnail: finalThumb,
         tracks: merged
       }
+      playlistPartial = isPartial(data)
+      if (playlistPartial) console.warn(`[playlist] ${id} loaded partially: ${data.tracks.length} tracks`)
       // Once we have the track list, check which of them are already on
       // disk so the download badges render in the correct state.
       void refreshDownloadStatus(merged)
@@ -6562,7 +6647,21 @@
                            is on disk. Hidden on Downloaded view because by
                            definition everything is already cached there. -->
                       {#if !isDownloadedId(openPlaylistId) && !isRadioId(openPlaylistId)}
-                        {#if bulkProgress}
+                        {#if bulkCancelling}
+                          <!-- Cancel pressed: disabled until the old batch
+                               has really stopped, so a second click can't
+                               start a batch next to it. -->
+                          <button
+                            class="dl-icon-btn busy"
+                            disabled
+                            aria-label={t('downloads.cancellingBulk')}
+                            title={t('downloads.cancellingBulk')}
+                          >
+                            <span class="busy-content">
+                              <span class="spinner spinner-inline"></span>
+                            </span>
+                          </button>
+                        {:else if bulkProgress && bulkProgress.playlistId === openPlaylistId}
                           <!-- During a bulk download, the chip is clickable
                                and cancels the rest of the batch. Hover
                                swaps the spinner+count for a big ✕ so the
@@ -6584,11 +6683,14 @@
                                listed twice downloads once: neither counts. -->
                           {@const pendingCount = pendingDownloads(playlistView.tracks, downloadedIds).length}
                           {#if pendingCount > 0}
+                            <!-- Another playlist's batch is running: one at
+                                 a time. -->
                             <button
                               class="dl-icon-btn"
                               onclick={downloadCurrentPlaylist}
-                              aria-label={t('playlist.download.bulk', { n: pendingCount })}
-                              title={t('playlist.download.bulk', { n: pendingCount })}
+                              disabled={bulkBusy}
+                              aria-label={bulkBusy ? t('downloads.otherBulk') : t('playlist.download.bulk', { n: pendingCount })}
+                              title={bulkBusy ? t('downloads.otherBulk') : t('playlist.download.bulk', { n: pendingCount })}
                             >
                               <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
                                 <path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z" />
@@ -6634,7 +6736,7 @@
                       {/if}
                     </div>
 
-                    {#if bulkResult}
+                    {#if bulkResult && bulkResult.playlistId === openPlaylistId}
                       <div class="bulk-result" class:has-fail={bulkResult.failed.length > 0}>
                         <div class="bulk-result-line">
                           {t('downloads.summary.ok', {
@@ -6653,6 +6755,26 @@
                           {/if}
                           <button class="dl-bulk dismiss" onclick={() => (bulkResult = null)}>
                             {t('downloads.summary.dismiss')}
+                          </button>
+                        </div>
+                      </div>
+                    {/if}
+                    {#if playlistPartial}
+                      {@const partialId = openPlaylistId}
+                      <div class="bulk-result has-fail" role="status">
+                        <div class="bulk-result-line">{t('playlist.partial')}</div>
+                        <div class="bulk-result-actions">
+                          <button
+                            class="dl-bulk retry"
+                            onclick={() => {
+                              // The full list replaces the partial one under
+                              // the player too.
+                              if (partialId) void loadPlaylistData(partialId).then((ok) => {
+                                if (ok) syncPlayingSourceList()
+                              })
+                            }}
+                          >
+                            {t('err.retry')}
                           </button>
                         </div>
                       </div>
@@ -6737,20 +6859,26 @@
                   ondragend={onRowDragEnd}
                   animate:flip={{ duration: motion(240), easing: quintOut }}
                 >
+                  <!-- Unavailable rows are aria-disabled, not disabled: a
+                       disabled button gets no contextmenu event, and the
+                       menu's «Remove from playlist» is how such a row is
+                       cleaned up. playTrack refuses them anyway. -->
                   <button
                     class="track-row"
                     class:current={playing?.id === r.id}
-                    onclick={() =>
-                      playTrack(r, playlistView!.tracks, {
+                    onclick={() => {
+                      if (r.unavailable) return
+                      void playTrack(r, playlistView!.tracks, {
                         id: openPlaylistId ?? undefined,
                         title: playlistView!.title
-                      })}
+                      })
+                    }}
                     oncontextmenu={(e) =>
                       openCtxMenu(e, r, playlistView!.tracks, {
                         id: openPlaylistId ?? undefined,
                         title: playlistView!.title
                       })}
-                    disabled={r.unavailable}
+                    aria-disabled={r.unavailable ? 'true' : undefined}
                     title={r.unavailable ? t('track.unavailable') : undefined}
                   >
                     <span class="row-num" aria-hidden="true">
@@ -11557,7 +11685,7 @@
     text-align: left;
   }
 
-  .track-row:hover:not(:disabled) {
+  .track-row:hover:not(:disabled):not([aria-disabled='true']) {
     background: var(--surface-hover);
   }
 
