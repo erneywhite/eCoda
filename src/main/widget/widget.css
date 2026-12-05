@@ -567,6 +567,12 @@ img.off {
   transition: color 400ms ease;
 }
 
+/* A custom gradient can run from light to dark under white text; a soft
+   shadow keeps the light end readable. Dark text needs no shadow. */
+#stage.plate-custom:not(.dark-text) .w:not(.v-text) :is(.title, .artist, .time, .next) {
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
 #stage.dark-text .w:not(.v-text) .title {
   color: #14121a;
 }
