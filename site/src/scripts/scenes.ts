@@ -97,6 +97,9 @@ export function initScenes(data: SceneData) {
       secBtn.focus();
     }
   });
+  // При загрузке подписи рельсы выезжают на пару секунд: видно, что это разделы.
+  rail.classList.add('peek');
+  window.setTimeout(() => rail.classList.remove('peek'), 2800);
   const markSection = (id: string | null) => {
     railLinks.forEach((a) => a.classList.toggle('on', a.dataset.railLink === id));
     secLinks.forEach((a) => a.classList.toggle('on', a.dataset.secLink === id));
@@ -112,19 +115,8 @@ export function initScenes(data: SceneData) {
         onToggle: (s) => s.isActive && markSection(id),
       }),
     );
-    // Рельса появляется после героя и прячется у подвала.
-    triggers.push(
-      ScrollTrigger.create({
-        trigger: `#${list[0]}`,
-        start: 'top 70%',
-        endTrigger: '.foot',
-        end: 'top 60%',
-        onToggle: (s) => {
-          rail.classList.toggle('shown', s.isActive);
-          if (!s.isActive) markSection(null);
-        },
-      }),
-    );
+    // Над первым разделом (герой) ни одна засечка не подсвечена.
+    triggers.push(ScrollTrigger.create({ trigger: `#${list[0]}`, start: 'top 50%', onLeaveBack: () => markSection(null) }));
     return () => triggers.forEach((t) => t.kill());
   }
 

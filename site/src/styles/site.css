@@ -352,13 +352,6 @@ h2 {
   align-items: flex-end;
   gap: 2px;
   translate: 0 -50%;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.3s var(--ease-out);
-}
-.rail.shown {
-  opacity: 1;
-  pointer-events: auto;
 }
 .rail a {
   display: flex;
@@ -400,6 +393,23 @@ h2 {
 .rail a:focus-visible span {
   opacity: 1;
   translate: 0 0;
+}
+/* Наведение на рельсу или первые секунды после загрузки: видны все подписи,
+   под курсором и текущая ярче. */
+.rail:hover span,
+.rail:focus-within span,
+.rail.peek span {
+  opacity: 0.75;
+  translate: 0 0;
+}
+.rail a.on span,
+.rail a:hover span {
+  color: var(--accent);
+}
+.rail:hover a:hover span,
+.rail a:focus-visible span {
+  opacity: 1;
+  color: var(--ink-1);
 }
 /* Рельса только там, где ей хватает поля справа от текста и есть мышь. */
 @media (min-width: 1320px) and (pointer: fine) {
