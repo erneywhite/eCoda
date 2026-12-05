@@ -439,7 +439,7 @@ export function initScenes(data: SceneData) {
   const obsFrame = $<HTMLIFrameElement>('[data-obs-frame]', obs);
   const viewBtns = $$<HTMLButtonElement>('[data-wview]');
   const plateBtns = $$<HTMLButtonElement>('[data-wplate]');
-  const ANCHOR: Record<string, string> = { card: 'bottom-left', strip: 'bottom', cover: 'bottom-right', text: 'bottom-left' };
+  const ANCHOR: Record<string, string> = { card: 'bottom-left', strip: 'bottom', cover: 'top-left', text: 'bottom-left' };
   const PLATE: Record<string, Record<string, unknown>> = {
     cover: { plateMode: 'cover' },
     dark: { plateMode: 'dark' },
@@ -492,11 +492,40 @@ export function initScenes(data: SceneData) {
   viewBtns.forEach((b) => b.addEventListener('click', () => ((manual.view = true), setView(b.dataset.wview!))));
   plateBtns.forEach((b) => b.addEventListener('click', () => ((manual.plate = true), setPlate(b.dataset.wplate!))));
 
+  // Чат: реплики раз в пару секунд, на смену трека кто-нибудь спрашивает, что играет.
+  const chatBox = $('[data-chat]', obs);
+  const chatList = $('[data-chat-list]', obs);
+  const chat = JSON.parse(chatBox.dataset.chatLines!) as { users: string[]; lines: string[]; ask: string; answer: string };
+  const NICK_COLORS = ['#ff9a5c', '#4fd1c5', '#b5e655', '#c97df6', '#ff6dc8', '#6fb6ff', '#ffd36e', '#f086a7'];
+  let chatN = 0;
+  function say(text: string, user = chat.users[chatN % chat.users.length], animate = true) {
+    chatN++;
+    const li = document.createElement('li');
+    const nick = document.createElement('i');
+    nick.textContent = user;
+    nick.style.color = NICK_COLORS[chat.users.indexOf(user) % NICK_COLORS.length];
+    li.append(nick, text);
+    chatList.append(li);
+    while (chatList.children.length > 9) chatList.firstElementChild!.remove();
+    if (animate) gsap.from(li, { autoAlpha: 0, y: 14, duration: 0.35, ease: 'power2.out' });
+  }
+  // Сразу несколько сообщений, чтобы чат не начинался пустым.
+  for (let i = 0; i < 4; i++) say(chat.lines[i], undefined, false);
+  let lineN = 4;
+  const nextLine = () => say(chat.lines[lineN++ % chat.lines.length]);
+  const raccoon = $('[data-raccoon]', obs);
+
   function streamScene(motion: boolean) {
     if (!motion) {
       post({ type: 'run', on: false });
       return;
     }
+    // Енот качает головой в такт бочке спектра (120 ударов в минуту).
+    const bob = gsap.timeline({ repeat: -1, paused: true, defaults: { ease: 'sine.inOut' } });
+    bob.to(raccoon, { y: '4%', rotation: -3, duration: 0.25 }).to(raccoon, { y: '0%', rotation: 0, duration: 0.25 })
+      .to(raccoon, { y: '4%', rotation: 3, duration: 0.25 }).to(raccoon, { y: '0%', rotation: 0, duration: 0.25 });
+    const talk = gsap.timeline({ repeat: -1, paused: true });
+    talk.call(nextLine, [], 2.3);
     const views = viewBtns.map((b) => b.dataset.wview!);
     const plates = plateBtns.map((b) => b.dataset.wplate!);
     let step = 0;
@@ -506,6 +535,10 @@ export function initScenes(data: SceneData) {
       () => {
         step++;
         post({ type: 'next' });
+        if (step % 2 === 1) {
+          gsap.delayedCall(1.2, () => say(chat.ask));
+          gsap.delayedCall(2.4, () => say(chat.answer));
+        }
         if (!manual.view && step % 2 === 0) setView(views[(step / 2) % views.length]);
         if (!manual.plate && step % 3 === 0) setPlate(plates[(step / 3) % plates.length]);
       },
@@ -518,13 +551,13 @@ export function initScenes(data: SceneData) {
       end: 'bottom top',
       onToggle: (s) => {
         post({ type: 'run', on: s.isActive });
-        if (s.isActive) tl.play();
-        else tl.pause();
+        [tl, bob, talk].forEach((x) => (s.isActive ? x.play() : x.pause()));
       },
     });
     return () => {
       st.kill();
-      tl.kill();
+      [tl, bob, talk].forEach((x) => x.kill());
+      gsap.set(raccoon, { clearProps: 'transform' });
     };
   }
 

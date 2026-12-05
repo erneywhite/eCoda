@@ -60,6 +60,9 @@ export interface Strings {
     frame: string;
     note: string;
     points: Point[];
+    /** Выдуманный чат стрима: ники, реплики и пара на смену трека. */
+    chat: { title: string; users: string[]; lines: string[]; ask: string; answer: string };
+    cam: string;
   };
   steady: { title: string; text: string; lost: string; back: string; resumed: string };
   comfort: { title: string; items: ComfortItem[]; settingsAlt: string; settingsCaption: string };
@@ -182,7 +185,28 @@ export const strings: Record<Lang, Strings> = {
       background: 'Background',
       plates: ['From cover', 'Dark', 'Light', 'Gradient'],
       frame: 'Demo of the eCoda widget in an OBS scene',
-      note: 'This is the widget’s real code with made-up tracks.',
+      note: 'This is the widget’s real code with made-up tracks. The chat is made up too.',
+      chat: {
+        title: 'Stream chat',
+        users: ['nightowl', 'pixel_fox', 'mira.wav', 'lofi_dan', 'kettle', 'zuzu', 'rainy_77', 'bassbox'],
+        lines: [
+          'wow, nice player 👀',
+          'hi YouTube!',
+          'what app is that?',
+          'the visualizer actually follows the music',
+          'this playlist is a vibe',
+          'the colours change with the cover 😍',
+          'turn it up!',
+          'is it free?',
+          'eCoda, I think',
+          'raccoon is vibing 🦝',
+          'love the strip view',
+          'gg',
+        ],
+        ask: 'what’s this track?',
+        answer: 'it’s on the widget 🙂',
+      },
+      cam: 'Streamer camera',
       points: [
         { title: 'In OBS', text: 'A Browser source the size of your scene, 1920 × 1080. Put the widget in any of nine spots and scale it from 50 to 150 %.' },
         { title: 'When to show it', text: 'All the time, or for a few seconds after the track changes. It can hide while the music is paused.' },
@@ -378,7 +402,28 @@ export const strings: Record<Lang, Strings> = {
       background: 'Фон',
       plates: ['Из обложки', 'Тёмный', 'Светлый', 'Градиент'],
       frame: 'Демонстрация виджета eCoda в сцене OBS',
-      note: 'Это настоящий код виджета, треки выдуманные.',
+      note: 'Это настоящий код виджета, треки выдуманные. Чат тоже.',
+      chat: {
+        title: 'Чат стрима',
+        users: ['nightowl', 'pixel_fox', 'mira.wav', 'lofi_dan', 'kettle', 'zuzu', 'rainy_77', 'bassbox'],
+        lines: [
+          'вау, крутой плеер 👀',
+          'привет ютуб!',
+          'что за прога?',
+          'визуализатор прям под музыку',
+          'кайфовый плейлист',
+          'цвет меняется под обложку 😍',
+          'сделай погромче!',
+          'а это бесплатно?',
+          'eCoda вроде',
+          'енот качает 🦝',
+          'полоска снизу топ',
+          'лайк',
+        ],
+        ask: 'что за трек?',
+        answer: 'на виджете же написано 🙂',
+      },
+      cam: 'Камера стримера',
       points: [
         { title: 'В OBS', text: 'Источник «Браузер» размером со сцену, 1920 × 1080. Виджет ставится в одну из девяти точек экрана, размер от 50 до 150 %.' },
         { title: 'Когда показывать', text: 'Всё время или несколько секунд после смены трека. На паузе может прятаться.' },

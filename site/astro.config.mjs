@@ -24,6 +24,7 @@ export default defineConfig({
   site: SITE_URL || undefined,
   build: { format: 'directory' },
   trailingSlash: 'ignore',
+  devToolbar: { enabled: false },
   vite: { define: { __APP_VERSION__: JSON.stringify(appVersion) } },
   integrations: [
     {
