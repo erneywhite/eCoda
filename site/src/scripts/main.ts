@@ -1,13 +1,15 @@
-// Скрипт страницы. shortcut: пока только скачивание и счётчики; сцены с анимациями
-// (GSAP + Lenis) добавятся вместе с вёрсткой.
+// Скрипт страницы: кнопки скачивания под систему, счётчики с GitHub и живые сцены.
+import { initScenes, type SceneData } from './scenes';
 import { fetchStats, mergeStats, showStars, showDownloads, OSES, type Stats, type OsKey } from '../lib/stats';
-import { assetUrl } from '../lib/links';
+import { assetUrl, installerName } from '../lib/links';
 
-type PageData = {
+type PageData = SceneData & {
   version: string;
   repo: string;
   stats: Stats;
   dlForms: Record<string, string>;
+  ctaFor: string;
+  ctaMobile: string;
 };
 
 const data: PageData = JSON.parse(document.getElementById('page-data')!.textContent!);
@@ -35,11 +37,22 @@ const mine: OsKey | null = os === 'windows' || os === 'macos' ? os : null;
 function applyVersion(v: string) {
   $$('[data-version]').forEach((el) => (el.textContent = v));
   $$<HTMLAnchorElement>('a[data-asset]').forEach((a) => (a.href = assetUrl(a.dataset.asset as OsKey, v)));
+  $$('[data-file]').forEach((el) => (el.textContent = installerName[el.dataset.file as OsKey](v)));
   const cta = $<HTMLAnchorElement>('[data-cta]');
   if (cta && mine) cta.href = assetUrl(mine, v);
 }
 
-if (mine) $(`.os[data-os="${mine}"]`)?.classList.add('mine');
+const OS_NAME: Record<OsKey, string> = { windows: 'Windows', macos: 'macOS' };
+const ctaLabel = $('[data-cta-label]');
+if (mine) {
+  $(`.os[data-os="${mine}"]`)?.classList.add('mine');
+  if (ctaLabel) ctaLabel.textContent = `${data.ctaFor} ${OS_NAME[mine]}`;
+} else {
+  // Телефон или Linux: установщика под эту систему нет, ведём к карточкам скачивания.
+  const cta = $<HTMLAnchorElement>('[data-cta]');
+  if (cta) cta.href = '#download';
+  if (ctaLabel && os === 'mobile') ctaLabel.textContent = data.ctaMobile;
+}
 applyVersion(data.version);
 
 // Сайт заливается руками и может отстать от выпусков, поэтому цифры и версия берутся
@@ -121,3 +134,5 @@ async function siteStats(): Promise<(Stats & { updated?: number }) | null> {
   if (fresh || file) writeStats(localStorage, LAST, mergeStats(fresh, file, stored));
   applyStats(best);
 })();
+
+initScenes(data);

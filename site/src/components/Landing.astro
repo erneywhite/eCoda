@@ -1,16 +1,36 @@
 ---
-// shortcut: каркас страницы — только скачивание, счётчики и разметка для поисковиков.
-// Вёрстка, тексты и анимации появятся после обновлённого README и скриншотов.
+import { Image } from 'astro:assets';
 import Base from '../layouts/Base.astro';
 import { strings, type Lang } from '../i18n/strings';
-import { buildVersion, assetUrl, buildStats, REPO } from '../lib/release';
+import { buildVersion, assetUrl, buildStats, installerName, REPO, KOFI } from '../lib/release';
 import { showStars, showDownloads, OSES, type OsKey } from '../lib/stats';
+import { covers, BRAND, SUNSET, MONO_INDEX, rgbOf } from '../lib/covers';
+import { EQ_GEOMETRY, EQ_BANDS } from '../lib/eq';
+import { svg } from '../lib/icons';
+
+import homeEn from '../../../docs/screenshots/home.png';
+import homeRu from '../../../docs/screenshots/home-ru.png';
+import playlistEn from '../../../docs/screenshots/playlist.png';
+import playlistRu from '../../../docs/screenshots/playlist-ru.png';
+import soundEn from '../../../docs/screenshots/settings-sound.png';
+import soundRu from '../../../docs/screenshots/settings-sound-ru.png';
+import generalEn from '../../../docs/screenshots/settings-general.png';
+import generalRu from '../../../docs/screenshots/settings-general-ru.png';
+import miniSquare from '../../../docs/screenshots/mini-square.png';
+import miniStrip from '../../../docs/screenshots/mini-compact.png';
+import wordmark from '../../../src/renderer/src/assets/wordmark.png';
+import sunsetBlur from '../assets/ambient-sunset.webp';
 
 interface Props {
   lang: Lang;
 }
 const { lang } = Astro.props;
 const t = strings[lang];
+const ru = lang === 'ru';
+const shots = ru
+  ? { home: homeRu, playlist: playlistRu, sound: soundRu, general: generalRu }
+  : { home: homeEn, playlist: playlistEn, sound: soundEn, general: generalEn };
+const other = ru ? '/' : '/ru/';
 const v = buildVersion();
 const stats = await buildStats();
 const nf = new Intl.NumberFormat(t.htmlLang);
@@ -19,13 +39,46 @@ const dlWord = (n: number) => t.download.countForms[pr.select(n)] ?? t.download.
 const dlOf = (os: OsKey) => stats.downloads?.[os] ?? 0;
 const starsOn = showStars(stats.stars);
 const dlOn = showDownloads(stats.downloads);
-const osLabel: Record<OsKey, string> = { windows: t.download.windows, macos: t.download.macos };
+const osInfo: Record<OsKey, { name: string; label: string; size: string; icon: string; note: string; ext: string }> = {
+  windows: { name: 'Windows', label: t.download.windows, size: t.download.size.windows, icon: 'windows', note: t.download.winNote, ext: '.exe' },
+  macos: { name: 'macOS', label: t.download.macos, size: t.download.size.macos, icon: 'apple', note: t.download.macNote, ext: '.dmg' },
+};
 
-// Данные для скрипта страницы: версия сборки, репозиторий, цифры сборки и формы слова.
-const pageData = JSON.stringify({ version: v, repo: REPO, stats, dlForms: t.download.countForms });
+// |слово| в заголовке → акцентный цвет.
+const accentize = (s: string) => s.replace(/\|([^|]+)\|/g, '<span class="acc">$1</span>');
+// `путь` в ответах FAQ → <code>. Тексты свои, но экранируем на всякий случай.
+const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const rich = (s: string) => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>');
+
+const geo = EQ_GEOMETRY[lang];
+// 1em в наложении = 16 px кадра. У элементов со своим размером шрифта em считается от него: делим.
+const em = (px: number, fs = 1) => `${(px / 16 / fs).toFixed(4)}em`;
+const FS = { hint: 0.8125, band: 0.68 };
+const credits = t.footer.credits
+  .replace('{artist}', '<a href="https://t.me/S_O_R_A_S" rel="noopener">S·O·R·A·S</a>')
+  .replace('{ytdlp}', '<a href="https://github.com/yt-dlp/yt-dlp" rel="noopener">yt-dlp</a>')
+  .replace('{ytjs}', '<a href="https://github.com/LuanRT/YouTube.js" rel="noopener">youtubei.js</a>');
+
+// Данные для скрипта страницы.
+const pageData = JSON.stringify({
+  version: v,
+  repo: REPO,
+  stats,
+  dlForms: t.download.countForms,
+  ctaFor: t.hero.ctaFor,
+  ctaMobile: t.hero.ctaMobile,
+  covers: covers.map((c) => ({ ...c, rgb: rgbOf(c.accent) })),
+  mono: MONO_INDEX,
+  brand: { ...BRAND, rgb: rgbOf(BRAND.accent) },
+  sunset: { ...SUNSET, rgb: rgbOf(SUNSET.accent) },
+  hint: t.sound.hint,
+  presets: t.sound.presets,
+  seconds: t.sound.seconds,
+  steady: { lost: t.steady.lost, back: t.steady.back, resumed: t.steady.resumed },
+});
 
 // Структурированные данные для поисковиков и ИИ: программа, сайт и вопросы.
-const pageUrl = Astro.site ? new URL(lang === 'ru' ? '/ru/' : '/', Astro.site).href : undefined;
+const pageUrl = Astro.site ? new URL(ru ? '/ru/' : '/', Astro.site).href : undefined;
 const graph: object[] = [
   {
     '@type': 'SoftwareApplication',
@@ -43,43 +96,316 @@ const graph: object[] = [
     image: Astro.site ? new URL('/img/icon-512.png', Astro.site).href : undefined,
     inLanguage: ['en', 'ru'],
     author: { '@type': 'Person', name: 'Erney White', url: 'https://github.com/erneywhite' },
+    featureList: [t.colour.title, t.music.title, t.sound.title, t.mini.title, t.steady.title].map((s) => s.replace(/\|/g, '')),
   },
   { '@type': 'WebSite', name: 'eCoda', url: Astro.site?.href, inLanguage: t.htmlLang },
-];
-if (t.faq.items.length) {
-  graph.push({
+  {
     '@type': 'FAQPage',
     inLanguage: t.htmlLang,
-    mainEntity: t.faq.items.map((f) => ({ '@type': 'Question', name: f.q, acceptedAnswer: { '@type': 'Answer', text: f.a } })),
-  });
-}
+    mainEntity: t.faq.items.map((f) => ({
+      '@type': 'Question',
+      name: f.q,
+      acceptedAnswer: { '@type': 'Answer', text: f.a.join(' ').replace(/`/g, '') },
+    })),
+  },
+];
 const jsonLd = JSON.stringify({ '@context': 'https://schema.org', '@graph': graph });
 ---
 
 <Base t={t}>
   <script slot="head" type="application/ld+json" set:html={jsonLd} />
-  <header>
-    <a href={`https://github.com/${REPO}`} data-stars hidden={!starsOn}>GitHub ★ <span data-stars-n>{starsOn ? nf.format(stats.stars!) : ''}</span></a>
-    <a href={lang === 'ru' ? '/' : '/ru/'}>{lang === 'ru' ? 'EN' : 'RU'}</a>
+  <a class="skip" href="#main">{t.nav.skip}</a>
+
+  <!-- Фон страницы: размытые «обложки», между ними страница перетекает при прокрутке. -->
+  <div class="ambient" aria-hidden="true">
+    <div class="amb amb-brand" data-amb="brand"></div>
+    <div class="amb amb-sunset" data-amb="sunset"><img src={sunsetBlur.src} alt="" /></div>
+    {covers.map((c, i) => <div class="amb amb-cover" data-amb={`c${i}`} style={`--a:${c.accent};--b:${c.accent2}`} />)}
+    <div class="amb-shade"></div>
+  </div>
+
+  <header class="top" data-top>
+    <nav class="pill" aria-label="eCoda">
+      <a class="logo" href={ru ? '/ru/' : '/'} aria-label="eCoda">
+        <Image src={wordmark} alt="eCoda" width={110} densities={[1, 2]} loading="eager" />
+      </a>
+      <div class="links">
+        <a href="#colour">{t.nav.features}</a>
+        <a href="#download">{t.nav.download}</a>
+        <a href="#faq">{t.nav.faq}</a>
+      </div>
+      <a class="stars" href={`https://github.com/${REPO}`} data-stars hidden={!starsOn} rel="noopener">
+        <Fragment set:html={svg('github')} /><span class="stars-n"><Fragment set:html={svg('star', 'ic ic-star')} /><span data-stars-n>{starsOn ? nf.format(stats.stars!) : ''}</span></span>
+      </a>
+      <a class="lang" href={other} hreflang={ru ? 'en' : 'ru'} lang={ru ? 'en' : 'ru'}>
+        <Fragment set:html={svg('lang')} /><span class="lang-long">{t.nav.lang}</span><span class="lang-short">{t.nav.langShort}</span>
+      </a>
+    </nav>
   </header>
-  <main>
-    <h1>eCoda</h1>
-    <p>{t.description}</p>
-    <a data-cta href={`https://github.com/${REPO}/releases/latest`}><span data-cta-label>{t.download.title}</span></a>
-    <section id="download">
-      <h2>{t.download.title} <span data-version>{v}</span></h2>
-      {
-        OSES.map((os) => (
-          <div class="os" data-os={os}>
-            <a href={assetUrl(os, v)} data-asset={os}>{osLabel[os]}</a>
-            <span data-dl={os} hidden={!dlOn}>
-              <span data-dl-n>{nf.format(dlOf(os))}</span> <span data-dl-w>{dlWord(dlOf(os))}</span>
-            </span>
+
+  <main id="main">
+    <!-- ── Герой ──────────────────────────────────────────────────────── -->
+    <section class="hero" data-palette="sunset" data-hero>
+      <div class="wrap hero-in">
+        <h1 data-split set:html={accentize(t.hero.title)} />
+        <p class="lead" data-hero-fade>{t.hero.lead}</p>
+        <div class="btns" data-hero-fade>
+          <a class="btn btn-main" data-cta href={`https://github.com/${REPO}/releases/latest`}>
+            <Fragment set:html={svg('download')} /><span data-cta-label>{t.hero.ctaAny}</span>
+          </a>
+          <a class="btn btn-ghost" href="#download">{t.hero.other}</a>
+        </div>
+        <p class="meta" data-hero-fade>v<span data-version>{v}</span> · Windows · macOS · {t.hero.meta}</p>
+      </div>
+      <figure class="hero-shot" data-hero-shot>
+        <Image src={shots.home} alt={t.hero.shotAlt} widths={[720, 1080, 1342]} sizes="(min-width: 1180px) 1100px, 94vw" loading="eager" fetchpriority="high" />
+      </figure>
+    </section>
+
+    <!-- ── Красится под обложку ───────────────────────────────────────── -->
+    <section class="scene colour" id="colour" data-colour>
+      <div class="colour-pin" data-colour-pin>
+        <div class="wrap colour-grid">
+          <div class="copy" data-reveal>
+            <h2 set:html={accentize(t.colour.title)} />
+            <p>{t.colour.text}</p>
+            <div class="swatches" aria-hidden="true">
+              <span class="sw"><i class="sw-a"></i>{t.colour.accent} <b data-hex-a>{covers[0].accent}</b></span>
+              <span class="sw"><i class="sw-b"></i><b data-hex-b>{covers[0].accent2}</b></span>
+            </div>
+            <p class="mono-note" data-mono-note hidden>{t.colour.mono}</p>
           </div>
-        ))
-      }
+          <div class="np" data-np>
+            <div class="np-cover">
+              {covers.map((c, i) => <div class="np-art" data-art={i} style={`background:${c.art}`} />)}
+            </div>
+            <div class="np-meta">
+              <span class="np-label">{t.colour.nowPlaying}</span>
+              <h3 data-np-title>{covers[0].title}</h3>
+              <p data-np-artist>{covers[0].artist}</p>
+            </div>
+            <div class="np-bar"><i data-np-fill></i></div>
+            <div class="np-times"><span data-np-cur>0:00</span><span data-np-dur>{covers[0].time}</span></div>
+            <div class="np-ctrls">
+              <span class="np-b" aria-hidden="true"><Fragment set:html={svg('heart')} /></span>
+              <span class="np-play" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 5h3v14H8zM13 5h3v14h-3z" /></svg></span>
+              <button class="np-b np-next" type="button" data-np-next aria-label={t.colour.next} title={t.colour.next}>
+                <Fragment set:html={svg('next')} />
+              </button>
+            </div>
+            <div class="np-queue">
+              <h4>{t.colour.upNext}</h4>
+              <ul data-np-queue></ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Твоя музыка ────────────────────────────────────────────────── -->
+    <section class="scene music" id="music" data-palette="sunset">
+      <div class="wrap">
+        <div class="copy copy-wide" data-reveal>
+          <h2 set:html={accentize(t.music.title)} />
+          <p>{t.music.text}</p>
+        </div>
+        <div class="music-stage">
+          <figure class="shot" data-reveal>
+            <Image src={shots.playlist} alt={t.music.shotAlt} widths={[720, 1080, 1342]} sizes="(min-width: 1180px) 1000px, 94vw" />
+          </figure>
+          <div class="queue-card" data-queue aria-hidden="true">
+            <h4>{t.music.upNext}</h4>
+            <ul class="q-list">
+              <li class="q-row q-now"><i class="q-art" style={`background:${covers[0].art}`}></i><span><b>{covers[0].title}</b><em>{covers[0].artist}</em></span><span class="q-eq"><i></i><i></i><i></i></span></li>
+              <li class="q-row"><i class="q-art" style={`background:${covers[1].art}`}></i><span><b>{covers[1].title}</b><em>{covers[1].artist}</em></span><small>{covers[1].time}</small></li>
+            </ul>
+            <div class="q-similar" data-q-similar>
+              <h5>{t.music.similar}</h5>
+              <ul class="q-list">
+                {[2, 3, 0].map((i) => <li class="q-row"><i class="q-art" style={`background:${covers[i].art}`}></i><span><b>{covers[i].title}</b><em>{covers[i].artist}</em></span><small>{covers[i].time}</small></li>)}
+              </ul>
+            </div>
+          </div>
+        </div>
+        <ul class="points">
+          {t.music.points.map((p) => <li data-reveal><b>{p.title}</b><span>{p.text}</span></li>)}
+        </ul>
+      </div>
+    </section>
+
+    <!-- ── Звук: эквалайзер оживает прямо на скриншоте ────────────────── -->
+    <section class="scene sound" id="sound" data-palette="sunset">
+      <div class="wrap">
+        <div class="copy copy-wide" data-reveal>
+          <h2 set:html={accentize(t.sound.title)} />
+          <p>{t.sound.text}</p>
+        </div>
+        <figure class="shot shot-eq" data-eq data-reveal>
+          <div class="eq-frame">
+          <Image src={shots.sound} alt={t.sound.shotAlt} widths={[720, 1080, 1342]} sizes="(min-width: 1180px) 1100px, (min-width: 720px) 94vw, 180vw" data-eq-img />
+          <div class="eqo">
+            <div class="eqo-xf" style={`left:${em(geo.xf.x - 6)};top:${em(geo.xf.y - 10)};width:${em(geo.xf.labelRight - geo.xf.x + 8)};background:${geo.xf.bg}`}>
+              <span class="xf-track" style={`left:${em(6)};top:${em(10)};width:${em(geo.xf.w)}`}><i data-xf-fill></i><b data-xf-knob></b></span>
+              <span class="xf-val" data-xf-val>3 {t.sound.seconds}</span>
+            </div>
+            <span class="eqo-hint" style={`left:${em(geo.hint.x, FS.hint)};top:${em(geo.hint.y, FS.hint)};width:${em(geo.hint.w, FS.hint)};background:${geo.hint.bg}`} data-eq-hint>{t.sound.hint.replace('{p}', t.sound.presets[0])}</span>
+            <button class="eqo-sw" type="button" role="switch" aria-checked="false" aria-label="EQ" style={`left:${em(geo.sw.x)};top:${em(geo.sw.y)}`} data-eq-sw><i></i></button>
+            <div class="eqo-patch" style={`left:${em(geo.patch.x)};top:${em(geo.patch.y)};width:${em(geo.patch.w)};height:${em(geo.clipBottom - geo.patch.y)};background:linear-gradient(${geo.patch.bg[0]},${geo.patch.bg[1]})`}>
+              <div class="eqo-chips off" data-eq-chips style={`left:${em(geo.chips.x - geo.patch.x)};top:${em(geo.chips.y - geo.patch.y)};width:${em(geo.chips.w)}`}>
+                {t.sound.presets.map((p, i) => <button type="button" class:list={['chip', { on: i === 0 }]} data-preset={i} tabindex="-1">{p}</button>)}
+              </div>
+              <div class="eqo-bands off" data-eq-bands>
+                {EQ_BANDS.map((b, i) => (
+                  <div class="band" style={`left:${em(geo.bands.x0 + geo.bands.step * i - geo.patch.x - 15)}`}>
+                    <span class="band-v" style={`top:${em(geo.bands.valueY - geo.patch.y, FS.band)}`} data-band-v>0</span>
+                    <span class="band-t" style={`top:${em(geo.bands.trackY - geo.patch.y)}`}><b data-band-k></b></span>
+                    <span class="band-l" style={`top:${em(geo.bands.labelY - geo.patch.y, FS.band)}`}>{b}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+          </div>
+        </figure>
+        <p class="hint-line" data-reveal>{t.sound.eqHint}</p>
+      </div>
+    </section>
+
+    <!-- ── Мини-плеер ─────────────────────────────────────────────────── -->
+    <section class="scene mini" id="mini" data-palette="sunset">
+      <div class="wrap">
+        <div class="copy copy-wide" data-reveal>
+          <h2 set:html={accentize(t.mini.title)} />
+          <p>{t.mini.text}</p>
+        </div>
+        <div class="stage mini-stage" data-mini>
+          <button class="replay" type="button" data-mini-replay>{t.mini.replay}</button>
+          <div class="desk" aria-hidden="true"><div></div><div></div><div></div><div></div><div></div></div>
+          <div class="mini-win"><Image src={shots.home} alt="" widths={[720, 1080]} sizes="(min-width: 1180px) 900px, 90vw" /></div>
+          <Image class="mini-strip" src={miniStrip} alt={t.mini.stripAlt} densities={[1]} />
+          <Image class="mini-sq" src={miniSquare} alt={t.mini.squareAlt} densities={[1]} />
+          <span class="ripple" aria-hidden="true"></span>
+          <svg class="cursor" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 2l17 9.5-7.2 1.6L9.5 20z" fill="#fff" stroke="#111" stroke-width="1.4" stroke-linejoin="round" /></svg>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Не замолкает ───────────────────────────────────────────────── -->
+    <section class="scene steady" id="steady" data-palette="brand">
+      <div class="wrap steady-grid">
+        <div class="copy" data-reveal>
+          <h2 set:html={accentize(t.steady.title)} />
+          <p>{t.steady.text}</p>
+        </div>
+        <div class="steady-card" data-steady aria-hidden="true">
+          <div class="st-row">
+            <i class="st-art" style={`background:${covers[1].art}`}></i>
+            <span><b>{covers[1].title}</b><em>{covers[1].artist}</em></span>
+          </div>
+          <div class="st-bar"><i data-st-fill></i></div>
+          <div class="st-times"><span data-st-cur>1:21</span><span>{covers[1].time}</span></div>
+          <div class="st-status" data-st-status><Fragment set:html={svg('wifiOff')} /><span data-st-text></span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Удобство ───────────────────────────────────────────────────── -->
+    <section class="scene comfort" id="comfort" data-palette="brand">
+      <div class="wrap">
+        <h2 data-reveal set:html={accentize(t.comfort.title)} />
+        <ul class="tiles">
+          {t.comfort.items.map((it) => (
+            <li class="tile" data-tile data-icon={it.icon}>
+              <span class="tile-ic"><Fragment set:html={svg(it.icon)} /></span>
+              <b>{it.title}</b>
+              <span>{it.text}</span>
+            </li>
+          ))}
+        </ul>
+        <figure class="shot shot-small" data-reveal>
+          <Image src={shots.general} alt={t.comfort.settingsAlt} widths={[720, 1080, 1342]} sizes="(min-width: 1180px) 900px, 94vw" />
+          <figcaption>{t.comfort.settingsCaption}</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- ── Что нужно ──────────────────────────────────────────────────── -->
+    <section class="scene needs" id="needs" data-palette="brand">
+      <div class="wrap">
+        <h2 data-reveal>{t.needs.title}</h2>
+        <ol class="needs-list">
+          {t.needs.items.map((n) => <li data-reveal><b>{n.title}</b><span>{n.text}</span></li>)}
+        </ol>
+        <p class="privacy" data-reveal>{t.needs.privacy}</p>
+      </div>
+    </section>
+
+    <!-- ── Скачать ────────────────────────────────────────────────────── -->
+    <section class="scene download" id="download" data-palette="brand">
+      <div class="wrap">
+        <div class="copy copy-wide" data-reveal>
+          <h2>{t.download.title} <span class="ver">v<span data-version>{v}</span></span></h2>
+          <p>{t.download.lead}</p>
+        </div>
+        <div class="os-grid">
+          {OSES.map((os) => (
+            <article class="os" data-os={os} data-reveal>
+              <span class="os-mine">{t.download.yours}</span>
+              <div class="os-head">
+                <span class="os-ic"><Fragment set:html={svg(osInfo[os].icon, 'ic ic-fill')} /></span>
+                <div>
+                  <h3>{osInfo[os].name}</h3>
+                  <p>{osInfo[os].label}</p>
+                </div>
+              </div>
+              <a class="btn btn-main os-btn" href={assetUrl(os, v)} data-asset={os}>
+                <Fragment set:html={svg('download')} /><span>{osInfo[os].ext}</span><small>{osInfo[os].size}</small>
+              </a>
+              <p class="os-file"><code data-file={os}>{installerName[os](v)}</code></p>
+              <p class="os-count" data-dl={os} hidden={!dlOn}><span data-dl-n>{nf.format(dlOf(os))}</span> <span data-dl-w>{dlWord(dlOf(os))}</span></p>
+              <p class="os-note">{osInfo[os].note}</p>
+            </article>
+          ))}
+        </div>
+        <p class="all-rel" data-reveal><a href={`https://github.com/${REPO}/releases`} rel="noopener">{t.download.all} <Fragment set:html={svg('arrow')} /></a></p>
+      </div>
+    </section>
+
+    <!-- ── Вопросы ────────────────────────────────────────────────────── -->
+    <section class="scene faq" id="faq" data-palette="brand">
+      <div class="wrap faq-wrap">
+        <h2 data-reveal>{t.faq.title}</h2>
+        <div class="faq-list">
+          {t.faq.items.map((f) => (
+            <details data-reveal>
+              <summary><span>{f.q}</span><Fragment set:html={svg('down')} /></summary>
+              <div class="faq-a">{f.a.map((p) => <p set:html={rich(p)} />)}</div>
+            </details>
+          ))}
+        </div>
+      </div>
     </section>
   </main>
+
+  <footer class="foot" data-palette="brand">
+    <div class="wrap">
+      <p class="statement" data-reveal>{t.footer.statement}</p>
+      <div class="foot-kofi" data-reveal>
+        <p>{t.footer.kofiText}</p>
+        <a class="btn btn-main" href={KOFI} rel="noopener"><Fragment set:html={svg('coffee')} />{t.footer.kofi}</a>
+      </div>
+      <div class="foot-row">
+        <a href={`https://github.com/${REPO}`} rel="noopener"><Fragment set:html={svg('github')} />{t.footer.github}</a>
+        <a href={`https://github.com/${REPO}/issues`} rel="noopener">{t.footer.issues}</a>
+        <a href={`https://github.com/${REPO}/blob/main/LICENSE`} rel="noopener">{t.footer.license}</a>
+        <a href={other} hreflang={ru ? 'en' : 'ru'}>{t.nav.lang}</a>
+      </div>
+      <p class="foot-small">{t.footer.disclaimer}</p>
+      <p class="foot-small" set:html={credits} />
+      <p class="foot-small">{t.footer.made}</p>
+    </div>
+  </footer>
+
   <script type="application/json" id="page-data" set:html={pageData} />
   <script>
     import '../scripts/main.ts';
