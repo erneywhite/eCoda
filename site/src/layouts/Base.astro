@@ -1,0 +1,63 @@
+---
+import type { Strings } from '../i18n/strings';
+
+interface Props {
+  t: Strings;
+}
+const { t } = Astro.props;
+const site = Astro.site;
+const path = t.htmlLang === 'ru' ? '/ru/' : '/';
+// С адресом сайта (site/.env) ссылки абсолютные, как того ждут поисковики и соцсети.
+const abs = (p: string) => (site ? new URL(p, site).href : p);
+const ogLocale = t.htmlLang === 'ru' ? 'ru_RU' : 'en_US';
+const ogAlt = t.htmlLang === 'ru' ? 'en_US' : 'ru_RU';
+// shortcut: пока картинка для соцсетей — иконка; заменить на /img/social-preview.png (1280×640),
+// когда будет готов дизайн.
+const ogImage = { src: '/img/icon-512.png', w: 512, h: 512 };
+---
+
+<!doctype html>
+<html lang={t.htmlLang}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{t.title}</title>
+    <meta name="description" content={t.description} />
+    <meta name="author" content="Erney White" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <meta name="theme-color" content="#0c0a10" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    {site && <link rel="canonical" href={abs(path)} />}
+    <link rel="alternate" hreflang="en" href={abs('/')} />
+    <link rel="alternate" hreflang="ru" href={abs('/ru/')} />
+    <link rel="alternate" hreflang="x-default" href={abs('/')} />
+    <link rel="alternate" type="text/plain" title="LLM summary" href={abs('/llms.txt')} />
+    {site && <link rel="sitemap" type="application/xml" href={abs('/sitemap.xml')} />}
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="eCoda" />
+    <meta property="og:title" content={t.title} />
+    <meta property="og:description" content={t.description} />
+    <meta property="og:url" content={abs(path)} />
+    <meta property="og:locale" content={ogLocale} />
+    <meta property="og:locale:alternate" content={ogAlt} />
+    <meta property="og:image" content={abs(ogImage.src)} />
+    <meta property="og:image:width" content={String(ogImage.w)} />
+    <meta property="og:image:height" content={String(ogImage.h)} />
+    <meta property="og:image:alt" content="eCoda" />
+    <meta name="twitter:card" content={ogImage.w > ogImage.h ? 'summary_large_image' : 'summary'} />
+    <meta name="twitter:title" content={t.title} />
+    <meta name="twitter:description" content={t.description} />
+    <meta name="twitter:image" content={abs(ogImage.src)} />
+    <slot name="head" />
+    <script is:inline>
+      document.documentElement.classList.add('js');
+    </script>
+  </head>
+  <body>
+    <slot />
+  </body>
+</html>
