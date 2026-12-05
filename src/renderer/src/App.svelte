@@ -2229,10 +2229,13 @@
 
   // Settings preview: the real widget page in an iframe at the OBS source
   // size, scaled down to the box. The src only changes with the URL, so
-  // setting changes (sent over SSE by main) don't reload it.
+  // setting changes (sent over SSE by main) don't reload it. The box size
+  // comes from CSS (480×260 in one column, wider/taller in the wide-view
+  // right column); the fallbacks cover the first frame before measuring.
   const WIDGET_PREVIEW_MAX_W = 480
   const WIDGET_PREVIEW_H = 260
   let widgetPreviewW = $state(0)
+  let widgetPreviewH = $state(0)
   const widgetPreviewUrl = $derived(
     widgetStatus?.running && widgetStatus.url ? widgetStatus.url + '?preview=1' : ''
   )
@@ -2242,8 +2245,9 @@
     if (!ws || !base) return null
     const w = Math.round((base.w * ws.scale) / 100)
     const h = Math.round((base.h * ws.scale) / 100)
-    const boxW = Math.min(WIDGET_PREVIEW_MAX_W, widgetPreviewW || WIDGET_PREVIEW_MAX_W)
-    return { w, h, k: previewFit(w, h, boxW, WIDGET_PREVIEW_H) }
+    const boxW = widgetPreviewW || WIDGET_PREVIEW_MAX_W
+    const boxH = widgetPreviewH || WIDGET_PREVIEW_H
+    return { w, h, k: previewFit(w, h, boxW, boxH) }
   })
   const widgetObsSize = $derived(
     widgetSettings && widgetStatus
@@ -7846,6 +7850,8 @@
                     () => void toggleAutoUpdate()
                   )}
                 {/snippet}
+                <div class="set-cols">
+                <div class="set-col">
                 <section class="set-group">
                   {@render setRow(t('settings.lang.title'), t('settings.lang.hint'), langCtl)}
                   {@render setRow(t('settings.startTab.title'), t('settings.startTab.hint'), startTabCtl)}
@@ -7861,6 +7867,8 @@
                     reportHistoryCtl
                   )}
                 </section>
+                </div>
+                <div class="set-col">
                 <h4 class="set-group-label">{t('settings.group.updates')}</h4>
                 <section class="set-group">
                   {@render setRow(
@@ -7869,6 +7877,8 @@
                     autoUpdateCtl
                   )}
                 </section>
+                </div>
+                </div>
               {:else if settingsSection === 'sound'}
                 {#snippet outputCtl()}
                   <div class="output-row">
@@ -7925,6 +7935,8 @@
                     toggleEqualizer(!eqEnabled)
                   )}
                 {/snippet}
+                <div class="set-cols">
+                <div class="set-col">
                 <section class="set-group">
                   <!-- Column layout: device names are long, the select would not
                        fit next to two hint paragraphs. -->
@@ -7938,6 +7950,8 @@
                   </div>
                   {@render setRow(t('settings.crossfade.title'), t('settings.crossfade.hint'), crossfadeCtl)}
                 </section>
+                </div>
+                <div class="set-col">
                 <h4 class="set-group-label">{t('settings.group.eq')}</h4>
                 <section class="set-group">
                   {@render setRow(
@@ -7991,6 +8005,8 @@
                     </div>
                   </div>
                 </section>
+                </div>
+                </div>
               {:else if settingsSection === 'downloads'}
                 {#snippet cacheOpenCtl()}
                   <button class="settings-btn" onclick={() => openInExplorer('offline')}>
@@ -8011,6 +8027,8 @@
                     {clearingCache ? t('settings.cache.clearing') : t('settings.cache.clearBtn')}
                   </button>
                 {/snippet}
+                <div class="set-cols">
+                <div class="set-col">
                 <section class="set-group">
                   <div class="set-row set-row-col">
                     <div class="set-row-text">
@@ -8032,6 +8050,8 @@
                     </div>
                   </div>
                 </section>
+                </div>
+                <div class="set-col">
                 <section class="set-group">
                   {@render setRow(
                     t('settings.cache.title'),
@@ -8059,6 +8079,8 @@
                   )}
                   {@render setRow(t('settings.cache.clear'), t('settings.cache.clearHint'), clearCtl)}
                 </section>
+                </div>
+                </div>
               {:else if settingsSection === 'keys'}
                 {#snippet mediaKeysCtl()}
                   <div class="seg">
@@ -8080,6 +8102,8 @@
                     </button>
                   </div>
                 {/snippet}
+                <div class="set-cols">
+                <div class="set-col">
                 <section class="set-group">
                   <div class="set-row set-row-col">
                     <div class="set-row-title">{t('settings.keys.title')}</div>
@@ -8097,9 +8121,13 @@
                     </dl>
                   </div>
                 </section>
+                </div>
+                <div class="set-col">
                 <section class="set-group">
                   {@render setRow(t('settings.mediaKeys.title'), t('settings.mediaKeys.hint'), mediaKeysCtl)}
                 </section>
+                </div>
+                </div>
               {:else if settingsSection === 'stream'}
                 {@const ws = widgetSettings}
                 {#snippet widgetToggleCtl()}
@@ -8306,6 +8334,11 @@
                     <span class="crossfade-value widget-angle-value">{angle}°</span>
                   </div>
                 {/snippet}
+                <!-- Wide view: options on the left, the live preview sticks on the
+                     right. Narrow: one column, the preview card joins the «Вид»
+                     card right under the tiles (CSS order + .set-col contents). -->
+                <div class="set-cols stream-cols" class:solo={!ws?.enabled}>
+                <div class="set-col">
                 <section class="set-group">
                   {@render setRow(
                     t('settings.widget.title'),
@@ -8329,7 +8362,7 @@
                 </section>
                 {#if ws?.enabled}
                   <h4 class="set-group-label">{t('settings.widget.group.view')}</h4>
-                  <section class="set-group">
+                  <section class="set-group widget-views-group">
                     <div class="set-wide widget-views-wrap">
                       <div class="widget-views" role="group" aria-label={t('settings.widget.views')}>
                         {#each WIDGET_VIEWS as v (v)}
@@ -8371,31 +8404,8 @@
                         {/each}
                       </div>
                     </div>
-                    <div class="set-row set-row-col">
-                      <div class="set-row-title">{t('settings.widget.preview')}</div>
-                      <div class="widget-preview widget-chk" bind:clientWidth={widgetPreviewW}>
-                        {#if widgetPreviewUrl && widgetFrame}
-                          <iframe
-                            class="widget-frame"
-                            title={t('settings.widget.previewTitle')}
-                            src={widgetPreviewUrl}
-                            sandbox="allow-scripts allow-same-origin"
-                            tabindex="-1"
-                            width={widgetFrame.w}
-                            height={widgetFrame.h}
-                            style:transform="translate(-50%, -50%) scale({widgetFrame.k})"
-                          ></iframe>
-                        {:else}
-                          <p class="widget-preview-empty">{t('settings.widget.previewWaiting')}</p>
-                        {/if}
-                      </div>
-                      <p class="settings-hint">
-                        {ws.showMode === 'onChange'
-                          ? t('settings.widget.previewOnChange', { n: ws.holdSec })
-                          : t('settings.widget.previewAlways')}
-                      </p>
-                    </div>
                   </section>
+                  <div class="set-block stream-after">
                   <h4 class="set-group-label">{t('settings.widget.group.options')}</h4>
                   <section class="set-group">
                     {@render setRow(t('settings.widget.showMode.title'), null, widgetShowModeCtl)}
@@ -8411,6 +8421,8 @@
                     {@render setRow(t('settings.widget.hideOnPause.title'), null, widgetHideCtl)}
                     {@render setRow(t('settings.widget.scale.title'), null, widgetScaleCtl)}
                   </section>
+                  </div>
+                  <div class="set-block stream-after">
                   <h4 class="set-group-label">{t('settings.widget.group.colors')}</h4>
                   <section class="set-group">
                     {@render setRow(t('settings.widget.accent.title'), t('settings.widget.accent.hint'), widgetAccentCtl)}
@@ -8426,6 +8438,8 @@
                     {/if}
                     {@render setRow(t('settings.widget.plate.title'), t('settings.widget.plate.hint'), widgetPlateCtl)}
                   </section>
+                  </div>
+                  <div class="set-block stream-after">
                   <h4 class="set-group-label">{t('settings.widget.group.obs')}</h4>
                   <section class="set-group">
                     <div class="set-row set-row-col">
@@ -8454,9 +8468,11 @@
                       <p class="settings-hint">{t('settings.widget.howto')}</p>
                     </div>
                   </section>
+                  </div>
                   {#if !isMac}
                     <!-- OBS 28+ captures one app's audio natively (Windows 10 2004+);
                          the macOS path differs and is unverified, so Windows only. -->
+                    <div class="set-block stream-after">
                     <h4 class="set-group-label">{t('settings.widget.group.audio')}</h4>
                     <section class="set-group">
                       <div class="set-row set-row-col">
@@ -8466,13 +8482,52 @@
                         </div>
                       </div>
                     </section>
+                    </div>
                   {/if}
                 {/if}
+                </div>
+                {#if ws?.enabled}
+                  <div class="set-col stream-preview-col">
+                    <section class="set-group widget-preview-group">
+                    <div class="set-row set-row-col">
+                      <div class="set-row-title">{t('settings.widget.preview')}</div>
+                      <div
+                        class="widget-preview widget-chk"
+                        bind:clientWidth={widgetPreviewW}
+                        bind:clientHeight={widgetPreviewH}
+                      >
+                        {#if widgetPreviewUrl && widgetFrame}
+                          <iframe
+                            class="widget-frame"
+                            title={t('settings.widget.previewTitle')}
+                            src={widgetPreviewUrl}
+                            sandbox="allow-scripts allow-same-origin"
+                            tabindex="-1"
+                            width={widgetFrame.w}
+                            height={widgetFrame.h}
+                            style:transform="translate(-50%, -50%) scale({widgetFrame.k})"
+                          ></iframe>
+                        {:else}
+                          <p class="widget-preview-empty">{t('settings.widget.previewWaiting')}</p>
+                        {/if}
+                      </div>
+                      <p class="settings-hint">
+                        {ws.showMode === 'onChange'
+                          ? t('settings.widget.previewOnChange', { n: ws.holdSec })
+                          : t('settings.widget.previewAlways')}
+                      </p>
+                    </div>
+                    </section>
+                  </div>
+                {/if}
+                </div>
               {:else if settingsSection === 'account'}
                 {@const av = acctView}
                 {@const busyRefresh = accountRefreshing || av.busy}
                 {@const refreshLocked = busyRefresh || accountBusyId != null || profileBusyId != null}
                 {@const pv = profView}
+                <div class="set-cols" class:solo={av.list.length === 0}>
+                <div class="set-col">
                 {#if pv.mode === 'line' && pv.current}
                   <p class="settings-hint prof-line">
                     {t('settings.profile.line', { browser: profBrowser, name: profileLabel(pv.current) })}
@@ -8577,15 +8632,21 @@
                     </div>
                   {/if}
                 </section>
+                </div>
                 {#if av.list.length > 0}
+                  <div class="set-col">
                   <h4 class="set-group-label">{t('settings.account.others')}</h4>
                   <section class="set-group acct-list">
                     {#each av.list as a (accountKey(a))}
                       {@render accountRow(a, av.selectedId)}
                     {/each}
                   </section>
+                  </div>
                 {/if}
+                </div>
               {:else if settingsSection === 'about'}
+                <div class="set-cols">
+                <div class="set-col">
                 <section class="set-group">
                   <div class="set-row upd-row">
                     <div class="set-row-text">
@@ -8686,6 +8747,7 @@
                     </div>
                   </div>
                 </section>
+                </div>
 
                 {#snippet logCtl()}
                   <button class="settings-btn" onclick={() => openInExplorer('log')}>
@@ -8702,6 +8764,7 @@
                 {#snippet licenseCtl()}
                   <span class="set-value">AGPL-3.0-or-later</span>
                 {/snippet}
+                <div class="set-col">
                 <section class="set-group">
                   {@render setRow(t('settings.log.title'), t('settings.log.hint'), logCtl)}
                   <details class="set-paths">
@@ -8745,6 +8808,8 @@
                 <section class="set-group">
                   {@render setRow(t('settings.donate.title'), t('settings.donate.hint'), donateCtl)}
                 </section>
+                </div>
+                </div>
 
                 <p class="settings-sig">
                   © 2026 Erney White ·
@@ -11093,6 +11158,104 @@
     gap: 14px;
     max-width: 760px;
     min-width: 0;
+  }
+  /* Two-column settings. A section's groups are split into two .set-col
+     stacks (reading order: left stack, then right). Below 1100px of view
+     width the stacks dissolve (display: contents), so the groups are plain
+     flex items of .set-cols — exactly the old single column. */
+  .set-cols {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+  }
+  .set-col {
+    display: contents;
+  }
+  .set-block {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+  }
+  /* «Для стрима», one column: the preview card comes right after the «Вид»
+     card and joins it (one card with a hairline, as before); the groups
+     after it are pushed below by order. */
+  .stream-cols .stream-after {
+    order: 1;
+  }
+  .stream-cols .widget-views-group {
+    padding-bottom: 0;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+  .stream-cols .widget-preview-group {
+    margin-top: -15px;
+    padding-top: 0;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+  @container view (min-width: 1100px) {
+    .set-body {
+      max-width: 1280px;
+    }
+    .set-cols {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      column-gap: 20px;
+      align-items: start;
+    }
+    /* One group only (e.g. no other accounts): keep the old width. */
+    .set-cols.solo {
+      grid-template-columns: minmax(0, 1fr);
+      max-width: 760px;
+    }
+    .set-col {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+      /* Rows inside a half-width column wrap by the column width. */
+      container: setcol / inline-size;
+    }
+    /* A column that opens with a label: no extra top margin, so the
+       label lines up with the first card of the other column. */
+    .set-col > .set-group-label:first-child {
+      margin-top: 0;
+    }
+    .stream-cols .stream-after {
+      order: 0;
+    }
+    .stream-cols .widget-views-group {
+      padding-bottom: 6px;
+      border-radius: var(--radius-lg);
+    }
+    .stream-cols .widget-preview-group {
+      margin-top: 0;
+      padding-top: 6px;
+      border-radius: var(--radius-lg);
+    }
+    /* The preview stays in view while the options on the left scroll. */
+    .stream-preview-col {
+      position: sticky;
+      top: 16px;
+    }
+    .stream-preview-col .widget-preview {
+      max-width: none;
+      height: auto;
+      aspect-ratio: 16 / 10;
+      min-height: 260px;
+      max-height: 420px;
+    }
+  }
+  @container setcol (max-width: 460px) {
+    .set-row {
+      flex-wrap: wrap;
+    }
+    .set-row-ctl {
+      flex-basis: 100%;
+      justify-content: flex-start;
+    }
   }
   .set-h {
     margin: 4px 0 2px;
