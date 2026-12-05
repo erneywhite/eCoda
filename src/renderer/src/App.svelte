@@ -11190,7 +11190,11 @@
     border-bottom-right-radius: 0;
   }
   .stream-cols .widget-preview-group {
-    margin-top: -15px;
+    /* Cancel the 14px gap exactly and drop the top border: the «Вид» card's
+       bottom border is the only line, so the seam matches the other
+       hairlines (no stacked borders or backgrounds). */
+    margin-top: -14px;
+    border-top: 0;
     padding-top: 0;
     border-top-left-radius: 0;
     border-top-right-radius: 0;
@@ -11232,6 +11236,7 @@
     }
     .stream-cols .widget-preview-group {
       margin-top: 0;
+      border-top: 1px solid var(--hairline);
       padding-top: 6px;
       border-radius: var(--radius-lg);
     }
