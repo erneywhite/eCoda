@@ -271,6 +271,21 @@ const api = {
     report: (videoId: string, playId: string) => ipcRenderer.invoke('history:report', videoId, playId),
     flush: () => ipcRenderer.invoke('history:flush')
   },
+  // OBS widget: settings, server status ('widget:status' pushes) and the
+  // fire-and-forget now-playing / spectrum feed.
+  widget: {
+    getSettings: () => ipcRenderer.invoke('widget:getSettings'),
+    setSettings: (patch: unknown) => ipcRenderer.invoke('widget:setSettings', patch),
+    getStatus: () => ipcRenderer.invoke('widget:getStatus'),
+    retry: () => ipcRenderer.invoke('widget:retry'),
+    onStatus: (cb: (s: unknown) => void) => {
+      const wrapped = (_e: unknown, s: unknown): void => cb(s)
+      ipcRenderer.on('widget:status', wrapped)
+      return () => ipcRenderer.removeListener('widget:status', wrapped)
+    },
+    pushState: (s: unknown) => ipcRenderer.send('widget:state', s),
+    pushSpectrum: (bands: number[]) => ipcRenderer.send('widget:spectrum', bands)
+  },
   // Handlers exist only in dev builds (main registers debug:* when
   // !app.isPackaged); in the packaged app these calls reject.
   debug: {

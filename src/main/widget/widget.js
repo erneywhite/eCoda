@@ -1,0 +1,455 @@
+// eCoda OBS widget page. Plain browser JS (no build step): the main process
+// serves this file as is. Data comes over Server-Sent Events from /events.
+// Inline style attributes are blocked by the page CSP, so styles change only
+// through classes and the CSSOM (el.style.x = ...).
+import {
+  BAR_COUNTS,
+  DEFAULT_SETTINGS,
+  accentFor,
+  applyState,
+  createShowModel,
+  currentPosition,
+  formatTime,
+  isVisible,
+  parseQuery,
+  placeholderState,
+  progressFraction,
+  setConnected,
+  smoothBars,
+  spectrumTarget,
+  strings
+} from './widget-core.js'
+
+const query = parseQuery(location.search)
+const stage = document.getElementById('stage')
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
+
+let settings = { ...DEFAULT_SETTINGS }
+let gotSettings = false
+let state = null // latest state from eCoda
+let shown = null // state currently drawn (lags `state` during a track change)
+let model = createShowModel()
+let spectrum = null
+let spectrumAt = 0
+let bars = [] // smoothed bar values 0..1
+let ui = null // DOM refs of the current view
+let builtFor = '' // view + visualizer the DOM was built for
+let visible = false
+let swapTimers = []
+let rafId = 0
+let lastFrame = 0
+
+// ---- DOM helpers ---------------------------------------------------------
+
+function el(tag, cls, ...children) {
+  const node = document.createElement(tag)
+  if (cls) node.className = cls
+  for (const c of children) if (c) node.append(c)
+  return node
+}
+
+function coverImg(cls) {
+  const img = el('img', cls ? `${cls} off` : 'off')
+  img.alt = ''
+  img.decoding = 'async'
+  img.addEventListener('load', () => img.classList.remove('off'))
+  // A cover that fails to load leaves the neutral block, never a broken icon.
+  img.addEventListener('error', () => img.classList.add('off'))
+  return img
+}
+
+function setImg(img, src) {
+  if (!img) return
+  if (!src) {
+    img.removeAttribute('src')
+    img.classList.add('off')
+    return
+  }
+  if (img.getAttribute('src') === src) return
+  img.classList.add('off')
+  img.src = src
+}
+
+function setText(node, text) {
+  if (node && node.textContent !== text) node.textContent = text
+}
+
+function barsEl(count) {
+  const wrap = el('div', 'bars')
+  wrap.setAttribute('aria-hidden', 'true')
+  const list = []
+  for (let i = 0; i < count; i++) {
+    const b = el('span', 'bar')
+    list.push(b)
+    wrap.append(b)
+  }
+  return { wrap, list }
+}
+
+function nextEl() {
+  const n = el('div', 'next ell')
+  return n
+}
+
+function view() {
+  return query.view || settings.view
+}
+
+// ---- views -----------------------------------------------------------------
+
+function buildCard(withBars) {
+  const bdA = coverImg('bd')
+  const bdB = coverImg('bd')
+  const plate = el('div', 'plate', bdA, bdB, el('div', 'scrim'))
+  const img = coverImg()
+  const cover = el('div', 'cover', img)
+  const title = el('div', 'title ell')
+  const artist = el('div', 'artist ell')
+  const b = withBars ? barsEl(BAR_COUNTS.card) : null
+  const pos = el('span', 'time')
+  const dur = el('span', 'time')
+  const fill = el('div', 'fill')
+  const next = nextEl()
+  const meta = el(
+    'div',
+    'meta',
+    el('div', 'row1', el('div', 'titles', title, artist), b && b.wrap),
+    el('div', 'prog', pos, el('div', 'track', fill), dur),
+    next
+  )
+  const content = el('div', 'content', cover, meta)
+  const root = el('div', 'w v-card hidden', plate, content)
+  return { root, content, img, backdrops: [bdA, bdB], title, artist, pos, dur, fill, next, bars: b && b.list }
+}
+
+function buildStrip(withBars) {
+  const img = coverImg()
+  const cover = el('div', 'cover', img)
+  const b = withBars ? barsEl(BAR_COUNTS.strip) : null
+  const title = el('span', 'title')
+  const artist = el('span', 'artist')
+  const line = el('div', 'line ell', title, artist)
+  const time = el('span', 'time')
+  const divider = el('span', 'divider')
+  const next = el('span', 'next ell')
+  const fill = el('div', 'fill')
+  const content = el('div', 'content', cover, b && b.wrap, line, time, divider, next)
+  const root = el('div', 'w v-strip hidden', el('div', 'plate'), content, el('div', 'track', fill))
+  return { root, content, img, title, artist, time, divider, next, fill, bars: b && b.list }
+}
+
+function buildCover(withBars) {
+  const glow = coverImg('glow')
+  const img = coverImg()
+  const art = el('div', 'art', glow, el('div', 'cover', img))
+  const b = withBars ? barsEl(BAR_COUNTS.cover) : null
+  if (b) b.list.forEach((bar, i) => (bar.style.opacity = String(1 - i / 60)))
+  const title = el('div', 'title ell')
+  const artist = el('div', 'artist ell')
+  const next = nextEl()
+  const tplate = el('div', 'tplate', title, artist, next)
+  const content = el('div', 'content', art, b && b.wrap, tplate)
+  const root = el('div', 'w v-cover hidden', content)
+  return { root, content, img, glow, title, artist, next, bars: b && b.list }
+}
+
+function buildText(withBars) {
+  const b = withBars ? barsEl(BAR_COUNTS.text) : null
+  const title = el('span', 'title ell')
+  const artist = el('span', 'artist ell')
+  const content = el('div', 'content', title, artist)
+  const root = el('div', 'w v-text hidden', b && b.wrap, content)
+  return { root, content, title, artist, bars: b && b.list }
+}
+
+const BUILDERS = { card: buildCard, strip: buildStrip, cover: buildCover, text: buildText }
+
+function rebuildIfNeeded() {
+  const key = `${view()}|${settings.visualizer}`
+  if (key === builtFor) return
+  builtFor = key
+  cancelSwap()
+  stage.textContent = ''
+  ui = BUILDERS[view()](settings.visualizer)
+  ui.backdropOn = 0
+  bars = new Array(ui.bars ? ui.bars.length : 0).fill(0)
+  stage.append(ui.root)
+  void ui.root.offsetWidth // commit the hidden state so showing it fades in
+  visible = false
+  drawTrack(shown, true)
+}
+
+// ---- drawing ------------------------------------------------------------------
+
+function displayState() {
+  if (shown) return shown
+  return query.preview ? placeholderState(settings.lang, Date.now()) : null
+}
+
+function nextText(s) {
+  if (!settings.showNext || !s || !s.next) return null
+  return s.next
+}
+
+function fillNext(node, s) {
+  if (!node) return
+  const n = nextText(s)
+  node.hidden = !n
+  if (ui.divider) ui.divider.hidden = !n
+  if (!n) return
+  const label = strings(settings.lang).next
+  const key = `${label}|${n.title}|${n.artist}`
+  if (node.dataset.key === key) return
+  node.dataset.key = key
+  node.textContent = ''
+  const b = document.createElement('b')
+  b.textContent = n.title
+  node.append(label, b, n.artist ? ` · ${n.artist}` : '')
+}
+
+// Static parts of a track: texts and covers.
+function drawTrack(s0, instantBackdrop) {
+  if (!ui) return
+  const s = s0 || displayState()
+  if (!s) return
+  if (ui.root.classList.contains('v-strip')) {
+    setText(ui.title, s.title)
+    setText(ui.artist, s.artist ? ` · ${s.artist}` : '')
+  } else {
+    setText(ui.title, s.title)
+    setText(ui.artist, s.artist)
+  }
+  setImg(ui.img, s.cover)
+  setImg(ui.glow, s.cover)
+  if (ui.backdrops) setBackdrop(s.cover, instantBackdrop)
+  fillNext(ui.next, s)
+}
+
+function setBackdrop(src, instant) {
+  const [a, b] = ui.backdrops
+  const cur = ui.backdropOn === 0 ? a : b
+  if ((cur.getAttribute('src') || '') === (src || '')) return
+  const other = cur === a ? b : a
+  if (instant || reducedMotion.matches) {
+    setImg(cur, src)
+    cur.classList.add('on')
+    other.classList.remove('on')
+    return
+  }
+  // Crossfade: the new cover fades in over the old one.
+  setImg(other, src)
+  other.classList.add('on')
+  cur.classList.remove('on')
+  ui.backdropOn = ui.backdropOn === 0 ? 1 : 0
+}
+
+// Moving parts: progress, times, bars. Runs every animation frame.
+function drawFrame(now, dt) {
+  const s = displayState()
+  if (!ui || !s) return
+  const live = state && shown && state.id === shown.id ? state : s
+  const frac = progressFraction(live, now)
+  if (ui.fill) ui.fill.style.transform = `scaleX(${frac.toFixed(4)})`
+  const pos = formatTime(currentPosition(live, now))
+  const dur = live.duration > 0 ? formatTime(live.duration) : ''
+  if (ui.pos) {
+    setText(ui.pos, pos)
+    setText(ui.dur, dur)
+  }
+  if (ui.time) setText(ui.time, dur ? `${pos} / ${dur}` : pos)
+  if (ui.bars) {
+    const paused = !state || state.paused
+    const target = spectrumTarget(spectrum, ui.bars.length, spectrumAt, paused, now)
+    bars = smoothBars(bars, target, reducedMotion.matches ? 1000 : dt)
+    for (let i = 0; i < ui.bars.length; i++) {
+      ui.bars[i].style.transform = `scaleY(${Math.max(0.06, bars[i]).toFixed(3)})`
+    }
+  }
+}
+
+function applySettingsToStage() {
+  stage.style.transform = `scale(${settings.scale / 100})`
+  stage.style.setProperty('--plate', String(settings.plate / 100))
+  updateAccent()
+}
+
+function updateAccent() {
+  stage.style.setProperty('--accent', accentFor(settings, shown || state))
+}
+
+// ---- track change sequence ---------------------------------------------------
+
+function cancelSwap() {
+  for (const t of swapTimers) clearTimeout(t)
+  swapTimers = []
+  if (ui) ui.content.classList.remove('out', 'enter', 'in')
+}
+
+function later(ms, fn) {
+  swapTimers.push(setTimeout(fn, ms))
+}
+
+// ~1 s: old content out (0–250 ms), backdrop crossfade (250–650 ms), new
+// content in from the right (650–1000 ms). Instant when hidden or with
+// reduced motion.
+function changeTrack(next) {
+  cancelSwap()
+  if (!ui || !visible || reducedMotion.matches) {
+    shown = next
+    drawTrack(shown, true)
+    updateAccent()
+    return
+  }
+  const c = ui.content
+  c.classList.add('out')
+  later(250, () => {
+    if (ui.backdrops) setBackdrop(next.cover, false)
+    updateAccent()
+  })
+  later(650, () => {
+    shown = state && state.id === next.id ? state : next
+    drawTrack(shown, false)
+    c.classList.remove('out')
+    c.classList.add('enter')
+    void c.offsetWidth // commit the start position before animating
+    c.classList.remove('enter')
+    c.classList.add('in')
+  })
+  later(1000, () => {
+    c.classList.remove('in')
+    swapTimers = []
+  })
+}
+
+// ---- visibility + animation loop -------------------------------------------
+
+function refresh() {
+  if (!gotSettings && !query.preview) return
+  rebuildIfNeeded()
+  const now = Date.now()
+  // Outside the preview the latest state decides (a stopped player hides
+  // the widget even though the last track is still drawn for the fade).
+  const want = isVisible(model, state, settings, query.preview, now) && !!displayState()
+  if (want !== visible) {
+    visible = want
+    ui.root.classList.toggle('hidden', !want)
+  }
+  if (visible) startLoop()
+}
+
+function startLoop() {
+  if (rafId) return
+  lastFrame = performance.now()
+  rafId = requestAnimationFrame(loop)
+}
+
+function loop(t) {
+  const dt = Math.min(100, t - lastFrame)
+  lastFrame = t
+  drawFrame(Date.now(), dt)
+  // Keep animating while visible, plus a little after hiding so the fade
+  // out doesn't freeze mid-frame.
+  if (visible) {
+    rafId = requestAnimationFrame(loop)
+  } else {
+    rafId = 0
+  }
+}
+
+// Time-based rules (hold time, hide on pause, disconnect) are checked here.
+setInterval(refresh, 250)
+
+// ---- events ----------------------------------------------------------------------
+
+function onSettings(data) {
+  if (!data || typeof data !== 'object') return
+  const prevMode = settings.showMode
+  settings = { ...DEFAULT_SETTINGS, ...data }
+  gotSettings = true
+  // Switching to «on change» shows the current track once for the hold time.
+  if (prevMode !== settings.showMode && settings.showMode === 'onChange') {
+    model = { ...model, changedAt: Date.now() }
+  }
+  applySettingsToStage()
+  rebuildIfNeeded()
+  drawTrack(shown, true)
+  refresh()
+}
+
+function onState(data) {
+  const s = data && typeof data === 'object' && typeof data.id === 'string' ? data : null
+  const now = Date.now()
+  const r = applyState(model, s, now, settings.showMode)
+  model = r.model
+  state = s
+  if (!s) {
+    if (query.preview) {
+      // The preview stays up and falls back to the sample track.
+      cancelSwap()
+      shown = null
+      drawTrack(null, true)
+      updateAccent()
+    }
+    // Otherwise the widget fades out with the last track still drawn.
+    refresh()
+    return
+  }
+  if (r.isNew || !shown) {
+    // Not visible yet (first track, or «on change» was hidden): swap at
+    // once, the widget then fades in with the new track.
+    const wasVisible = visible
+    if (!wasVisible) {
+      cancelSwap()
+      shown = s
+      drawTrack(shown, true)
+      updateAccent()
+    } else {
+      changeTrack(s)
+    }
+  } else if (shown && s.id === shown.id && swapTimers.length === 0) {
+    shown = s
+    drawTrack(shown, false)
+    updateAccent()
+  }
+  refresh()
+}
+
+function onSpectrum(data) {
+  if (!Array.isArray(data)) return
+  spectrum = data
+  spectrumAt = Date.now()
+}
+
+function parse(e) {
+  try {
+    return JSON.parse(e.data)
+  } catch {
+    return undefined
+  }
+}
+
+let source = null
+function connect() {
+  source = new EventSource('/events')
+  source.addEventListener('open', () => {
+    model = setConnected(model, true, Date.now())
+  })
+  source.addEventListener('settings', (e) => onSettings(parse(e)))
+  source.addEventListener('state', (e) => onState(parse(e)))
+  source.addEventListener('spectrum', (e) => onSpectrum(parse(e)))
+  source.addEventListener('error', () => {
+    // Keep the last frame for a few seconds (refresh() hides it later).
+    model = setConnected(model, false, Date.now())
+    spectrum = null
+    // EventSource retries by itself unless the stream was refused; then
+    // try again on our own.
+    if (source.readyState === EventSource.CLOSED) {
+      source.close()
+      setTimeout(connect, 3000)
+    }
+  })
+}
+
+applySettingsToStage()
+connect()
+refresh()

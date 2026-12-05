@@ -13,6 +13,7 @@ import {
   type DefaultTab
 } from './settings-logic'
 import { addAnnounced } from './update-logic'
+import { normalizeWidgetPort, normalizeWidgetSettings, type WidgetSettings } from './widget-logic'
 import { loadConfigFile, mergeRecoveredConfig, writeConfigFile } from './config-store'
 
 // `kind` decides how the browser is handed to yt-dlp:
@@ -533,6 +534,12 @@ interface Config {
   playlistOverrides?: Record<string, PlaylistOverride>
   windowState?: WindowState
   lastSession?: LastSession
+  // OBS widget settings, normalized on read (widget-logic.ts). Missing =
+  // defaults, i.e. off: no server, no open port.
+  obsWidget?: WidgetSettings
+  // Last port the widget server listened on, so the URL pasted into OBS
+  // stays the same across launches.
+  obsWidgetPort?: number
 }
 
 function configPath(): string {
@@ -825,6 +832,22 @@ export async function addAnnouncedRecommended(v: string): Promise<void> {
   await writeConfig({ ...cfg, updateAnnouncedRecommended: addAnnounced(list, v) })
 }
 
+// OBS widget settings, always normalized.
+export async function getWidgetSettings(): Promise<WidgetSettings> {
+  return normalizeWidgetSettings((await readConfig()).obsWidget)
+}
+
+export async function setWidgetSettings(s: WidgetSettings): Promise<void> {
+  await writeConfig({ ...(await readConfig()), obsWidget: normalizeWidgetSettings(s) })
+}
+
+export async function getWidgetPort(): Promise<number> {
+  return normalizeWidgetPort((await readConfig()).obsWidgetPort)
+}
+
+export async function setWidgetPort(port: number): Promise<void> {
+  await writeConfig({ ...(await readConfig()), obsWidgetPort: normalizeWidgetPort(port) })
+}
 
 export async function getLang(): Promise<Lang> {
   return (await readConfig()).lang ?? 'ru'

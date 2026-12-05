@@ -236,6 +236,43 @@ export interface EqualizerState {
   gains: number[]
 }
 
+// OBS widget (main: src/main/widget-logic.ts / widget.ts).
+export type WidgetView = 'card' | 'strip' | 'cover' | 'text'
+
+export interface WidgetSettings {
+  enabled: boolean // default false
+  view: WidgetView // default 'card'
+  showMode: 'always' | 'onChange' // default 'always'
+  holdSec: number // 5..30 integer, default 12
+  showNext: boolean // default true
+  visualizer: boolean // default true
+  hideOnPause: boolean // default true
+  scale: number // 80..150, multiple of 5, default 100
+  plate: number // 0..100, multiple of 5, default 85
+  accent: 'cover' | 'brand' // default 'cover'
+}
+
+export interface WidgetStatus {
+  running: boolean
+  port: number | null
+  url: string | null // 'http://127.0.0.1:<port>/' when running, else null
+  clients: number // open SSE connections (the Settings preview iframe counts)
+  error: 'port-busy' | 'failed' | null
+  baseSizes: Record<WidgetView, { w: number; h: number }> // OBS source size at scale 100, incl. margins
+}
+
+export interface WidgetNowPlaying {
+  id: string // videoId
+  title: string
+  artist: string
+  cover: string // https URL, or 'media://thumb/<videoId>' for downloaded tracks, or ''
+  duration: number // seconds, 0 if unknown
+  position: number // seconds at the moment of sending
+  paused: boolean
+  accent: string // '#rrggbb' current cover accent (brand violet fallback)
+  next: { title: string; artist: string } | null
+}
+
 export type TrayCommand = 'play-pause' | 'next' | 'prev'
 
 export type MiniLayout = 'compact' | 'square'
@@ -489,6 +526,18 @@ export interface EcodaApi {
     // twice is queued once, two plays of one track are two entries.
     report: (videoId: string, playId: string) => Promise<void>
     flush: () => Promise<void>
+  }
+  widget: {
+    getSettings: () => Promise<WidgetSettings>
+    // Normalized full settings back; starts/stops the server when `enabled`
+    // flips; broadcasts to SSE clients.
+    setSettings: (patch: Partial<WidgetSettings>) => Promise<WidgetSettings>
+    getStatus: () => Promise<WidgetStatus>
+    // Try to start again after an error (no-op if not enabled).
+    retry: () => Promise<WidgetStatus>
+    onStatus: (cb: (s: WidgetStatus) => void) => () => void // 'widget:status' event
+    pushState: (s: WidgetNowPlaying | null) => void // fire-and-forget
+    pushSpectrum: (bands: number[]) => void // exactly 32 ints 0..255
   }
   // Dev builds only: the handlers are not registered in the packaged app.
   debug: {

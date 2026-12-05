@@ -97,6 +97,7 @@ import {
 import { installLogger, getLogPath } from './logger'
 import { deleteCookieFile, removeStaleCookieDumps, sanitizeCookieFile } from './cookie-file'
 import { isVideoId } from './validate'
+import { initWidget, stopWidget, widgetLangChanged } from './widget'
 import { clampToWorkArea, defaultBounds, minSizeFor, sameRect, type Rect } from './window-bounds'
 import {
   searchSongs,
@@ -1445,6 +1446,8 @@ app.whenReady().then(async () => {
     // Rebuild the tray menu — it caches the labels at create time, so
     // the new lang only takes effect after a refresh.
     rebuildTrayMenu(lang)
+    // The OBS widget's «Далее»/"Next" follows the app language.
+    widgetLangChanged()
   })
   // Audio quality preset for new downloads — see formatSelectorFor() in
   // downloads.ts. Doesn't retroactively re-download anything.
@@ -1542,6 +1545,10 @@ app.whenReady().then(async () => {
   // first-launch race where the user closes the app before the value
   // landed.
   closeActionCache = await getCloseAction()
+
+  // OBS widget: registers its widget:* IPC synchronously, then starts the
+  // local server only if it was left enabled.
+  void initWidget(() => mainWindow).catch((err) => console.warn('[widget] init failed:', err))
 
   await ensureMainWindow()
   // Display scaling changes, resolution changes and unplugged monitors can
@@ -2093,6 +2100,8 @@ app.on('before-quit', () => {
   // Tell the persistent yt-dlp daemon to exit cleanly so it gets a
   // chance to flush its caches; falls through to SIGTERM if it doesn't.
   stopYtdlpDaemon()
+  // Close the OBS widget server and its open connections.
+  stopWidget()
   // Best effort: a trailing playback-position write may still be pending.
   void flushPendingConfigWrite().catch(() => undefined)
 })
