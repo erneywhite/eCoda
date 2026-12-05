@@ -77,14 +77,20 @@
   import {
     SPECTRUM_INTERVAL_MS,
     WIDGET_HEARTBEAT_MS,
+    WIDGET_PRESET_CAP,
+    WIDGET_PRESET_NAME_MAX,
     WIDGET_SLIDER_THROTTLE_MS,
     WIDGET_VIEWS,
+    cleanPresetName,
     createThrottle,
+    defaultPresetName,
     hiResCover,
+    lookEquals,
     needsFullResend,
     nowPlayingKey,
     obsSize,
     normalizeColorInput,
+    presetSwatch,
     previewFit,
     spectrumWanted,
     swatchCss,
@@ -140,6 +146,7 @@
     SearchResult,
     SessionTrack,
     UpdateState,
+    WidgetPreset,
     WidgetSettings,
     WidgetStatus,
     WidgetView,
@@ -1963,6 +1970,7 @@
           const [st, ss] = await Promise.all([window.api.widget.getSettings(), window.api.widget.getStatus()])
           widgetSettings = st
           applyWidgetStatus(ss)
+          widgetPresets = await window.api.widget.getPresets()
         } catch (err) {
           console.warn('[widget] load failed', err)
         }
@@ -2225,6 +2233,152 @@
       ok = false
     }
     showToast(ok ? t('settings.widget.copied') : t('settings.widget.copyFailed'))
+  }
+
+  // ---- saved looks (Settings → Для стрима → Пресеты) ----
+  let widgetPresets = $state<WidgetPreset[]>([])
+  // The inline name field: a new preset ('new') or renaming one (its id).
+  let presetEdit = $state<{ target: string; value: string } | null>(null)
+  let presetBusy = $state(false)
+  const PRESET_NEW = 'new'
+  const activePresetId = $derived.by(() => {
+    const ws = widgetSettings
+    if (!ws) return null
+    return widgetPresets.find((p) => lookEquals(ws, p.look))?.id ?? null
+  })
+  const presetsFull = $derived(widgetPresets.length >= WIDGET_PRESET_CAP)
+
+  // Values still waiting in a slider / colour throttle go out now, so a
+  // snapshot taken by main includes them.
+  function flushWidgetLive(): void {
+    for (const th of Object.values(widgetSliders)) th.flush()
+    for (const th of Object.values(widgetColors)) th.flush()
+  }
+  function cancelWidgetLive(): void {
+    for (const th of Object.values(widgetSliders)) th.cancel()
+    for (const th of Object.values(widgetColors)) th.cancel()
+  }
+
+  // `lock` disables the preset buttons while the call runs. A rename
+  // committed on blur doesn't lock: the blur fires on mousedown of the next
+  // control, and disabling it then would swallow that click. Main
+  // serializes preset writes, so nothing overlaps there.
+  async function presetCall(call: () => Promise<WidgetPreset[]>, lock = true): Promise<boolean> {
+    if (lock) presetBusy = true
+    try {
+      widgetPresets = await call()
+      return true
+    } catch (err) {
+      console.warn('[widget] preset change failed', err)
+      showToast(t('settings.saveFailed'))
+      return false
+    } finally {
+      if (lock) presetBusy = false
+    }
+  }
+
+  async function applyWidgetPreset(p: WidgetPreset): Promise<void> {
+    const cur = widgetSettings
+    if (!cur) return
+    // A drag still waiting to be sent would overwrite the preset.
+    cancelWidgetLive()
+    const token = ++widgetSaveToken
+    widgetSettings = { ...cur, ...p.look }
+    try {
+      const saved = await window.api.widget.applyPreset(p.id)
+      if (token === widgetSaveToken) widgetSettings = saved
+    } catch (err) {
+      console.warn('[widget] applying preset failed', err)
+      if (token !== widgetSaveToken) return
+      showToast(t('settings.saveFailed'))
+      try {
+        widgetSettings = await window.api.widget.getSettings()
+      } catch {
+        widgetSettings = cur
+      }
+    }
+  }
+
+  // Focus goes back to a control of the presets group once the inline
+  // field closes from the keyboard (it would drop to <body> otherwise).
+  async function focusPresetControl(key: string): Promise<void> {
+    await tick()
+    document.querySelector<HTMLElement>(`[data-preset-focus="${key}"]`)?.focus({ preventScroll: true })
+  }
+
+  function startNewPreset(): void {
+    if (presetsFull) return
+    presetEdit = {
+      target: PRESET_NEW,
+      value: defaultPresetName(
+        widgetPresets.map((p) => p.name),
+        (n) => t('settings.widget.presets.defaultName', { n })
+      )
+    }
+  }
+  function startRenamePreset(p: WidgetPreset): void {
+    presetEdit = { target: p.id, value: p.name }
+  }
+  function cancelPresetEdit(fromKeyboard: boolean): void {
+    const e = presetEdit
+    presetEdit = null
+    if (e && fromKeyboard) void focusPresetControl(e.target === PRESET_NEW ? 'new' : `rename-${e.target}`)
+  }
+  async function commitPresetEdit(fromKeyboard: boolean): Promise<void> {
+    const e = presetEdit
+    if (!e) return
+    const name = cleanPresetName(e.value)
+    if (e.target === PRESET_NEW) {
+      if (!name) return
+      presetEdit = null
+      flushWidgetLive()
+      const ok = await presetCall(() => window.api.widget.savePreset(name))
+      if (ok) showToast(t('settings.widget.presets.saved', { name }))
+      if (fromKeyboard) void focusPresetControl('new')
+      return
+    }
+    presetEdit = null
+    const p = widgetPresets.find((x) => x.id === e.target)
+    if (p && name && name !== p.name) await presetCall(() => window.api.widget.renamePreset(p.id, name), false)
+    if (fromKeyboard) void focusPresetControl(`rename-${e.target}`)
+  }
+  // Cap the field at WIDGET_PRESET_NAME_MAX code points, as main does.
+  // maxlength counts UTF-16 units and would cut emoji names in half.
+  function clampPresetName(e: Event): void {
+    const el = e.currentTarget as HTMLInputElement
+    const chars = Array.from(el.value)
+    if (chars.length <= WIDGET_PRESET_NAME_MAX) return
+    el.value = chars.slice(0, WIDGET_PRESET_NAME_MAX).join('')
+    if (presetEdit) presetEdit.value = el.value
+  }
+  function onPresetNameKey(e: KeyboardEvent): void {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      void commitPresetEdit(true)
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      cancelPresetEdit(true)
+    }
+  }
+  async function updateWidgetPreset(p: WidgetPreset): Promise<void> {
+    flushWidgetLive()
+    // An empty name keeps the preset's own.
+    const ok = await presetCall(() => window.api.widget.savePreset('', p.id))
+    if (ok) showToast(t('settings.widget.presets.updated', { name: p.name }))
+  }
+  async function deleteWidgetPreset(p: WidgetPreset): Promise<void> {
+    const ok = await askConfirm(t('settings.widget.presets.deleteConfirm', { name: p.name }), {
+      confirmLabel: t('settings.widget.presets.delete'),
+      danger: true
+    })
+    if (!ok) return
+    await presetCall(() => window.api.widget.deletePreset(p.id))
+  }
+  // The inline name field takes focus with its text selected.
+  function focusSelect(node: HTMLInputElement): void {
+    node.focus({ preventScroll: true })
+    node.select()
   }
 
   // Settings preview: the real widget page in an iframe at the OBS source
@@ -8440,6 +8594,126 @@
                   </section>
                   </div>
                   <div class="set-block stream-after">
+                  <h4 class="set-group-label">{t('settings.widget.group.presets')}</h4>
+                  <section class="set-group">
+                    <div class="set-row set-row-col preset-wrap">
+                      {#if widgetPresets.length === 0}
+                        <p class="settings-hint">{t('settings.widget.presets.empty')}</p>
+                      {:else}
+                        <ul class="preset-list" aria-label={t('settings.widget.group.presets')}>
+                          {#each widgetPresets as p (p.id)}
+                            {@const sw = presetSwatch(p.look)}
+                            {@const active = activePresetId === p.id}
+                            <li class="preset-row" class:active>
+                              {#if presetEdit && presetEdit.target === p.id}
+                                <span class="preset-swatch" aria-hidden="true" style:background={sw.plate}>
+                                  <span class="preset-swatch-accent" style:background={sw.accent}></span>
+                                </span>
+                                <input
+                                  class="widget-url preset-name-input"
+                                  aria-label={t('settings.widget.presets.nameLabel')}
+                                  bind:value={presetEdit.value}
+                                  use:focusSelect
+                                  onkeydown={onPresetNameKey}
+                                  oninput={clampPresetName}
+                                  onblur={() => void commitPresetEdit(false)}
+                                />
+                              {:else}
+                                <button
+                                  class="preset-apply"
+                                  aria-pressed={active}
+                                  title={active ? t('settings.widget.presets.active') : t('settings.widget.presets.apply')}
+                                  disabled={!widgetSettings}
+                                  onclick={() => void applyWidgetPreset(p)}
+                                >
+                                  <span class="preset-swatch" aria-hidden="true" style:background={sw.plate}>
+                                    <span class="preset-swatch-accent" style:background={sw.accent}></span>
+                                  </span>
+                                  <span class="preset-name">{p.name}</span>
+                                  {#if active}
+                                    <svg class="preset-check" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                      <path d="M5 12.5l4.5 4.5L19 7.5" />
+                                    </svg>
+                                  {/if}
+                                </button>
+                                <button
+                                  class="settings-btn small preset-update"
+                                  disabled={presetBusy}
+                                  title={t('settings.widget.presets.updateHint')}
+                                  onclick={() => void updateWidgetPreset(p)}
+                                >
+                                  {t('settings.widget.presets.update')}
+                                </button>
+                                <button
+                                  class="preset-icon"
+                                  aria-label={t('settings.widget.presets.rename', { name: p.name })}
+                                  title={t('settings.widget.presets.renameShort')}
+                                  data-preset-focus="rename-{p.id}"
+                                  disabled={presetBusy}
+                                  onclick={() => startRenamePreset(p)}
+                                >
+                                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3z" />
+                                    <path d="M14 8l3 3" />
+                                  </svg>
+                                </button>
+                                <button
+                                  class="preset-icon danger"
+                                  aria-label={t('settings.widget.presets.deleteNamed', { name: p.name })}
+                                  title={t('settings.widget.presets.delete')}
+                                  disabled={presetBusy}
+                                  onclick={() => void deleteWidgetPreset(p)}
+                                >
+                                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M4 7h16" />
+                                    <path d="M10 11v6M14 11v6" />
+                                    <path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" />
+                                    <path d="M9 7V4h6v3" />
+                                  </svg>
+                                </button>
+                              {/if}
+                            </li>
+                          {/each}
+                        </ul>
+                      {/if}
+                      {#if presetEdit && presetEdit.target === PRESET_NEW}
+                        <div class="preset-new">
+                          <input
+                            class="widget-url preset-name-input"
+                            aria-label={t('settings.widget.presets.nameLabel')}
+                            bind:value={presetEdit.value}
+                            use:focusSelect
+                            onkeydown={onPresetNameKey}
+                            oninput={clampPresetName}
+                          />
+                          <button
+                            class="settings-btn small"
+                            disabled={presetBusy || !cleanPresetName(presetEdit.value)}
+                            onclick={() => void commitPresetEdit(true)}
+                          >
+                            {t('settings.widget.presets.save')}
+                          </button>
+                          <button class="settings-btn small" onclick={() => cancelPresetEdit(true)}>
+                            {t('confirm.cancel')}
+                          </button>
+                        </div>
+                      {:else}
+                        <button
+                          class="settings-btn"
+                          data-preset-focus="new"
+                          disabled={presetsFull || presetBusy || !widgetSettings}
+                          onclick={startNewPreset}
+                        >
+                          {t('settings.widget.presets.saveCurrent')}
+                        </button>
+                        {#if presetsFull}
+                          <p class="settings-hint">{t('settings.widget.presets.full', { n: WIDGET_PRESET_CAP })}</p>
+                        {/if}
+                      {/if}
+                    </div>
+                  </section>
+                  </div>
+                  <div class="set-block stream-after">
                   <h4 class="set-group-label">{t('settings.widget.group.obs')}</h4>
                   <section class="set-group">
                     <div class="set-row set-row-col">
@@ -12032,6 +12306,124 @@
   }
   .crossfade-value.widget-angle-value {
     min-width: 44px;
+  }
+  /* Saved looks: one compact row per preset (swatch + name = apply, then
+     update / rename / delete), the «save current» button under them. */
+  .preset-wrap {
+    gap: 10px;
+  }
+  .preset-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .preset-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 40px;
+    padding: 0 4px 0 0;
+    border-radius: 10px;
+    transition: background var(--dur-fast) var(--ease-out);
+  }
+  .preset-row:hover,
+  .preset-row.active {
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .preset-row .preset-apply {
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    padding: 6px 8px;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--ink-1);
+    font-size: var(--text-md);
+    font-weight: 500;
+    text-align: left;
+  }
+  .preset-row .preset-apply:hover:not(:disabled) {
+    color: #ffffff;
+  }
+  .preset-row.active .preset-apply {
+    color: #ffffff;
+  }
+  .preset-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .preset-check {
+    flex: 0 0 auto;
+    color: var(--accent);
+  }
+  /* Plate colour as the box, the accent as a line along its bottom. */
+  .preset-swatch {
+    position: relative;
+    flex: 0 0 auto;
+    width: 34px;
+    height: 24px;
+    margin-left: 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    overflow: hidden;
+  }
+  .preset-apply .preset-swatch {
+    margin-left: 0;
+  }
+  .preset-swatch-accent {
+    position: absolute;
+    left: 4px;
+    right: 4px;
+    bottom: 4px;
+    height: 3px;
+    border-radius: 2px;
+  }
+  .preset-row .preset-update {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+  .preset-row .preset-icon {
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--ink-2);
+  }
+  .preset-row .preset-icon:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+  }
+  .preset-row .preset-icon.danger:hover:not(:disabled) {
+    background: rgba(255, 60, 120, 0.12);
+    color: #ff8db5;
+  }
+  .preset-row .preset-name-input {
+    flex: 1 1 auto;
+    font-family: inherit;
+    font-size: var(--text-md);
+    padding: 0.4rem 0.7rem;
+  }
+  .preset-new {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 520px;
+  }
+  .preset-new .preset-name-input {
+    font-family: inherit;
+    font-size: var(--text-md);
   }
 
   /* ---- equalizer ---------------------------------------------------------- */
