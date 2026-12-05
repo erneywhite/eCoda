@@ -97,9 +97,6 @@ export function initScenes(data: SceneData) {
       secBtn.focus();
     }
   });
-  // При загрузке подписи рельсы выезжают на пару секунд: видно, что это разделы.
-  rail.classList.add('peek');
-  window.setTimeout(() => rail.classList.remove('peek'), 2800);
   const markSection = (id: string | null) => {
     railLinks.forEach((a) => a.classList.toggle('on', a.dataset.railLink === id));
     secLinks.forEach((a) => a.classList.toggle('on', a.dataset.secLink === id));

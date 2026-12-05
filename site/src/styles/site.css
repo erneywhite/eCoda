@@ -394,11 +394,9 @@ h2 {
   opacity: 1;
   translate: 0 0;
 }
-/* Наведение на рельсу или первые секунды после загрузки: видны все подписи,
-   под курсором и текущая ярче. */
+/* Наведение на рельсу: видны все подписи, под курсором и текущая ярче. */
 .rail:hover span,
-.rail:focus-within span,
-.rail.peek span {
+.rail:focus-within span {
   opacity: 0.75;
   translate: 0 0;
 }
