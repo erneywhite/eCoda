@@ -56,6 +56,10 @@ interface InflightDownload {
   // Single-track (row) requests waiting on it (the one that started it
   // included): a bulk cancel leaves the process running for them.
   rowWaiters: number
+  // Bulk batches that joined it instead of starting their own (a playlist
+  // download reaching a track a row already downloads). While one of them
+  // is still going, a row ✕ leaves the process running for it.
+  joinedBatches: Set<DownloadBatch>
   // Ended by a cancel: 'bulk' (the owner batch was cancelled) or 'row' (a
   // row ✕ with no batch or other row left on it): a later request for the
   // track starts it again. 'all' (quitting for an update): nothing restarts
@@ -89,6 +93,14 @@ function killProcess(id: string, why: string): void {
 // only when nothing else needs it: a bulk batch still going that owns it
 // keeps it (the batch finishes the track), and so does another row
 // request. Returns true if a request was ended or a kill attempted.
+// A bulk batch still going needs the process: the one that started it or
+// one that joined it.
+function batchNeedsIt(e: InflightDownload): boolean {
+  if (e.owner && !e.owner.cancelled) return true
+  for (const b of e.joinedBatches) if (!b.cancelled) return true
+  return false
+}
+
 export function cancelDownload(videoId: string): boolean {
   const cancelled = rowRequests.cancel(videoId)
   const entry = inflightDownloads.get(videoId)
@@ -96,8 +108,7 @@ export function cancelDownload(videoId: string): boolean {
     // Nothing in flight under this id (the request was waiting to restart).
     return cancelled > 0
   }
-  const ownerLive = !!entry.owner && !entry.owner.cancelled
-  if (!rowCancelKills({ ownerLive, rowWaiters: entry.rowWaiters })) {
+  if (!rowCancelKills({ ownerLive: batchNeedsIt(entry), rowWaiters: entry.rowWaiters })) {
     console.log(`[downloads] row cancel ${videoId}: the download continues for a batch / another request`)
     return cancelled > 0
   }
@@ -114,7 +125,12 @@ export function cancelDownload(videoId: string): boolean {
 // stay on disk; the killed one's partial file is removed by downloadOne.
 export function cancelBulkDownloads(): void {
   const running = batches.size
-  const ids = batches.cancelAll()
+  const ids = new Set(batches.cancelAll())
+  // Also the downloads batches only joined (a row ✕ left them running for
+  // the batch): no batch started them, so they are not in `ids`.
+  for (const [id, entry] of inflightDownloads) {
+    if (entry.joinedBatches.size > 0 && entry.stopped === false) ids.add(id)
+  }
   let killed = 0
   for (const id of ids) {
     const entry = inflightDownloads.get(id)
@@ -822,10 +838,15 @@ export function downloadOne(
       // A batch that only joined: if a cancel kills it (a bulk cancel of
       // the batch that started it, or the ✕ of the row that did), and this
       // batch is still going, start again.
-      return running.run.catch((err: unknown) => {
-        if (restartable(running) && !owner.cancelled) return downloadOne(info, browser, onProgress, owner)
-        throw err
-      })
+      running.joinedBatches.add(owner)
+      return running.run
+        .finally(() => {
+          running.joinedBatches.delete(owner)
+        })
+        .catch((err: unknown) => {
+          if (restartable(running) && !owner.cancelled) return downloadOne(info, browser, onProgress, owner)
+          throw err
+        })
     }
     running.rowWaiters++
     return rowRequests.attach(id, running.run, () => {
@@ -834,7 +855,7 @@ export function downloadOne(
   }
   if (owner) owner.current = id
   // `run` is filled in right below, before anything can read the entry.
-  const entry = { owner, rowWaiters: owner ? 0 : 1, stopped: false } as InflightDownload
+  const entry = { owner, rowWaiters: owner ? 0 : 1, joinedBatches: new Set(), stopped: false } as InflightDownload
   const run = doDownloadOne(info, browser, onProgress, () => entry.stopped !== false).finally(() => {
     if (inflightDownloads.get(id) === entry) inflightDownloads.delete(id)
     if (owner && owner.current === id) owner.current = null

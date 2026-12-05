@@ -1648,10 +1648,11 @@ setHistoryAccountProvider(activeAccountIdentity)
 // run their own discovery.
 setHistoryAccountRecheck(async () => {
   await withProfileLock(async () => undefined)
-  if (connectsInFlight > 0 || reconnectInflight) return
+  if (connectsInFlight > 0 || reconnectInflight) return false
   const epoch = authEpoch
   const changed = await resolveAccountBounded('session-refresh', () => epoch === authEpoch)
   if (changed && epoch === authEpoch) notifyAccountSwitch()
+  return true
 })
 
 // Rethrows any metadata failure as a CodedError, so the renderer finds an

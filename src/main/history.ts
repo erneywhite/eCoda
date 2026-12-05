@@ -74,9 +74,10 @@ export function setHistoryAccountProvider(fn: () => HistoryAccounts): void {
 }
 
 // Runs a bounded account discovery (index.ts; skips itself while a Connect
-// or profile switch rewrites the session). Throttled and single-flight here.
-let accountRecheck: (() => Promise<void>) | null = null
-export function setHistoryAccountRecheck(fn: () => Promise<void>): void {
+// or profile switch rewrites the session). Resolves true when discovery
+// actually ran, false when it was skipped. Throttled and single-flight here.
+let accountRecheck: (() => Promise<boolean>) | null = null
+export function setHistoryAccountRecheck(fn: () => Promise<boolean>): void {
   accountRecheck = fn
 }
 let lastAccountRecheck: number | null = null
@@ -92,9 +93,15 @@ async function accountsForFlush(): Promise<HistoryAccounts> {
   const a = accountsNow()
   const now = Date.now()
   if (!accountRecheck || !accountRecheckDue(a, now, lastAccountRecheck)) return a
+  const prevRecheck = lastAccountRecheck
   lastAccountRecheck = now
   console.log('[history] active account unknown after a failed discovery: discovering again')
   const run = accountRecheck()
+    .then((ran) => {
+      // Skipped (a Connect or the startup reconnect owns discovery): the
+      // throttle is not used up, so the next flush may try again.
+      if (!ran && lastAccountRecheck === now) lastAccountRecheck = prevRecheck
+    })
     .catch((err) => console.warn('[history] account discovery failed:', codeFromUnknown(err)))
     .finally(() => {
       accountRecheckInflight = null

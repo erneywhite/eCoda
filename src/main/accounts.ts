@@ -321,7 +321,14 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
     setState({ status: 'not-connected', accounts: [], error: null })
     return false
   }
-  if (state.accounts.length === 0 || reason === 'refresh' || state.status === 'not-connected') {
+  // A quiet re-discovery after a failed one (the history recheck, every few
+  // minutes while offline) keeps showing the error instead of flipping to
+  // loading and back.
+  const quietRetry = reason === 'session-refresh' && state.status === 'error'
+  if (
+    !quietRetry &&
+    (state.accounts.length === 0 || reason === 'refresh' || state.status === 'not-connected')
+  ) {
     setState({ status: 'loading', error: null })
   }
 
