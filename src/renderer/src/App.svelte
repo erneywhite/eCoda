@@ -65,7 +65,7 @@
   import { uniqueBy, uniqueSectionItems } from './lib/unique'
   import { normalizeStartTab, startEntry, type StartTab } from './lib/start-tab'
   import { updateDot, updateView, type UpdateAction } from './lib/update-view'
-  import { compensateVolume, toBands, zeroBands } from './lib/spectrum'
+  import { ANALYSER_MAX_DB, ANALYSER_MIN_DB, compensateVolume, toBands, zeroBands } from './lib/spectrum'
   import {
     SPECTRUM_INTERVAL_MS,
     WIDGET_HEARTBEAT_MS,
@@ -1638,6 +1638,8 @@
         const an = ctx.createAnalyser()
         an.fftSize = 2048
         an.smoothingTimeConstant = 0.6
+        an.minDecibels = ANALYSER_MIN_DB
+        an.maxDecibels = ANALYSER_MAX_DB
         filters[filters.length - 1].connect(an)
         analyser = an
         audioCtx = ctx
@@ -2008,7 +2010,9 @@
       id: p.id,
       title: p.title,
       artist: p.artist,
-      cover: coverUrl,
+      // Downloaded covers on disk are 120 px; OBS shows up to 300 px, so prefer
+      // the 544 px YouTube copy when the original URL allows it.
+      cover: (p.thumbnail && hiResCover(p.thumbnail)) || coverUrl,
       duration,
       paused: !isPlaying,
       accent: accentHex,

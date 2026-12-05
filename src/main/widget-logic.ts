@@ -47,7 +47,7 @@ export const WIDGET_DEFAULTS: WidgetSettings = {
 // OBS source size at scale 100: the widget box plus a 20 px margin on
 // every side (the page draws the box at left/top 20).
 export const WIDGET_BASE_SIZES: Record<WidgetView, { w: number; h: number }> = {
-  card: { w: 480, h: 180 },
+  card: { w: 540, h: 180 },
   strip: { w: 820, h: 104 },
   cover: { w: 340, h: 540 },
   text: { w: 600, h: 140 }

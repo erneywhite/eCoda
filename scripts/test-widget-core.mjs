@@ -64,8 +64,8 @@ import {
   const bands = Array.from({ length: 32 }, (_, i) => i * 8)
   const four = groupBands(bands, 4)
   assert.equal(four.length, 4)
-  // group 0 = bands 0..7 → avg 28
-  assert.ok(Math.abs(four[0] - 28 / 255) < 1e-9)
+  // group 0 = bands 0..7 → avg 28, squared by the display curve
+  assert.ok(Math.abs(four[0] - (28 / 255) ** 2) < 1e-9)
   assert.ok(four[0] < four[1] && four[1] < four[2] && four[2] < four[3])
   assert.deepEqual(groupBands(new Array(32).fill(255), 32), new Array(32).fill(1))
   assert.equal(groupBands(new Array(32).fill(255), 14).length, 14)

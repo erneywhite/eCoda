@@ -116,7 +116,7 @@ import {
 // Base sizes from the contract.
 {
   assert.deepEqual(WIDGET_BASE_SIZES, {
-    card: { w: 480, h: 180 },
+    card: { w: 540, h: 180 },
     strip: { w: 820, h: 104 },
     cover: { w: 340, h: 540 },
     text: { w: 600, h: 140 }

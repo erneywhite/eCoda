@@ -6,9 +6,11 @@ export const BAND_COUNT = 32
 export const BAND_MIN_HZ = 40
 export const BAND_MAX_HZ = 16000
 
-// AnalyserNode defaults: byte 0 = minDecibels (-100), 255 = maxDecibels (-30).
-export const ANALYSER_MIN_DB = -100
-export const ANALYSER_MAX_DB = -30
+// The analyser is set to this range (App applies it): byte 0 = -85 dB, 255 = -20 dB.
+// The defaults (-100..-30) saturate on mastered music: most bins sit above
+// -30 dB, so every bar was pinned at the top.
+export const ANALYSER_MIN_DB = -85
+export const ANALYSER_MAX_DB = -20
 const BYTES_PER_DB = 255 / (ANALYSER_MAX_DB - ANALYSER_MIN_DB)
 
 export function zeroBands(bandCount = BAND_COUNT): number[] {

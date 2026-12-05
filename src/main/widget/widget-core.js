@@ -66,7 +66,10 @@ export function groupBands(bands, count) {
     const to = Math.max(from + 1, Math.floor(((i + 1) * n) / count))
     let sum = 0
     for (let j = from; j < to; j++) sum += Number(bands[j]) || 0
-    out[i] = Math.min(1, Math.max(0, sum / (to - from) / 255))
+    // Squared: a linear dB scale keeps every bar in the upper half on loud
+    // music; the curve leaves room for the peaks to stand out.
+    const lin = Math.min(1, Math.max(0, sum / (to - from) / 255))
+    out[i] = lin * lin
   }
   return out
 }

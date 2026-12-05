@@ -70,14 +70,14 @@ function tone(hz, level = 200) {
 {
   const bands = [0, 10, 100, 250]
   assert.deepEqual(compensateVolume(bands, 1), bands)
-  // Half amplitude = -6.02 dB → +6.02 * 255/70 ≈ +21.9 bytes.
-  assert.deepEqual(compensateVolume(bands, 0.5), [0, 32, 122, 255])
+  // Half amplitude = -6.02 dB → +6.02 * 255/65 ≈ +23.6 bytes.
+  assert.deepEqual(compensateVolume(bands, 0.5), [0, 34, 124, 255])
   // Silent bands stay silent, muted / zero gain → zeros.
   assert.deepEqual(compensateVolume(bands, 0), [0, 0, 0, 0])
   assert.deepEqual(compensateVolume(bands, 0.0001), [0, 0, 0, 0])
   assert.deepEqual(compensateVolume(bands, Number.NaN), [0, 0, 0, 0])
-  // 10% slider = gain 0.01 → +40 dB ≈ +146 bytes, clamped at 255.
-  assert.deepEqual(compensateVolume([50, 150], 0.01), [196, 255])
+  // 10% slider = gain 0.01 → +40 dB ≈ +157 bytes, clamped at 255.
+  assert.deepEqual(compensateVolume([50, 150], 0.01), [207, 255])
   // Gain above 1 never lowers the bars.
   assert.deepEqual(compensateVolume([50], 1.5), [50])
   assert.equal(compensateVolume(zeroBands(), 0.3).length, BAND_COUNT)
