@@ -50,6 +50,17 @@ export interface Strings {
     eqHint: string;
   };
   mini: { title: string; text: string; squareAlt: string; stripAlt: string };
+  stream: {
+    title: string;
+    text: string;
+    look: string;
+    views: string[];
+    background: string;
+    plates: string[];
+    frame: string;
+    note: string;
+    points: Point[];
+  };
   steady: { title: string; text: string; lost: string; back: string; resumed: string };
   comfort: { title: string; items: ComfortItem[]; settingsAlt: string; settingsCaption: string };
   needs: { title: string; items: Point[]; privacy: string };
@@ -162,6 +173,21 @@ export const strings: Record<Lang, Strings> = {
       text: 'One click shrinks eCoda into a small window that stays above other apps: a square with the cover or a thin strip. Skip tracks, like and change the volume without leaving what you’re doing.',
       squareAlt: 'Mini-player as a square with the cover',
       stripAlt: 'Mini-player as a strip',
+    },
+    stream: {
+      title: 'Show what’s playing |on stream|',
+      text: 'A widget for OBS: add it as a Browser source, and viewers see the cover, the title, the next track and a visualizer that moves to the real sound. Four looks, your own colours and gradients, presets for different stream designs.',
+      look: 'Look',
+      views: ['Card', 'Strip', 'Cover', 'Text'],
+      background: 'Background',
+      plates: ['From cover', 'Dark', 'Light', 'Gradient'],
+      frame: 'Demo of the eCoda widget in an OBS scene',
+      note: 'This is the widget’s real code with made-up tracks.',
+      points: [
+        { title: 'In OBS', text: 'A Browser source the size of your scene, 1920 × 1080. Put the widget in any of nine spots and scale it from 50 to 150 %.' },
+        { title: 'When to show it', text: 'All the time, or for a few seconds after the track changes. It can hide while the music is paused.' },
+        { title: 'Only while it’s on', text: 'Off by default. Turn it on in Settings → Streaming; the local server on 127.0.0.1 runs only while the widget is on.' },
+      ],
     },
     steady: {
       title: 'It doesn’t |go silent|',
@@ -343,6 +369,21 @@ export const strings: Record<Lang, Strings> = {
       text: 'Один клик, и eCoda сворачивается в маленькое окно над остальными программами: квадратик с обложкой или тонкую полоску. Переключай треки, ставь лайки и крути громкость, не отрываясь от дела.',
       squareAlt: 'Мини-плеер квадратиком с обложкой',
       stripAlt: 'Мини-плеер полоской',
+    },
+    stream: {
+      title: 'Покажи на стриме, |что играет|',
+      text: 'Виджет для OBS: добавляешь его как источник «Браузер», и зрители видят обложку, название, следующий трек и визуализатор, который двигается под настоящий звук. Четыре вида, свои цвета и градиенты, пресеты под разное оформление стрима.',
+      look: 'Вид',
+      views: ['Карточка', 'Полоса', 'Обложка', 'Текст'],
+      background: 'Фон',
+      plates: ['Из обложки', 'Тёмный', 'Светлый', 'Градиент'],
+      frame: 'Демонстрация виджета eCoda в сцене OBS',
+      note: 'Это настоящий код виджета, треки выдуманные.',
+      points: [
+        { title: 'В OBS', text: 'Источник «Браузер» размером со сцену, 1920 × 1080. Виджет ставится в одну из девяти точек экрана, размер от 50 до 150 %.' },
+        { title: 'Когда показывать', text: 'Всё время или несколько секунд после смены трека. На паузе может прятаться.' },
+        { title: 'Только пока включён', text: 'По умолчанию выключен. Включается в Настройках → Для стрима, локальный сервер на 127.0.0.1 работает, только пока виджет включён.' },
+      ],
     },
     steady: {
       title: 'Не |замолкает|',

@@ -292,6 +292,63 @@ const jsonLd = JSON.stringify({ '@context': 'https://schema.org', '@graph': grap
       </div>
     </section>
 
+    <!-- ── На стриме: настоящий виджет для OBS в iframe ──────────────── -->
+    <section class="scene stream" id="stream" data-palette="brand">
+      <div class="wrap">
+        <div class="copy copy-wide" data-reveal>
+          <h2 set:html={accentize(t.stream.title)} />
+          <p>{t.stream.text}</p>
+        </div>
+        <div class="obs" data-obs data-reveal>
+          <div class="obs-scene" aria-hidden="true">
+            <svg viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
+              <defs>
+                <linearGradient id="obs-sky" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0" stop-color="#140c24" />
+                  <stop offset="0.55" stop-color="#3b1746" />
+                  <stop offset="1" stop-color="#a23a5c" />
+                </linearGradient>
+                <radialGradient id="obs-sun" cx="0.5" cy="0.5" r="0.5">
+                  <stop offset="0" stop-color="#ffcf7a" />
+                  <stop offset="1" stop-color="#ff7a59" />
+                </radialGradient>
+              </defs>
+              <rect width="1920" height="1080" fill="url(#obs-sky)" />
+              <circle cx="1240" cy="640" r="190" fill="url(#obs-sun)" opacity="0.9" />
+              <path d="M0 760 L260 600 L470 700 L720 520 L980 690 L1200 560 L1470 720 L1700 600 L1920 680 V1080 H0Z" fill="#2a1236" />
+              <path d="M0 860 L340 720 L600 820 L900 690 L1180 830 L1500 740 L1920 840 V1080 H0Z" fill="#1c0d27" />
+              <path d="M0 960 L420 860 L820 940 L1260 870 L1920 950 V1080 H0Z" fill="#110818" />
+            </svg>
+            <span class="obs-live">LIVE</span>
+          </div>
+          <iframe
+            class="obs-widget"
+            src={`/widget-demo/?lang=${lang}`}
+            title={t.stream.frame}
+            width="1920"
+            height="1080"
+            loading="lazy"
+            tabindex="-1"
+            aria-hidden="true"
+            data-obs-frame></iframe>
+        </div>
+        <div class="obs-controls" data-reveal>
+          <div class="obs-group" role="group" aria-label={t.stream.look}>
+            <span>{t.stream.look}</span>
+            {['card', 'strip', 'cover', 'text'].map((v, i) => <button type="button" data-wview={v} aria-pressed={i === 0 ? 'true' : 'false'}>{t.stream.views[i]}</button>)}
+          </div>
+          <div class="obs-group" role="group" aria-label={t.stream.background}>
+            <span>{t.stream.background}</span>
+            {['cover', 'dark', 'light', 'gradient'].map((v, i) => <button type="button" data-wplate={v} aria-pressed={i === 0 ? 'true' : 'false'}>{t.stream.plates[i]}</button>)}
+          </div>
+        </div>
+        <p class="hint-line" data-reveal>{t.stream.note}</p>
+        <ul class="points">
+          {t.stream.points.map((p) => <li data-reveal><b>{p.title}</b><span>{p.text}</span></li>)}
+        </ul>
+      </div>
+    </section>
+
     <!-- ── Не замолкает ───────────────────────────────────────────────── -->
     <section class="scene steady" id="steady" data-palette="brand">
       <div class="wrap steady-grid">

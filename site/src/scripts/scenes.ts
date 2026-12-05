@@ -434,6 +434,100 @@ export function initScenes(data: SceneData) {
     }, 250);
   });
 
+  // ── На стриме: настоящий виджет OBS в iframe, вид и фон меняются сами ──
+  const obs = $('[data-obs]');
+  const obsFrame = $<HTMLIFrameElement>('[data-obs-frame]', obs);
+  const viewBtns = $$<HTMLButtonElement>('[data-wview]');
+  const plateBtns = $$<HTMLButtonElement>('[data-wplate]');
+  const ANCHOR: Record<string, string> = { card: 'bottom-left', strip: 'bottom', cover: 'bottom-right', text: 'bottom-left' };
+  const PLATE: Record<string, Record<string, unknown>> = {
+    cover: { plateMode: 'cover' },
+    dark: { plateMode: 'dark' },
+    light: { plateMode: 'light' },
+    gradient: { plateMode: 'custom', plateColor: '#2a1050', plateGradient: true, plateColor2: '#c2408a', plateAngle: 135 },
+  };
+  let obsReady = false;
+  const obsQueue: unknown[] = [];
+  const post = (msg: unknown) => {
+    if (!obsReady) return void obsQueue.push(msg);
+    obsFrame.contentWindow?.postMessage(msg, location.origin);
+  };
+  obsFrame.addEventListener('load', () => {
+    obsReady = true;
+    obsQueue.splice(0).forEach(post);
+  });
+  // iframe живёт в размере сцены OBS (1920×1080) и уменьшается под кадр. На узком
+  // экране кадр квадратный: виден кусок 800×800 у нижнего края по центру, и виджет
+  // ставится туда, иначе он был бы с ноготь.
+  const CROP = 800;
+  let narrow: boolean | null = null;
+  let curView = 'card';
+  const anchorFor = (v: string) => (narrow ? 'bottom' : ANCHOR[v]);
+  new ResizeObserver(([e]) => {
+    const w = e.contentRect.width;
+    const nowNarrow = w < 600;
+    if (nowNarrow) {
+      const s = w / CROP;
+      obsFrame.style.transform = `translate(${(-((1920 - CROP) / 2) * s).toFixed(1)}px, ${(-(1080 - CROP) * s).toFixed(1)}px) scale(${s.toFixed(4)})`;
+    } else {
+      obsFrame.style.transform = `scale(${(w / 1920).toFixed(4)})`;
+    }
+    if (nowNarrow !== narrow) {
+      narrow = nowNarrow;
+      post({ type: 'settings', patch: { anchor: anchorFor(curView), scale: narrow ? 150 : 140 } });
+    }
+  }).observe(obs);
+  const press = (list: HTMLButtonElement[], on: HTMLButtonElement) => list.forEach((b) => b.setAttribute('aria-pressed', String(b === on)));
+  const setView = (v: string) => {
+    curView = v;
+    press(viewBtns, viewBtns.find((b) => b.dataset.wview === v)!);
+    post({ type: 'settings', patch: { view: v, anchor: anchorFor(v) } });
+  };
+  const setPlate = (p: string) => {
+    press(plateBtns, plateBtns.find((b) => b.dataset.wplate === p)!);
+    post({ type: 'settings', patch: PLATE[p] });
+  };
+  // Нажатие останавливает автопереключение этого параметра; треки идут дальше.
+  const manual = { view: false, plate: false };
+  viewBtns.forEach((b) => b.addEventListener('click', () => ((manual.view = true), setView(b.dataset.wview!))));
+  plateBtns.forEach((b) => b.addEventListener('click', () => ((manual.plate = true), setPlate(b.dataset.wplate!))));
+
+  function streamScene(motion: boolean) {
+    if (!motion) {
+      post({ type: 'run', on: false });
+      return;
+    }
+    const views = viewBtns.map((b) => b.dataset.wview!);
+    const plates = plateBtns.map((b) => b.dataset.wplate!);
+    let step = 0;
+    // Каждые 6 с новый трек; каждый второй раз меняется вид, каждый третий — фон.
+    const tl = gsap.timeline({ repeat: -1, paused: true });
+    tl.call(
+      () => {
+        step++;
+        post({ type: 'next' });
+        if (!manual.view && step % 2 === 0) setView(views[(step / 2) % views.length]);
+        if (!manual.plate && step % 3 === 0) setPlate(plates[(step / 3) % plates.length]);
+      },
+      [],
+      6,
+    );
+    const st = ScrollTrigger.create({
+      trigger: obs,
+      start: 'top 85%',
+      end: 'bottom top',
+      onToggle: (s) => {
+        post({ type: 'run', on: s.isActive });
+        if (s.isActive) tl.play();
+        else tl.pause();
+      },
+    });
+    return () => {
+      st.kill();
+      tl.kill();
+    };
+  }
+
   // ── Не замолкает: сеть пропала, трек продолжается с той же секунды ──
   function steadyScene(motion: boolean) {
     const card = $('[data-steady]');
@@ -518,7 +612,7 @@ export function initScenes(data: SceneData) {
       heroIntro(motion);
       reveals(motion);
     }
-    const cleanups = [colourScene(wide && motion, motion), musicScene(motion), soundScene(motion), miniScene(motion), steadyScene(motion)];
+    const cleanups = [colourScene(wide && motion, motion), musicScene(motion), soundScene(motion), miniScene(motion), streamScene(motion), steadyScene(motion)];
     paletteTriggers();
     return () => cleanups.forEach((c) => c && c());
   });

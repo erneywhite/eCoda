@@ -1,0 +1,37 @@
+---
+// Страница для iframe в разделе «На стриме»: настоящий виджет eCoda для OBS
+// (src/main/widget) с подменёнными данными. Не для поиска, в sitemap её нет.
+import widgetCss from '../../../src/main/widget/widget.css?raw';
+import onestCyr from '@fontsource-variable/onest/files/onest-cyrillic-wght-normal.woff2?url';
+import onestLat from '@fontsource-variable/onest/files/onest-latin-wght-normal.woff2?url';
+import unbCyr from '@fontsource-variable/unbounded/files/unbounded-cyrillic-wght-normal.woff2?url';
+import unbLat from '@fontsource-variable/unbounded/files/unbounded-latin-wght-normal.woff2?url';
+
+// Виджет берёт шрифты с локального сервера eCoda (/fonts/…); здесь — файлы @fontsource.
+const css = widgetCss
+  .replace('/fonts/onest-cyrillic.woff2', onestCyr)
+  .replace('/fonts/onest-latin.woff2', onestLat)
+  .replace('/fonts/unbounded-cyrillic.woff2', unbCyr)
+  .replace('/fonts/unbounded-latin.woff2', unbLat);
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="robots" content="noindex" />
+    <!-- Та же схема, что у сайта: иначе браузер рисует под iframe непрозрачный фон. -->
+    <meta name="color-scheme" content="dark" />
+    <title>eCoda widget demo</title>
+    <style set:html={css}></style>
+    <style>:root { color-scheme: dark; }</style>
+  </head>
+  <body>
+    <div id="stage"></div>
+    <script>
+      import '../scripts/widget-demo/events';
+      import '../../../src/main/widget/widget.js';
+      import '../scripts/widget-demo/driver';
+    </script>
+  </body>
+</html>

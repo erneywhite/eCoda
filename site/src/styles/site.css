@@ -949,6 +949,86 @@ h2 {
   opacity: 0;
   pointer-events: none;
 }
+/* На стриме: кадр OBS 16:9, внутри iframe 1920×1080, уменьшенный скриптом. */
+.obs {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  margin-top: var(--space-12);
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  box-shadow: 0 40px 100px -40px rgba(0, 0, 0, 0.9);
+  isolation: isolate;
+}
+.obs-scene,
+.obs-scene svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.obs-live {
+  position: absolute;
+  top: 3.5%;
+  left: 2.2%;
+  padding: 0.25em 0.7em;
+  border-radius: 6px;
+  background: #e5484d;
+  color: #fff;
+  font: 700 clamp(9px, 1.1vw, 14px) / 1.4 var(--font-body);
+  letter-spacing: 0.08em;
+}
+.obs-widget {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1920px;
+  height: 1080px;
+  border: 0;
+  transform-origin: 0 0;
+  background: transparent;
+  color-scheme: dark;
+  pointer-events: none;
+}
+.obs-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-8);
+  margin-top: var(--space-6);
+}
+.obs-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.obs-group span {
+  margin-right: var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--ink-3);
+}
+.obs-group button {
+  height: 36px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--outline);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.obs-group button:hover {
+  color: var(--ink-1);
+  border-color: var(--ink-2);
+}
+.obs-group button[aria-pressed='true'] {
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: transparent;
+}
+
 /* Не замолкает */
 .steady-grid {
   display: grid;
@@ -1341,6 +1421,9 @@ html.js .tile {
   }
   .os {
     padding: var(--space-6);
+  }
+  .obs {
+    aspect-ratio: 1 / 1;
   }
   /* На телефоне весь кадр нечитаем: показываем крупно его правую часть с карточками звука. */
   .shot-eq {
