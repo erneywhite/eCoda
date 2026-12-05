@@ -440,14 +440,16 @@ img.off {
   max-width: 190px;
 }
 
+/* The progress line sits inside the bubble, inset from its rounded edges;
+   on the very bottom edge it poked out past the corners. */
 .v-strip .track {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 4px;
+  left: 14px;
+  right: 14px;
+  bottom: 5px;
+  height: 3px;
   background: rgba(255, 255, 255, 0.12);
-  border-radius: 0 0 14px 14px;
+  border-radius: 2px;
   overflow: hidden;
 }
 
