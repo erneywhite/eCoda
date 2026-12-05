@@ -1,7 +1,7 @@
 import { app, shell, BrowserWindow, ipcMain, protocol, screen, Tray, Menu, nativeImage, session, globalShortcut, systemPreferences, clipboard, powerMonitor } from 'electron'
 import { join } from 'path'
 import { createReadStream, readFileSync, statSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { Readable } from 'node:stream'
 import icon from '../../resources/icon.png?asset'
 import {
@@ -184,6 +184,8 @@ import { trayUpdateItem } from './update-logic'
 if (!app.requestSingleInstanceLock()) {
   app.exit(0)
 }
+// The window may have been closed (closeAction 'quit' on macOS, or a window
+// destroyed for another reason): showAndFocusWindow recreates it.
 app.on('second-instance', () => showAndFocusWindow())
 
 let mainWindow: BrowserWindow | null = null
@@ -360,24 +362,34 @@ function scheduleSaveWindowState(): void {
   if (saveStateTimer) clearTimeout(saveStateTimer)
   saveStateTimer = setTimeout(() => {
     saveStateTimer = null
-    if (!mainWindow || mainWindow.isDestroyed()) return
-    // Don't save zero/minimized states — restoring to (0,0,0,0) would
-    // make the next launch look broken.
-    if (mainWindow.isMinimized()) return
-    const isMaximized = mainWindow.isMaximized()
-    // While maximized, getBounds() returns the maximized rect. We want the
-    // RESTORED bounds for next-launch sizing, so use getNormalBounds().
-    const b = isMaximized ? mainWindow.getNormalBounds() : mainWindow.getBounds()
-    if (b.width < 200 || b.height < 200) return
-    const state: WindowState = {
-      x: b.x,
-      y: b.y,
-      width: b.width,
-      height: b.height,
-      isMaximized
-    }
+    const state = windowStateToSave()
+    if (!state) return
     void setWindowState(state).catch((err) => console.warn('[window-state] save failed:', err))
   }, 400)
+}
+
+// The geometry worth restoring next launch, or null when there is nothing
+// sensible to save. In mini mode the window rect is the mini-player's (a
+// 280x320 square would pass the size filter and come back as an 800x520
+// window half off-screen), so the normal window's bounds from before mini
+// mode are saved instead.
+function windowStateToSave(): WindowState | null {
+  if (!mainWindow || mainWindow.isDestroyed()) return null
+  if (miniActive) {
+    if (!preMiniBounds) return null
+    // exitMiniMode brings the window back unmaximized, so a launch after
+    // quitting from mini mode does the same.
+    return { ...preMiniBounds, isMaximized: false }
+  }
+  // Don't save zero/minimized states — restoring to (0,0,0,0) would
+  // make the next launch look broken.
+  if (mainWindow.isMinimized()) return null
+  const isMaximized = mainWindow.isMaximized()
+  // While maximized (or fullscreen), getBounds() returns the screen-sized
+  // rect. We want the RESTORED bounds for next-launch sizing.
+  const b = isMaximized || mainWindow.isFullScreen() ? mainWindow.getNormalBounds() : mainWindow.getBounds()
+  if (b.width < 200 || b.height < 200) return null
+  return { x: b.x, y: b.y, width: b.width, height: b.height, isMaximized }
 }
 
 // Minimum window size for the display the window (or a rect) is on: the
@@ -448,6 +460,42 @@ function updateMinForCurrentDisplay(): void {
   if (w !== min.width || h !== min.height) mainWindow.setMinimumSize(min.width, min.height)
 }
 
+// macOS natural scrolling (see app:naturalScroll). null until first read.
+let naturalScrollCache: boolean | null = null
+let naturalScrollRead: Promise<boolean> | null = null
+function refreshNaturalScroll(): Promise<boolean> {
+  if (naturalScrollRead) return naturalScrollRead
+  naturalScrollRead = new Promise<boolean>((resolve) => {
+    execFile(
+      'defaults',
+      ['read', '-g', 'com.apple.swipescrolldirection'],
+      { encoding: 'utf8', timeout: 2000 },
+      (err, stdout) => {
+        // Absent key (defaults exits non-zero) = the macOS default, ON.
+        const v = err ? true : String(stdout).trim() !== '0'
+        naturalScrollCache = v
+        resolve(v)
+      }
+    )
+  }).finally(() => {
+    naturalScrollRead = null
+  })
+  return naturalScrollRead
+}
+
+// Single-flight: a second launch or a tray click while the window is being
+// made must not make a second one.
+let creatingWindow: Promise<void> | null = null
+function ensureMainWindow(): Promise<void> {
+  if (mainWindow && !mainWindow.isDestroyed()) return Promise.resolve()
+  if (!creatingWindow) {
+    creatingWindow = createWindow().finally(() => {
+      creatingWindow = null
+    })
+  }
+  return creatingWindow
+}
+
 async function createWindow(): Promise<void> {
   const saved = await getWindowState().catch(() => null)
   // Start from saved bounds if they exist AND are still on-screen, fitted
@@ -458,9 +506,16 @@ async function createWindow(): Promise<void> {
     saved && typeof saved.x === 'number' && typeof saved.y === 'number'
       ? { x: saved.x, y: saved.y, width: saved.width, height: saved.height }
       : null
+  // A saved rect below the minimum (an older version saved the square
+  // mini-player's 280x320) would be grown to the minimum in place and stick
+  // out past the screen edge: fit it like an off-display one.
+  const belowMin = (r: Rect): boolean => {
+    const min = minWindowSizeFor(r)
+    return r.width < min.width || r.height < min.height
+  }
   const initial: Rect =
     savedRect && isOnScreen(savedRect)
-      ? coveredByDisplays(savedRect)
+      ? coveredByDisplays(savedRect) && !belowMin(savedRect)
         ? savedRect
         : clampToWorkArea(savedRect, screen.getDisplayMatching(savedRect).workArea)
       : defaultBounds(screen.getPrimaryDisplay().workArea)
@@ -589,22 +644,9 @@ async function createWindow(): Promise<void> {
       clearTimeout(saveStateTimer)
       saveStateTimer = null
     }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      const isMaximized = mainWindow.isMaximized()
-      const b = isMaximized ? mainWindow.getNormalBounds() : mainWindow.getBounds()
-      if (b.width >= 200 && b.height >= 200) {
-        try {
-          void setWindowState({
-            x: b.x,
-            y: b.y,
-            width: b.width,
-            height: b.height,
-            isMaximized
-          })
-        } catch (err) {
-          console.warn('[window-state] final save failed:', err)
-        }
-      }
+    const finalState = windowStateToSave()
+    if (finalState) {
+      void setWindowState(finalState).catch((err) => console.warn('[window-state] final save failed:', err))
     }
     // Hide-to-tray interception. `closeActionCache` is the in-memory
     // mirror of config.closeAction; `forceQuit` is true when the user
@@ -624,6 +666,19 @@ async function createWindow(): Promise<void> {
 
   mainWindow.on('closed', () => {
     mainWindow = null
+    // A window made later (second launch, tray, Dock) starts as a normal
+    // window; mini mode belonged to this one.
+    miniActive = false
+    preMiniBounds = null
+    pendingMiniLayout = null
+    // closeAction 'quit' (the close was not turned into a hide): leave.
+    // window-all-closed can't be relied on: the hidden proxy windows of
+    // token-harvest keep it from firing, which left a process with a tray
+    // icon and no window. macOS keeps the app alive (Dock convention).
+    if (process.platform !== 'darwin' && !forceQuit) {
+      forceQuit = true
+      app.quit()
+    }
   })
 
   // Open external links in the system browser, never in-app. Only https:
@@ -1295,17 +1350,17 @@ app.whenReady().then(async () => {
   // user toggles the setting, and absent means the macOS default — natural
   // scrolling ON. systemPreferences.getUserDefault can't tell "absent" from
   // "false", hence `defaults read`.
-  ipcMain.handle('app:naturalScroll', () => {
+  //
+  // The renderer asks on mount and on every window focus. `defaults` runs
+  // async (a sync spawn blocked main, and with it IPC and media://, for up
+  // to its timeout): the first call waits for it, later calls get the
+  // cached value at once and refresh it in the background, so a changed
+  // setting shows up on the next focus.
+  ipcMain.handle('app:naturalScroll', async () => {
     if (process.platform !== 'darwin') return false
-    try {
-      const out = execFileSync('defaults', ['read', '-g', 'com.apple.swipescrolldirection'], {
-        encoding: 'utf8',
-        timeout: 2000
-      })
-      return out.trim() !== '0'
-    } catch {
-      return true
-    }
+    if (naturalScrollCache === null) return refreshNaturalScroll()
+    void refreshNaturalScroll()
+    return naturalScrollCache
   })
   // clipboard.writeText returns a Promise since Electron 44: await it so a
   // failed write reports false (and the renderer shows the failure toast)
@@ -1482,7 +1537,7 @@ app.whenReady().then(async () => {
   // landed.
   closeActionCache = await getCloseAction()
 
-  await createWindow()
+  await ensureMainWindow()
   // Display scaling changes, resolution changes and unplugged monitors can
   // leave the window larger than its screen; refit after each.
   // Debounced: a scaling switch fires several events in a row, and the OS
@@ -1511,9 +1566,10 @@ app.whenReady().then(async () => {
   // own handler was disabled at boot via the feature flag above).
   if (mediaKeyModeAtBoot === 'global') registerGlobalMediaKeys()
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) void createWindow()
-  })
+  // Dock icon / Launchpad on macOS. Counting windows doesn't work: the
+  // hidden proxy windows always count. A window hidden by closeAction
+  // 'tray' is not shown by AppKit on its own either.
+  app.on('activate', () => showAndFocusWindow())
 
   // Silent reconnect: the userData carries forward across launches AND
   // across app versions (same appId → same %APPDATA%\ecoda path). But
@@ -2149,7 +2205,10 @@ function rebuildTrayMenu(lang: Lang): void {
     {
       label: L.showHide,
       click: () => {
-        if (!mainWindow) return
+        if (!mainWindow) {
+          showAndFocusWindow()
+          return
+        }
         if (mainWindow.isVisible() && mainWindow.isFocused()) {
           mainWindow.hide()
         } else {
@@ -2199,7 +2258,11 @@ function bringWindowToFront(): void {
 }
 
 function showAndFocusWindow(): void {
-  if (!mainWindow) return
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    // Closed earlier: make a new one (it shows itself on ready-to-show).
+    if (app.isReady()) void ensureMainWindow().catch((err) => console.warn('[window] create failed:', err))
+    return
+  }
   if (mainWindow.isMinimized()) mainWindow.restore()
   if (!mainWindow.isVisible()) mainWindow.show()
   mainWindow.focus()
@@ -2229,6 +2292,9 @@ const MINI_SIZES = {
 
 let preMiniBounds: { x: number; y: number; width: number; height: number } | null = null
 let miniActive = false
+// Mini mode asked for while the window was in native fullscreen: entered
+// once the window has left fullscreen (see enterMiniMode).
+let pendingMiniLayout: 'compact' | 'square' | null = null
 
 // Level for "always on top". On Windows (checked on Electron 45.6.1) the
 // default 'floating' level, like a bare setAlwaysOnTop(true), leaves the
@@ -2241,6 +2307,30 @@ const TOPMOST_LEVEL = process.platform === 'win32' ? 'screen-saver' : 'floating'
 function enterMiniMode(layout: 'compact' | 'square'): void {
   if (!mainWindow || miniActive) {
     if (mainWindow && miniActive) setMiniLayout(layout)
+    return
+  }
+  // Native fullscreen (the green button on macOS) ignores setBounds, and its
+  // getBounds() is the whole screen. Leave it first and enter mini mode once
+  // the window is a normal one again; preMiniBounds then is its real rect.
+  if (mainWindow.isFullScreen()) {
+    const first = pendingMiniLayout === null
+    pendingMiniLayout = layout
+    if (!first) return
+    const win = mainWindow
+    let done = false
+    const proceed = (): void => {
+      if (done) return
+      done = true
+      clearTimeout(fallback)
+      const next = pendingMiniLayout
+      pendingMiniLayout = null
+      if (!next || win.isDestroyed() || mainWindow !== win || win.isFullScreen()) return
+      enterMiniMode(next)
+    }
+    // Some setups never report the exit; give up waiting after a while.
+    const fallback = setTimeout(proceed, 2000)
+    win.once('leave-full-screen', () => setTimeout(proceed, 50))
+    win.setFullScreen(false)
     return
   }
   // Unmaximize first so getBounds reports the restored rect (otherwise
@@ -2290,6 +2380,8 @@ function setMiniLayout(layout: 'compact' | 'square'): void {
 }
 
 function exitMiniMode(): void {
+  // A mini mode still waiting for fullscreen to end is called off.
+  pendingMiniLayout = null
   if (!mainWindow || !miniActive) return
   miniActive = false
   mainWindow.setAlwaysOnTop(false)
