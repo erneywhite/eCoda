@@ -65,6 +65,25 @@
   import { uniqueBy, uniqueSectionItems } from './lib/unique'
   import { normalizeStartTab, startEntry, type StartTab } from './lib/start-tab'
   import { updateDot, updateView, type UpdateAction } from './lib/update-view'
+  import { compensateVolume, toBands, zeroBands } from './lib/spectrum'
+  import {
+    SPECTRUM_INTERVAL_MS,
+    WIDGET_HEARTBEAT_MS,
+    WIDGET_SLIDER_THROTTLE_MS,
+    WIDGET_VIEWS,
+    createThrottle,
+    hiResCover,
+    needsFullResend,
+    nowPlayingKey,
+    obsSize,
+    previewFit,
+    spectrumWanted,
+    widgetBase,
+    widgetStatusLine,
+    withPosition,
+    type Throttle,
+    type WidgetNowPlayingBase
+  } from './lib/widget-view'
   import {
     beginPlay,
     createPlayCount,
@@ -110,6 +129,9 @@
     SearchResult,
     SessionTrack,
     UpdateState,
+    WidgetSettings,
+    WidgetStatus,
+    WidgetView,
     YtdlpCheckResult,
     YtdlpVersionInfo
   } from '../../preload/index.d'
@@ -544,7 +566,11 @@
   // window background is that cover, heavily blurred (.cover-backdrop in the
   // markup). Brand violet whenever nothing is loaded or the cover is
   // greyscale / unreachable. Replaces the old 8-palette theme picker.
+  // The current accent as '#rrggbb', for the OBS widget (the CSS custom
+  // property is the source of truth for the UI itself).
+  let accentHex = $state(BRAND_PALETTE.accent)
   function applyPalette(p: CoverPalette): void {
+    accentHex = p.accent
     const r = document.documentElement.style
     r.setProperty('--accent', p.accent)
     r.setProperty('--accent-2', p.accent2)
@@ -624,12 +650,13 @@
   // ---- settings sections ----------------------------------------------------
   // The open section lives in component memory only: it survives leaving
   // Settings and coming back, and is not part of the history stack.
-  type SettingsSection = 'general' | 'sound' | 'downloads' | 'keys' | 'account' | 'about'
+  type SettingsSection = 'general' | 'sound' | 'downloads' | 'keys' | 'stream' | 'account' | 'about'
   const SETTINGS_SECTIONS: SettingsSection[] = [
     'general',
     'sound',
     'downloads',
     'keys',
+    'stream',
     'account',
     'about'
   ]
@@ -1130,8 +1157,7 @@
   // (i.ytimg.com, media://) is used as is; a failed hi-res load falls back
   // to the normal cover.
   function hiResThumb(url: string): string {
-    if (!/^https:\/\/[^/]*(googleusercontent\.com|ggpht\.com)\//.test(url)) return ''
-    return url.replace(/=w\d+-h\d+/, '=w544-h544')
+    return hiResCover(url)
   }
   let npCoverHiFailedUrl = $state('')
   const npCoverSrc = $derived.by(() => {
@@ -1551,6 +1577,14 @@
     'hiphop'
   ]
 
+  // OBS widget settings + server status (Settings → Для стрима). Loaded on
+  // launch: the now-playing push and the visualizer feed run outside the
+  // Settings view too. null until loaded (or when main has no widget API).
+  let widgetSettings = $state<WidgetSettings | null>(null)
+  let widgetStatus = $state<WidgetStatus | null>(null)
+  const widgetRunning = $derived(!!widgetStatus?.running)
+  const widgetViz = $derived(!!widgetSettings?.enabled && !!widgetSettings.visualizer)
+
   let eqEnabled = $state(false)
   let eqPreset = $state('flat')
   let eqGains = $state<number[]>(EQ_PRESETS.flat.slice())
@@ -1563,7 +1597,18 @@
   // path and zero risk of a Web Audio quirk silencing playback.
   let audioCtx: AudioContext | null = null
   let eqFilters: BiquadFilterNode[] = []
-  let audioGraphReady = false
+  // $state: the crossorigin attribute and the visualizer feed follow it.
+  let audioGraphReady = $state(false)
+  // Branch off the EQ tail for the OBS widget visualizer (not connected to
+  // the destination). Created together with the graph.
+  let analyser: AnalyserNode | null = null
+  // The graph is needed by the EQ and by the widget visualizer. Once built
+  // it stays (createMediaElementSource is one-way).
+  const needGraph = $derived(eqEnabled || widgetViz)
+  // CORS stays on while the graph exists, whatever turned it on: a track
+  // fetched without CORS into an existing graph would play silent (this also
+  // covers EQ switched off after it was on).
+  const audioCors = $derived(needGraph || audioGraphReady ? 'anonymous' : undefined)
   // Source node per <audio> element routed through the graph. The elements
   // live inside {#if playing}: disconnect() unmounts them and the next play
   // mounts NEW ones, which must be routed too. An element can be passed to
@@ -1589,6 +1634,12 @@
         // tail goes to the speakers.
         for (let i = 0; i < filters.length - 1; i++) filters[i].connect(filters[i + 1])
         filters[filters.length - 1].connect(ctx.destination)
+        // Spectrum tap for the OBS widget: post-EQ, both crossfade elements.
+        const an = ctx.createAnalyser()
+        an.fftSize = 2048
+        an.smoothingTimeConstant = 0.6
+        filters[filters.length - 1].connect(an)
+        analyser = an
         audioCtx = ctx
         eqFilters = filters
         audioGraphReady = true
@@ -1621,10 +1672,33 @@
   $effect(() => {
     const a = audioElA
     const b = audioElB
-    if (!a || !b || !untrack(() => eqEnabled)) return
+    if (!a || !b || !untrack(() => needGraph)) return
     untrack(() => {
       ensureAudioGraph()
       resumeAudioCtxIfNeeded()
+    })
+  })
+
+  // The widget visualizer switched on (or loaded on): build the graph if it
+  // does not exist and route the mounted elements into it. ensureAudioGraph
+  // is idempotent, and it is called even when the graph exists: elements
+  // mounted while nothing needed the graph (EQ turned off earlier, then a
+  // disconnect and a new play) are not in it yet, and the analyser would
+  // get no input. Only a freshly built graph needs the reload: without a
+  // graph the crossorigin attribute was off, so a loaded track came without
+  // CORS; with a graph it was already on.
+  $effect(() => {
+    if (!widgetViz) return
+    untrack(() => {
+      const hadGraph = audioGraphReady
+      void (async () => {
+        await tick()
+        if (!widgetViz) return
+        ensureAudioGraph()
+        if (!audioGraphReady) return
+        resumeAudioCtxIfNeeded()
+        if (!hadGraph) reloadActiveForEq()
+      })()
     })
   })
 
@@ -1794,16 +1868,20 @@
       applyEqGains()
       return
     }
-    // Turning ON. The crossorigin attribute just flipped to 'anonymous'
-    // (reactive). If a track is already loaded it was fetched WITHOUT
-    // the CORS request, so its MediaElementSource would be tainted →
+    // Turning ON. With no graph yet the crossorigin attribute just flipped
+    // to 'anonymous' (reactive). If a track is already loaded it was fetched
+    // WITHOUT the CORS request, so its MediaElementSource would be tainted →
     // silent. Wait a tick for the attribute to hit the DOM, reload the
     // active element so it re-fetches with CORS, then build the graph.
+    // If the graph already exists (EQ was on earlier, or the widget
+    // visualizer built it), CORS stayed on and the track is already
+    // CORS-loaded: only the gains change, a reload would just cut the sound.
+    const hadGraph = audioGraphReady
     void (async () => {
       await tick()
       ensureAudioGraph()
       resumeAudioCtxIfNeeded()
-      reloadActiveForEq()
+      if (!hadGraph) reloadActiveForEq()
       applyEqGains()
     })()
   }
@@ -1852,6 +1930,290 @@
 
   function arraysEqual(a: number[], b: number[]): boolean {
     return a.length === b.length && a.every((v, i) => v === b[i])
+  }
+
+  // ---- OBS widget (1.14.0) ---------------------------------------------------
+  // Main runs a 127.0.0.1-only page for an OBS Browser source while the
+  // widget is on. The renderer pushes the now-playing state and the audio
+  // spectrum; main fans them out to the page over SSE.
+
+  // Load settings + status on launch and follow status pushes. The widget
+  // API may be missing (an older main during development): stay off.
+  onMount(() => {
+    let off: (() => void) | null = null
+    try {
+      off = window.api.widget.onStatus((s) => {
+        applyWidgetStatus(s)
+      })
+      void (async () => {
+        try {
+          const [st, ss] = await Promise.all([window.api.widget.getSettings(), window.api.widget.getStatus()])
+          widgetSettings = st
+          applyWidgetStatus(ss)
+        } catch (err) {
+          console.warn('[widget] load failed', err)
+        }
+      })()
+    } catch (err) {
+      console.warn('[widget] api unavailable', err)
+    }
+    return () => {
+      off?.()
+    }
+  })
+
+  function applyWidgetStatus(s: WidgetStatus): void {
+    const prev = untrack(() => widgetStatus)
+    widgetStatus = s
+    // The server (re)started or the first viewer connected: send everything
+    // again (main keeps the latest state too, this covers a restart).
+    if (needsFullResend(prev ? { running: prev.running, clients: prev.clients } : null, s)) {
+      widgetSentKey = ''
+      untrack(() => sendWidgetState(true))
+    }
+  }
+
+  // ---- now-playing push ----
+  // The track that plays next, for the widget's "Next:" line. Not a
+  // $derived: computeNextPick() may start the similar-tracks fetch (state
+  // writes), which a derived must not do. The effect tracks the inputs of
+  // the pick explicitly and runs the pick itself untracked.
+  let widgetNext = $state<{ title: string; artist: string } | null>(null)
+  $effect(() => {
+    if (!widgetRunning) return
+    const p = playing
+    void p?.cursor
+    void userQueue.length
+    void shuffleMode
+    void repeatMode
+    void autoTail.length
+    void autoContinue
+    void failedKeys.size
+    untrack(() => {
+      const nt = p && repeatMode !== 'one' ? (computeNextPick()?.track ?? null) : null
+      const next = nt ? { title: nt.title ?? '', artist: nt.artist ?? '' } : null
+      const cur = widgetNext
+      if (cur?.title !== next?.title || cur?.artist !== next?.artist) widgetNext = next
+    })
+  })
+
+  // Everything the widget shows except the position. Computed only while
+  // the server runs, so users without the widget pay nothing for it.
+  const widgetNowBase = $derived.by((): WidgetNowPlayingBase | null => {
+    if (!widgetRunning) return null
+    const p = playing
+    if (!p) return null
+    const nextTrack = widgetNext
+    return widgetBase({
+      id: p.id,
+      title: p.title,
+      artist: p.artist,
+      cover: coverUrl,
+      duration,
+      paused: !isPlaying,
+      accent: accentHex,
+      next: nextTrack ? { title: nextTrack.title, artist: nextTrack.artist } : null
+    })
+  })
+  // Key of the last state sent; '' = nothing sent since the server started.
+  let widgetSentKey = ''
+
+  function widgetPosition(): number {
+    const el = audioEl
+    // A restored session has no stream yet: the element sits at 0 while the
+    // saved position lives in currentTime.
+    if (el && playing?.streamUrl && Number.isFinite(el.currentTime)) return el.currentTime
+    return currentTime
+  }
+
+  // Sends the state when it differs from the last one sent, or always with
+  // `force` (seek, heartbeat, resend). Plain objects only over IPC.
+  function sendWidgetState(force = false): void {
+    if (!widgetRunning) return
+    const base = widgetNowBase
+    const key = nowPlayingKey(base)
+    if (key === widgetSentKey && (!force || !base)) return
+    widgetSentKey = key
+    try {
+      window.api.widget.pushState(base ? withPosition(base, widgetPosition()) : null)
+    } catch (err) {
+      console.warn('[widget] push failed', err)
+    }
+  }
+
+  // Any change of the shown fields (track, pause edge, duration known, next
+  // track, accent) goes out at once.
+  $effect(() => {
+    const running = widgetRunning
+    void widgetNowBase
+    if (!running) {
+      widgetSentKey = ''
+      return
+    }
+    untrack(() => sendWidgetState())
+  })
+
+  // Heartbeat while playing: keeps the page's interpolated clock honest.
+  $effect(() => {
+    if (!widgetRunning || !isPlaying) return
+    const id = setInterval(() => sendWidgetState(true), WIDGET_HEARTBEAT_MS)
+    return () => clearInterval(id)
+  })
+
+  // ---- visualizer feed ----
+  // setInterval, not rAF: the window may be occluded or minimised while the
+  // stream runs. Runs only while somebody watches and music plays.
+  const spectrumOn = $derived(
+    spectrumWanted({
+      running: widgetRunning,
+      clients: widgetStatus?.clients ?? 0,
+      visualizer: !!widgetSettings?.visualizer,
+      playing: isPlaying,
+      analyser: audioGraphReady
+    })
+  )
+  $effect(() => {
+    if (!spectrumOn) return
+    const an = untrack(() => analyser)
+    const ctx = untrack(() => audioCtx)
+    if (!an || !ctx) return
+    const buf = new Uint8Array(an.frequencyBinCount)
+    const id = setInterval(() => {
+      an.getByteFrequencyData(buf)
+      const gain = muted ? 0 : sliderToGain(volume)
+      try {
+        window.api.widget.pushSpectrum(compensateVolume(toBands(buf, ctx.sampleRate), gain))
+      } catch {
+        // main gone mid-quit: nothing to do
+      }
+    }, SPECTRUM_INTERVAL_MS)
+    return () => {
+      clearInterval(id)
+      try {
+        window.api.widget.pushSpectrum(zeroBands())
+      } catch {
+        // ignore
+      }
+    }
+  })
+
+  // ---- settings (Settings → Для стрима) ----
+  let widgetSaveToken = 0
+
+  async function changeWidget(patch: Partial<WidgetSettings>): Promise<void> {
+    const cur = widgetSettings
+    if (!cur) return
+    const token = ++widgetSaveToken
+    widgetSettings = { ...cur, ...patch }
+    try {
+      const saved = await window.api.widget.setSettings({ ...patch })
+      if (token === widgetSaveToken) widgetSettings = saved
+      if ('enabled' in patch) applyWidgetStatus(await window.api.widget.getStatus())
+    } catch (err) {
+      console.warn('[widget] save failed', err)
+      if (token !== widgetSaveToken) return
+      showToast(t('settings.saveFailed'))
+      try {
+        widgetSettings = await window.api.widget.getSettings()
+      } catch {
+        widgetSettings = cur
+      }
+    }
+  }
+
+  type WidgetSliderField = 'holdSec' | 'scale' | 'plate'
+  // Sliders update the UI at once and send at most every 120 ms while
+  // dragging; the value the user lets go at is always sent.
+  function widgetSliderThrottle(field: WidgetSliderField): Throttle<number> {
+    return createThrottle<number>((v) => {
+      void sendWidgetSlider(field, v)
+    }, WIDGET_SLIDER_THROTTLE_MS)
+  }
+  const widgetSliders: Record<WidgetSliderField, Throttle<number>> = {
+    holdSec: widgetSliderThrottle('holdSec'),
+    scale: widgetSliderThrottle('scale'),
+    plate: widgetSliderThrottle('plate')
+  }
+  async function sendWidgetSlider(field: WidgetSliderField, v: number): Promise<void> {
+    const token = ++widgetSaveToken
+    try {
+      const saved = await window.api.widget.setSettings({ [field]: v } as Partial<WidgetSettings>)
+      if (token !== widgetSaveToken) return
+      // A drag still in progress keeps its local value.
+      const local = widgetSettings ? widgetSettings[field] : saved[field]
+      widgetSettings = { ...saved, [field]: local === v ? saved[field] : local }
+    } catch (err) {
+      console.warn('[widget] save failed', err)
+      if (token !== widgetSaveToken) return
+      showToast(t('settings.saveFailed'))
+      // Show what main really stored, not the optimistic value (the size
+      // hint for the OBS source follows the scale).
+      try {
+        const stored = await window.api.widget.getSettings()
+        if (token === widgetSaveToken) widgetSettings = stored
+      } catch {
+        // keep the current view; the next save or reload will correct it
+      }
+    }
+  }
+  function onWidgetSlider(field: WidgetSliderField, v: number, final: boolean): void {
+    if (!widgetSettings || !Number.isFinite(v)) return
+    widgetSettings = { ...widgetSettings, [field]: v }
+    widgetSliders[field].push(v)
+    if (final) widgetSliders[field].flush()
+  }
+
+  async function retryWidget(): Promise<void> {
+    try {
+      applyWidgetStatus(await window.api.widget.retry())
+    } catch (err) {
+      console.warn('[widget] retry failed', err)
+    }
+  }
+
+  async function copyWidgetUrl(): Promise<void> {
+    const url = widgetStatus?.url
+    if (!url) return
+    let ok = false
+    try {
+      ok = await window.api.app.copyText(url)
+    } catch {
+      ok = false
+    }
+    showToast(ok ? t('settings.widget.copied') : t('settings.widget.copyFailed'))
+  }
+
+  // Settings preview: the real widget page in an iframe at the OBS source
+  // size, scaled down to the box. The src only changes with the URL, so
+  // setting changes (sent over SSE by main) don't reload it.
+  const WIDGET_PREVIEW_MAX_W = 480
+  const WIDGET_PREVIEW_H = 260
+  let widgetPreviewW = $state(0)
+  const widgetPreviewUrl = $derived(
+    widgetStatus?.running && widgetStatus.url ? widgetStatus.url + '?preview=1' : ''
+  )
+  const widgetFrame = $derived.by(() => {
+    const ws = widgetSettings
+    const base = ws && widgetStatus ? widgetStatus.baseSizes?.[ws.view] : undefined
+    if (!ws || !base) return null
+    const w = Math.round((base.w * ws.scale) / 100)
+    const h = Math.round((base.h * ws.scale) / 100)
+    const boxW = Math.min(WIDGET_PREVIEW_MAX_W, widgetPreviewW || WIDGET_PREVIEW_MAX_W)
+    return { w, h, k: previewFit(w, h, boxW, WIDGET_PREVIEW_H) }
+  })
+  const widgetObsSize = $derived(
+    widgetSettings && widgetStatus
+      ? obsSize(widgetStatus.baseSizes?.[widgetSettings.view], widgetSettings.scale)
+      : null
+  )
+  const widgetLine = $derived(widgetStatusLine(widgetStatus))
+  const WIDGET_SHOW_MODES: WidgetSettings['showMode'][] = ['always', 'onChange']
+  const WIDGET_ACCENTS: WidgetSettings['accent'][] = ['cover', 'brand']
+  const WIDGET_VIEW_LABELS: Record<WidgetView, string> = {
+    card: 'settings.widget.view.card',
+    strip: 'settings.widget.view.strip',
+    cover: 'settings.widget.view.cover',
+    text: 'settings.widget.view.text'
   }
 
   // Cheap buffering breadcrumb. The "lag" report wasn't reproducible,
@@ -4824,10 +5186,10 @@
     // the seek bar doesn't jump back to 0:00 before canplay seeks.
     currentTime = resumeAt
     duration = 0
-    // Build / resume the EQ graph if the user has it enabled. Done here (a
-    // user-gesture-rooted call) so the AudioContext isn't blocked by the
-    // autoplay policy. No-op when EQ is off.
-    if (eqEnabled) {
+    // Build / resume the audio graph if the EQ or the OBS widget visualizer
+    // needs it. Done here (a user-gesture-rooted call) so the AudioContext
+    // isn't blocked by the autoplay policy. No-op when neither is on.
+    if (needGraph) {
       ensureAudioGraph()
       resumeAudioCtxIfNeeded()
     }
@@ -5414,6 +5776,8 @@
     if (key !== activeAudioKey) return
     persistPosition()
     syncMediaPositionState()
+    // The OBS widget interpolates the position; a jump has to be told.
+    sendWidgetState(true)
   }
   function onAudioElementLoaded(key: 'a' | 'b'): void {
     if (key !== activeAudioKey) return
@@ -7690,6 +8054,251 @@
                 <section class="set-group">
                   {@render setRow(t('settings.mediaKeys.title'), t('settings.mediaKeys.hint'), mediaKeysCtl)}
                 </section>
+              {:else if settingsSection === 'stream'}
+                {@const ws = widgetSettings}
+                {#snippet widgetToggleCtl()}
+                  {@render switchBtn(
+                    !!widgetSettings?.enabled,
+                    t('settings.widget.title'),
+                    widgetSettings === null,
+                    () => void changeWidget({ enabled: !widgetSettings?.enabled })
+                  )}
+                {/snippet}
+                {#snippet widgetSwitch(field: 'showNext' | 'visualizer' | 'hideOnPause', label: string)}
+                  {@render switchBtn(!!widgetSettings?.[field], label, false, () =>
+                    void changeWidget({ [field]: !widgetSettings?.[field] } as Partial<WidgetSettings>)
+                  )}
+                {/snippet}
+                {#snippet widgetShowNextCtl()}
+                  {@render widgetSwitch('showNext', t('settings.widget.showNext.title'))}
+                {/snippet}
+                {#snippet widgetVizCtl()}
+                  {@render widgetSwitch('visualizer', t('settings.widget.visualizer.title'))}
+                {/snippet}
+                {#snippet widgetHideCtl()}
+                  {@render widgetSwitch('hideOnPause', t('settings.widget.hideOnPause.title'))}
+                {/snippet}
+                {#snippet widgetSlider(
+                  field: 'holdSec' | 'scale' | 'plate',
+                  min: number,
+                  max: number,
+                  step: number,
+                  label: string,
+                  valueText: string
+                )}
+                  {@const v = widgetSettings?.[field] ?? min}
+                  <div class="crossfade-row">
+                    <input
+                      type="range"
+                      class="crossfade-slider"
+                      aria-label={label}
+                      {min}
+                      {max}
+                      {step}
+                      value={v}
+                      oninput={(e) =>
+                        onWidgetSlider(field, Number((e.currentTarget as HTMLInputElement).value), false)}
+                      onchange={(e) =>
+                        onWidgetSlider(field, Number((e.currentTarget as HTMLInputElement).value), true)}
+                      style:--p="{((v - min) / (max - min)) * 100}%"
+                    />
+                    <span class="crossfade-value">{valueText}</span>
+                  </div>
+                {/snippet}
+                {#snippet widgetHoldCtl()}
+                  {@render widgetSlider(
+                    'holdSec',
+                    5,
+                    30,
+                    1,
+                    t('settings.widget.hold.title'),
+                    t('settings.widget.seconds', { n: widgetSettings?.holdSec ?? 12 })
+                  )}
+                {/snippet}
+                {#snippet widgetScaleCtl()}
+                  {@render widgetSlider(
+                    'scale',
+                    80,
+                    150,
+                    5,
+                    t('settings.widget.scale.title'),
+                    t('settings.widget.percent', { n: widgetSettings?.scale ?? 100 })
+                  )}
+                {/snippet}
+                {#snippet widgetPlateCtl()}
+                  {@render widgetSlider(
+                    'plate',
+                    0,
+                    100,
+                    5,
+                    t('settings.widget.plate.title'),
+                    t('settings.widget.percent', { n: widgetSettings?.plate ?? 85 })
+                  )}
+                {/snippet}
+                {#snippet widgetShowModeCtl()}
+                  <div class="seg">
+                    {#each WIDGET_SHOW_MODES as m (m)}
+                      <button
+                        class="seg-btn"
+                        class:active={widgetSettings?.showMode === m}
+                        aria-pressed={widgetSettings?.showMode === m}
+                        onclick={() => void changeWidget({ showMode: m })}
+                      >
+                        {t('settings.widget.showMode.' + m)}
+                      </button>
+                    {/each}
+                  </div>
+                {/snippet}
+                {#snippet widgetAccentCtl()}
+                  <div class="seg">
+                    {#each WIDGET_ACCENTS as a (a)}
+                      <button
+                        class="seg-btn"
+                        class:active={widgetSettings?.accent === a}
+                        aria-pressed={widgetSettings?.accent === a}
+                        onclick={() => void changeWidget({ accent: a })}
+                      >
+                        {t('settings.widget.accent.' + a)}
+                      </button>
+                    {/each}
+                  </div>
+                {/snippet}
+                <section class="set-group">
+                  {@render setRow(
+                    t('settings.widget.title'),
+                    t('settings.widget.hint'),
+                    widgetToggleCtl,
+                    widgetSettings === null ? t('settings.widget.unavailable') : null
+                  )}
+                  {#if ws?.enabled}
+                    <div class="set-row widget-status">
+                      <span class="widget-dot tone-{widgetLine.tone}" aria-hidden="true"></span>
+                      <p class="settings-hint widget-status-text" class:error={widgetLine.tone === 'error'} role="status">
+                        {t(widgetLine.key)}
+                      </p>
+                      {#if widgetLine.retry}
+                        <button class="settings-btn small" onclick={() => void retryWidget()}>
+                          {t('settings.widget.retry')}
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
+                </section>
+                {#if ws?.enabled}
+                  <h4 class="set-group-label">{t('settings.widget.group.view')}</h4>
+                  <section class="set-group">
+                    <div class="set-wide widget-views-wrap">
+                      <div class="widget-views" role="group" aria-label={t('settings.widget.views')}>
+                        {#each WIDGET_VIEWS as v (v)}
+                          <button
+                            class="widget-tile"
+                            class:active={ws.view === v}
+                            aria-pressed={ws.view === v}
+                            onclick={() => void changeWidget({ view: v })}
+                          >
+                            <span class="widget-tile-art widget-chk" aria-hidden="true">
+                              {#if v === 'card'}
+                                <span class="wt-card">
+                                  <span class="wt-cover"></span>
+                                  <span class="wt-lines">
+                                    <span class="wt-l1"></span>
+                                    <span class="wt-l2"></span>
+                                    <span class="wt-prog"></span>
+                                  </span>
+                                </span>
+                              {:else if v === 'strip'}
+                                <span class="wt-strip">
+                                  <span class="wt-cover"></span>
+                                  <span class="wt-l1"></span>
+                                </span>
+                              {:else if v === 'cover'}
+                                <span class="wt-square">
+                                  <span class="wt-cover"></span>
+                                  <span class="wt-l1"></span>
+                                </span>
+                              {:else}
+                                <span class="wt-text">
+                                  <span class="wt-l1"></span>
+                                  <span class="wt-l2"></span>
+                                </span>
+                              {/if}
+                            </span>
+                            <span class="widget-tile-label">{t(WIDGET_VIEW_LABELS[v])}</span>
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+                    <div class="set-row set-row-col">
+                      <div class="set-row-title">{t('settings.widget.preview')}</div>
+                      <div class="widget-preview widget-chk" bind:clientWidth={widgetPreviewW}>
+                        {#if widgetPreviewUrl && widgetFrame}
+                          <iframe
+                            class="widget-frame"
+                            title={t('settings.widget.previewTitle')}
+                            src={widgetPreviewUrl}
+                            sandbox="allow-scripts allow-same-origin"
+                            tabindex="-1"
+                            width={widgetFrame.w}
+                            height={widgetFrame.h}
+                            style:transform="translate(-50%, -50%) scale({widgetFrame.k})"
+                          ></iframe>
+                        {:else}
+                          <p class="widget-preview-empty">{t('settings.widget.previewWaiting')}</p>
+                        {/if}
+                      </div>
+                      <p class="settings-hint">
+                        {ws.showMode === 'onChange'
+                          ? t('settings.widget.previewOnChange', { n: ws.holdSec })
+                          : t('settings.widget.previewAlways')}
+                      </p>
+                    </div>
+                  </section>
+                  <h4 class="set-group-label">{t('settings.widget.group.options')}</h4>
+                  <section class="set-group">
+                    {@render setRow(t('settings.widget.showMode.title'), null, widgetShowModeCtl)}
+                    {#if ws.showMode === 'onChange'}
+                      {@render setRow(t('settings.widget.hold.title'), null, widgetHoldCtl)}
+                    {/if}
+                    {@render setRow(t('settings.widget.showNext.title'), null, widgetShowNextCtl)}
+                    {@render setRow(
+                      t('settings.widget.visualizer.title'),
+                      t('settings.widget.visualizer.hint'),
+                      widgetVizCtl
+                    )}
+                    {@render setRow(t('settings.widget.hideOnPause.title'), null, widgetHideCtl)}
+                    {@render setRow(t('settings.widget.scale.title'), null, widgetScaleCtl)}
+                    {@render setRow(t('settings.widget.plate.title'), t('settings.widget.plate.hint'), widgetPlateCtl)}
+                    {@render setRow(t('settings.widget.accent.title'), null, widgetAccentCtl)}
+                  </section>
+                  <h4 class="set-group-label">{t('settings.widget.group.obs')}</h4>
+                  <section class="set-group">
+                    <div class="set-row set-row-col">
+                      <label class="set-row-title" for="widget-url">{t('settings.widget.url.title')}</label>
+                      <div class="widget-url-row">
+                        <input
+                          id="widget-url"
+                          class="widget-url"
+                          readonly
+                          value={widgetStatus?.url ?? ''}
+                          onfocus={(e) => (e.currentTarget as HTMLInputElement).select()}
+                        />
+                        <button
+                          class="settings-btn widget-copy"
+                          disabled={!widgetStatus?.url}
+                          onclick={() => void copyWidgetUrl()}
+                        >
+                          {t('settings.widget.copy')}
+                        </button>
+                      </div>
+                      {#if widgetObsSize}
+                        <p class="settings-hint">
+                          {t('settings.widget.size', { w: widgetObsSize.w, h: widgetObsSize.h })}
+                        </p>
+                      {/if}
+                      <p class="settings-hint">{t('settings.widget.howto')}</p>
+                    </div>
+                  </section>
+                {/if}
               {:else if settingsSection === 'account'}
                 {@const av = acctView}
                 {@const busyRefresh = accountRefreshing || av.busy}
@@ -8457,7 +9066,7 @@
         <audio
           bind:this={audioElA}
           src={audioASrc}
-          crossorigin={eqEnabled ? 'anonymous' : undefined}
+          crossorigin={audioCors}
           onended={() => onAudioElementEnded('a')}
           onplay={() => onAudioElementPlay('a')}
           onpause={() => onAudioElementPause('a')}
@@ -8472,7 +9081,7 @@
         <audio
           bind:this={audioElB}
           src={audioBSrc}
-          crossorigin={eqEnabled ? 'anonymous' : undefined}
+          crossorigin={audioCors}
           onended={() => onAudioElementEnded('b')}
           onplay={() => onAudioElementPlay('b')}
           onpause={() => onAudioElementPause('b')}
@@ -10767,6 +11376,253 @@
     font-size: 0.88rem;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+  }
+
+  /* ---- OBS widget (Settings → Для стрима) ------------------------------- */
+  .widget-status {
+    gap: 10px;
+    padding: 12px 0;
+  }
+  .widget-dot {
+    flex: 0 0 auto;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ink-3);
+  }
+  .widget-dot.tone-ok {
+    background: #5fd49a;
+    box-shadow: 0 0 6px rgba(95, 212, 154, 0.6);
+  }
+  .widget-dot.tone-error {
+    background: #ff6b9d;
+  }
+  .widget-status-text {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .widget-status-text.error {
+    color: #ff8db5;
+  }
+  /* Transparent areas of the widget show as a checkerboard, like in OBS. */
+  .widget-chk {
+    background-color: #1c1d22;
+    background-image: linear-gradient(45deg, #24252b 25%, transparent 25%, transparent 75%, #24252b 75%),
+      linear-gradient(45deg, #24252b 25%, transparent 25%, transparent 75%, #24252b 75%);
+    background-size: 16px 16px;
+    background-position:
+      0 0,
+      8px 8px;
+  }
+  .widget-views-wrap {
+    padding-top: 14px;
+  }
+  .widget-views {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+    gap: 10px;
+  }
+  /* Overrides the generic button pill, property by property. Stretch so
+     the label can ellipsize. */
+  .widget-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    min-width: 0;
+    padding: 6px;
+    border: 2px solid transparent;
+    border-radius: 12px;
+    background: var(--surface-1);
+    color: var(--ink-1);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+  }
+  .widget-tile:hover:not(.active) {
+    background: var(--surface-2);
+  }
+  .widget-tile.active {
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+  .widget-tile-art {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 60px;
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .widget-tile-label {
+    overflow: hidden;
+    text-align: center;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* Mini schematics of the four views. */
+  .wt-cover {
+    flex: 0 0 auto;
+    display: block;
+    border-radius: 4px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  }
+  .wt-l1,
+  .wt-l2,
+  .wt-prog {
+    display: block;
+    border-radius: 2px;
+  }
+  .wt-l1 {
+    background: #ffffff;
+  }
+  .wt-l2 {
+    background: rgba(255, 255, 255, 0.6);
+  }
+  .wt-prog {
+    background: var(--accent);
+  }
+  .wt-card {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 84px;
+    height: 28px;
+    padding: 0 5px;
+    box-sizing: border-box;
+    border-radius: 7px;
+    background: rgba(28, 30, 38, 0.92);
+  }
+  .wt-card .wt-cover {
+    width: 20px;
+    height: 20px;
+  }
+  .wt-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .wt-card .wt-l1 {
+    width: 40px;
+    height: 4px;
+  }
+  .wt-card .wt-l2 {
+    width: 28px;
+    height: 3px;
+  }
+  .wt-card .wt-prog {
+    width: 46px;
+    height: 2px;
+  }
+  .wt-strip {
+    align-self: flex-end;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 96px;
+    height: 14px;
+    margin-bottom: 9px;
+    padding: 0 3px;
+    box-sizing: border-box;
+    border-radius: 4px;
+    background: #0e0f13;
+  }
+  .wt-strip .wt-cover {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+  }
+  .wt-strip .wt-l1 {
+    width: 52px;
+    height: 3px;
+  }
+  .wt-square {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+  }
+  .wt-square .wt-cover {
+    width: 34px;
+    height: 34px;
+    border-radius: 5px;
+  }
+  .wt-square .wt-l1 {
+    width: 28px;
+    height: 4px;
+  }
+  .wt-text {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .wt-text .wt-l1 {
+    width: 44px;
+    height: 5px;
+  }
+  .wt-text .wt-l2 {
+    width: 32px;
+    height: 3px;
+  }
+  .widget-preview {
+    position: relative;
+    width: 100%;
+    max-width: 480px;
+    height: 260px;
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .widget-frame {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    border: 0;
+    background: transparent;
+    /* The app runs color-scheme: dark; an iframe whose page doesn't declare
+       the same scheme gets an opaque canvas. 'normal' matches the page. */
+    color-scheme: normal;
+    pointer-events: none;
+    transform-origin: center;
+  }
+  .widget-preview-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    padding: 0 24px;
+    color: var(--ink-2);
+    font-size: var(--text-sm);
+    text-align: center;
+  }
+  .widget-url-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 520px;
+  }
+  .widget-url {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 0.55rem 0.8rem;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.06);
+    color: #ffffff;
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    outline: none;
+  }
+  .widget-url:focus {
+    border-color: rgba(var(--accent-rgb), 0.55);
+  }
+  .widget-url-row .widget-copy {
+    flex: 0 0 auto;
+    align-self: center;
+    margin-top: 0;
+    white-space: nowrap;
   }
 
   /* ---- equalizer ---------------------------------------------------------- */
