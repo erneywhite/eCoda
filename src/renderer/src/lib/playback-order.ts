@@ -92,23 +92,24 @@ export function locateCursor<T extends OrderRow>(
   return { index: Math.min(Math.max(cursor.index, 0), list.length), exact: false }
 }
 
-// `currentId` is the video id of the row the cursor points at. When the key
-// is not in the list (a cursor restored from a session keeps a plain video
-// id, the live rows carry setVideoIds), the cursor is re-keyed to the row
-// with that id nearest the old index, as cursorFor does.
+// Re-points a cursor at the same row of a changed list. When the key is
+// gone, a cursor keyed by a plain video id (restored from a session, taken
+// on a list without setVideoIds) is re-keyed to the row with that id
+// nearest the old index, as cursorFor does. A cursor keyed by a setVideoId
+// whose row was removed stays put, so the row that slid into its place
+// comes next. The playing track's id is deliberately NOT used: while a
+// queued track plays the cursor sits on an earlier list row, and keying it
+// onto the queued track's own row would skip everything in between.
 export function rebaseCursor<T extends OrderRow>(
   list: readonly T[],
-  cursor: ListCursor | null,
-  currentId?: string
+  cursor: ListCursor | null
 ): ListCursor | null {
   if (!cursor) return null
   if (cursor.tail) return cursor
   const loc = locateCursor(list, cursor)
   if (loc.exact) return { key: cursor.key, index: loc.index }
-  if (currentId !== undefined) {
-    const i = nearest(list, cursor.index, (r) => r.id === currentId)
-    if (i >= 0) return { key: rowKeyOf(list[i]), index: i }
-  }
+  const i = nearest(list, cursor.index, (r) => r.id === cursor.key)
+  if (i >= 0) return { key: rowKeyOf(list[i]), index: i }
   return cursor
 }
 
@@ -288,7 +289,9 @@ export function listUpcoming<T extends OrderRow>(
   cursor: ListCursor | null,
   currentId: string,
   repeat: RepeatMode,
-  limit: number
+  limit: number,
+  // Rows that failed: they will not play, so they are not listed.
+  skipKeys?: ReadonlySet<string>
 ): { track: T; index: number }[] {
   const out: { track: T; index: number }[] = []
   const n = list.length
@@ -300,7 +303,7 @@ export function listUpcoming<T extends OrderRow>(
     if (raw >= n && repeat !== 'all') break
     const i = raw % n
     const r = list[i]
-    if (!playable(r) || r.id === currentId) continue
+    if (!playable(r) || r.id === currentId || skipped(r, skipKeys)) continue
     out.push({ track: r, index: i })
   }
   return out

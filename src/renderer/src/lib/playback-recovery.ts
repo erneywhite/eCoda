@@ -2,9 +2,12 @@
 // No imports, erasable TS only (loaded directly by
 // `node scripts/test-playback-recovery.mjs`).
 
-// Fresh re-resolves allowed per track inside RECOVER_WINDOW_MS.
+// Fresh re-resolves allowed per track before it counts as failed. The
+// budget is refilled only by real playback (RECOVER_PROGRESS_SECONDS of
+// audio clock since the last attempt), never by wall-clock time: a stream
+// that stalls every cycle must reach give-up however slow each cycle is.
 export const MAX_RECOVER_ATTEMPTS = 2
-export const RECOVER_WINDOW_MS = 60_000
+export const RECOVER_PROGRESS_SECONDS = 10
 // Consecutive failed tracks auto-advance may step over before it stops.
 export const MAX_AUTO_SKIPS = 3
 // How long a 'waiting' element may sit without data before recovery.
@@ -26,19 +29,22 @@ export function classifyMediaError(code: number | undefined, src: string): 'igno
 export interface RecoveryState {
   trackGen: number
   attempts: number
-  firstAt: number
+  // Seconds of real playback on this track when the last attempt started.
+  progressAt: number
 }
 
+// `progress` = seconds of real playback (seeks excluded) of the current
+// track so far; it only grows while the track stays committed.
 export function decideRecovery(
   s: RecoveryState | null,
   trackGen: number,
-  now: number
+  progress: number
 ): { action: 'retry' | 'give-up'; next: RecoveryState } {
-  if (!s || s.trackGen !== trackGen || now - s.firstAt > RECOVER_WINDOW_MS) {
-    return { action: 'retry', next: { trackGen, attempts: 1, firstAt: now } }
+  if (!s || s.trackGen !== trackGen || progress - s.progressAt >= RECOVER_PROGRESS_SECONDS) {
+    return { action: 'retry', next: { trackGen, attempts: 1, progressAt: progress } }
   }
   if (s.attempts < MAX_RECOVER_ATTEMPTS) {
-    return { action: 'retry', next: { ...s, attempts: s.attempts + 1 } }
+    return { action: 'retry', next: { ...s, attempts: s.attempts + 1, progressAt: progress } }
   }
   return { action: 'give-up', next: s }
 }

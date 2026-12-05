@@ -8,6 +8,7 @@
   import { flip } from 'svelte/animate'
   import { fade, scale } from 'svelte/transition'
   import { prefersReducedMotion } from 'svelte/motion'
+  import { SvelteSet } from 'svelte/reactivity'
   import { BRAND_PALETTE, analyzeCover, type CoverPalette } from './cover-palette'
   import { quintOut } from 'svelte/easing'
   import wordmark from './assets/wordmark.png'
@@ -1189,7 +1190,7 @@
       pickShuffleIndex(p.sourceList, p.id, failedKeys, () => 0, listPlayed) < 0
     if (shuffleMode && !inTail && !shuffleDone) return { ...base, next: none, mode: 'shuffle' }
     if (shuffleDone && !inTail) return { ...base, next: none, mode: 'list' }
-    const next = listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, UP_NEXT_LIMIT)
+    const next = listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, UP_NEXT_LIMIT, failedKeys)
     return { ...base, next, mode: 'list' }
   })
   function playQueuedAt(i: number): void {
@@ -1280,7 +1281,8 @@
   let confirmStartPos = 0
   // Rows that failed to resolve or play. The picker steps over them until
   // some track actually plays; failStreak caps auto-skips in a row.
-  let failedKeys = new Set<string>()
+  // Reactive so Up next drops a row the moment it fails.
+  const failedKeys = new SvelteSet<string>()
   let failStreak = 0
   let recovery: RecoveryState | null = null
   // committedGen of the last track given up on. The error event and the
@@ -1487,41 +1489,69 @@
   let audioCtx: AudioContext | null = null
   let eqFilters: BiquadFilterNode[] = []
   let audioGraphReady = false
+  // Source node per <audio> element routed through the graph. The elements
+  // live inside {#if playing}: disconnect() unmounts them and the next play
+  // mounts NEW ones, which must be routed too. An element can be passed to
+  // createMediaElementSource only once, hence the map.
+  const eqSources = new Map<HTMLAudioElement, MediaElementAudioSourceNode>()
 
   function ensureAudioGraph(): void {
-    if (audioGraphReady) return
     if (!audioElA || !audioElB) return
     try {
-      const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-      audioCtx = new Ctx()
-      const srcA = audioCtx.createMediaElementSource(audioElA)
-      const srcB = audioCtx.createMediaElementSource(audioElB)
-      eqFilters = EQ_FREQS.map((freq, i) => {
-        const f = audioCtx!.createBiquadFilter()
-        f.type = i === 0 ? 'lowshelf' : i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking'
-        f.frequency.value = freq
-        if (f.type === 'peaking') f.Q.value = 1.41
-        f.gain.value = 0
-        return f
-      })
-      // Chain the filters in series, both sources feed the head, the
-      // tail goes to the speakers.
-      for (let i = 0; i < eqFilters.length - 1; i++) eqFilters[i].connect(eqFilters[i + 1])
-      srcA.connect(eqFilters[0])
-      srcB.connect(eqFilters[0])
-      eqFilters[eqFilters.length - 1].connect(audioCtx.destination)
-      audioGraphReady = true
-      applyEqGains()
-      // Route the brand-new context to the user-picked output device. Once
-      // audio flows through this graph the elements' sinkIds are bypassed —
-      // without this the output-device setting would silently die the moment
-      // the EQ comes on.
-      if (savedOutputDevice) void applyAudioSink(savedOutputDevice.id)
+      if (!audioCtx) {
+        const Ctx =
+          window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+        const ctx = new Ctx()
+        const filters = EQ_FREQS.map((freq, i) => {
+          const f = ctx.createBiquadFilter()
+          f.type = i === 0 ? 'lowshelf' : i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking'
+          f.frequency.value = freq
+          if (f.type === 'peaking') f.Q.value = 1.41
+          f.gain.value = 0
+          return f
+        })
+        // Chain the filters in series, the sources feed the head, the
+        // tail goes to the speakers.
+        for (let i = 0; i < filters.length - 1; i++) filters[i].connect(filters[i + 1])
+        filters[filters.length - 1].connect(ctx.destination)
+        audioCtx = ctx
+        eqFilters = filters
+        audioGraphReady = true
+        applyEqGains()
+        // Route the brand-new context to the user-picked output device. Once
+        // audio flows through this graph the elements' sinkIds are bypassed —
+        // without this the output-device setting would silently die the
+        // moment the EQ comes on.
+        if (savedOutputDevice) void applyAudioSink(savedOutputDevice.id)
+      }
+      // Unmounted elements leave the graph; mounted ones join it once.
+      for (const [el, node] of eqSources) {
+        if (el === audioElA || el === audioElB) continue
+        node.disconnect()
+        eqSources.delete(el)
+      }
+      for (const el of [audioElA, audioElB]) {
+        if (eqSources.has(el)) continue
+        const node = audioCtx.createMediaElementSource(el)
+        node.connect(eqFilters[0])
+        eqSources.set(el, node)
+      }
     } catch (err) {
       console.warn('[eq] audio graph setup failed:', err)
-      audioGraphReady = false
     }
   }
+
+  // Fresh elements (first play, after a disconnect) are routed through the
+  // EQ as soon as they mount, before their first src loads.
+  $effect(() => {
+    const a = audioElA
+    const b = audioElB
+    if (!a || !b || !untrack(() => eqEnabled)) return
+    untrack(() => {
+      ensureAudioGraph()
+      resumeAudioCtxIfNeeded()
+    })
+  })
 
   // Push the current gains (or flat-0 when disabled) onto the filters.
   // setTargetAtTime ramps smoothly so slider drags don't click.
@@ -2209,6 +2239,19 @@
       currentTime = v
     }
     seeking = false
+  }
+  // The drag ended without a `change` (press on the thumb without moving,
+  // a right/middle click, a drag back to the start value, the input got
+  // disabled mid-drag): `seeking` must not stay latched, or the position
+  // freezes and crossfade / the stall watchdog stay off. Deferred one task
+  // so a `change` from the same release commits its value first.
+  function endSeek(): void {
+    if (!seeking) return
+    setTimeout(() => {
+      if (!seeking) return
+      seeking = false
+      if (audioEl) currentTime = audioEl.currentTime
+    }, 0)
   }
   function onVolumeInput(e: Event): void {
     // Dragging the slider up while muted unmutes — matches how every
@@ -2973,6 +3016,13 @@
   // entry can rebuild the view without having to crawl the source list
   // again. Cleared on auth disconnect alongside the other view caches.
   let radioSeedCache = $state<Map<string, SearchResult>>(new Map())
+  // Last loaded list per radio id: a Back/Forward revisit shows it again
+  // instead of fetching a different mix. Plain map, cleared with the seeds.
+  const radioListCache = new Map<string, SearchResult[]>()
+  // The radio id whose load may autoplay its seed. Only an explicit user
+  // action (Start radio, Retry) sets it; history navigation, a language
+  // switch or an auth refresh never restart the seed over what is playing.
+  let radioAutoplayId: string | null = null
 
   async function startRadioFromTrack(track: SearchResult): Promise<void> {
     if (!track.id || track.unavailable) return
@@ -2980,7 +3030,14 @@
     // look it up on history forward/back.
     radioSeedCache.set(track.id, track)
     radioSeedCache = new Map(radioSeedCache)
+    // A fresh start fetches a fresh mix.
+    radioListCache.delete(RADIO_PREFIX + track.id)
+    // navigate → applyEntry → loadPlaylistData reads the flag
+    // synchronously; it is cleared right after so a load that didn't
+    // happen (the radio is already open) can't leave it armed.
+    radioAutoplayId = RADIO_PREFIX + track.id
     navigate({ kind: 'playlist', id: RADIO_PREFIX + track.id })
+    radioAutoplayId = null
   }
 
   function openCtxMenu(
@@ -3843,7 +3900,7 @@
     userPlayGen++
     pending = null
     resolvingId = null
-    failedKeys = new Set()
+    failedKeys.clear()
     failStreak = 0
     recovery = null
     shufflePlan = null
@@ -3867,6 +3924,7 @@
     ctxMenu = null
     toast = null
     radioSeedCache = new Map()
+    radioListCache.clear()
     // Tear down any in-flight crossfade + clear both audio srcs so the
     // disconnected user doesn't hear leftover playback on next login.
     cancelCrossfade()
@@ -4056,7 +4114,7 @@
   let playlistFallback: { title?: string; thumbnail?: string } | null = null
 
   // Resolves true when this load is still the current one and succeeded.
-  async function loadPlaylistData(id: string): Promise<boolean> {
+  async function loadPlaylistData(id: string, opts: { autoplay?: boolean } = {}): Promise<boolean> {
     const tk = playlistLoad.begin()
     openPlaylistId = id
     playlistLoading = true
@@ -4090,6 +4148,24 @@
       // A play request started while the list loads (any click) wins over
       // the seed autoplay.
       const genBefore = userPlayGen
+      const autoplay = !!opts.autoplay || radioAutoplayId === id
+      radioAutoplayId = null
+      // A revisit (Back/Forward, language switch) shows the list it left:
+      // the one playing if this radio plays, else the cached one.
+      if (!autoplay) {
+        const known = playing?.sourceListId === id ? playing.sourceList : radioListCache.get(id)
+        if (known && known.length > 0) {
+          playlistView = {
+            title: t('radio.title', { title: seed.title || seedId }),
+            subtitle: seed.artist,
+            thumbnail: seed.thumbnail,
+            tracks: known
+          }
+          void refreshDownloadStatus(known)
+          playlistLoading = false
+          return true
+        }
+      }
       try {
         const related = await window.api.metadata.radio(seedId)
         if (!tk.isCurrent()) return false
@@ -4097,6 +4173,12 @@
         // empty state shows (with Retry) instead of a one-row "radio".
         const hasRelated = related.some((r) => !r.unavailable && r.id !== seed.id)
         const tracks = hasRelated ? [seed, ...related] : []
+        if (hasRelated) {
+          radioListCache.delete(id)
+          radioListCache.set(id, tracks)
+          // Only recent radios are worth keeping (insertion order = age).
+          if (radioListCache.size > 20) radioListCache.delete(radioListCache.keys().next().value!)
+        }
         const title = t('radio.title', { title: seed.title || seedId })
         playlistView = {
           title,
@@ -4110,7 +4192,7 @@
         // hit browser-back and we re-entered loadPlaylistData) — yanking
         // playback back to the seed would be jarring.
         const playingThisRadio = playing?.sourceListId === id
-        if (hasRelated && !playingThisRadio && seed.id) {
+        if (autoplay && hasRelated && !playingThisRadio && seed.id) {
           if (playing && playing.id === seed.id) {
             // Radio started from the track that's already playing (the
             // Now-playing column, or the context menu on the current row):
@@ -4421,6 +4503,8 @@
     recoverWhenOnline = false
     lastProgressTime = -1
     confirmProgress = 0
+    // A drag on the old track's seek bar doesn't carry over.
+    seeking = false
     // Shuffle prev walks this stack. Prev itself doesn't push: the target
     // was popped and the current track is left behind, so Prev, Prev walks
     // back instead of bouncing between two tracks.
@@ -4469,7 +4553,7 @@
     // like, a reorder) belongs to the same list: use its live array.
     const liveList = latestList(src.sourceList)
     let cursor = src.cursor
-    if (liveList !== src.sourceList && cursor && !cursor.tail) cursor = rebaseCursor(liveList, cursor, track.id)
+    if (liveList !== src.sourceList && cursor && !cursor.tail) cursor = rebaseCursor(liveList, cursor)
     const sameList =
       !!prevP &&
       (liveList === prevP.sourceList || (!!src.context?.id && src.context.id === prevP.sourceListId))
@@ -4826,16 +4910,16 @@
     if (p.cursor?.tail) {
       // Walking the tail (repeat 'all' leaves it for the list start).
       if (repeatMode === 'all') {
-        for (const u of listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, PREFETCH_AHEAD + 4)) {
-          if (!failedKeys.has(rowKeyOf(u.track))) add(u.track.id)
+        for (const u of listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, PREFETCH_AHEAD + 4, failedKeys)) {
+          add(u.track.id)
         }
       }
     } else if (shuffleMode) {
       const i = ensureShufflePlan()
       if (i !== undefined) add(p.sourceList[i].id)
     } else {
-      for (const u of listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, PREFETCH_AHEAD + 4)) {
-        if (!failedKeys.has(rowKeyOf(u.track))) add(u.track.id)
+      for (const u of listUpcoming(p.sourceList, p.cursor, p.id, repeatMode, PREFETCH_AHEAD + 4, failedKeys)) {
+        add(u.track.id)
       }
     }
     // Similar tracks after the list's last rows. Repeat 'one' never leaves
@@ -5159,9 +5243,13 @@
     }
     // Only the ACTIVE audio's natural end advances the queue.
     if (key !== activeAudioKey) return
-    // If a crossfade is somehow still in progress on the active (incoming)
-    // element, let the fade resolve normally rather than double-advancing.
-    if (crossfadeActive) return
+    // The incoming track ended while the fade still ran (a track shorter
+    // than the fade, or a seek to its end): finish the fade now;
+    // finishCrossfade sees the ended element and advances.
+    if (crossfadeActive) {
+      finishCrossfade(key === 'a' ? 'b' : 'a', key)
+      return
+    }
     onAudioEnded()
   }
   function onAudioElementError(key: 'a' | 'b'): void {
@@ -5196,7 +5284,7 @@
     if (gaveUpForGen === committedGen) return
     if (deferUntilOnline(reason)) return
     if (crossfadeActive) cancelCrossfade()
-    const d = decideRecovery(recovery, committedGen, Date.now())
+    const d = decideRecovery(recovery, committedGen, confirmProgress)
     recovery = d.next
     if (d.action === 'retry') {
       void recoverActive(reason)
@@ -5377,8 +5465,6 @@
     const cursorAtPick = pick.source === 'queue' ? playing.cursor : pick.cursor
     const context = playingContext()
     const listAtPick = playing.sourceList
-    // The row the cursor points at: the current track for a queue pick.
-    const cursorId = pick.source === 'queue' ? playing.id : track.id
     const gen = beginRequest('crossfade', track.id)
     try {
       const r = await window.api.resolveAudio(track.id, { fresh: failedKeys.has(rowKeyOf(track)) })
@@ -5413,7 +5499,7 @@
         gen,
         track,
         r,
-        { sourceList: list, context, cursor: rebaseCursor(list, cursorAtPick, cursorId) },
+        { sourceList: list, context, cursor: rebaseCursor(list, cursorAtPick) },
         'fade',
         'crossfade'
       )
@@ -5450,6 +5536,9 @@
   }
 
   function finishCrossfade(fadingKey: 'a' | 'b', newKey: 'a' | 'b'): void {
+    // Called from the rAF step or from an `ended` / `error` handler; in the
+    // latter case a frame may still be scheduled.
+    if (crossfadeRaf != null) cancelAnimationFrame(crossfadeRaf)
     crossfadeRaf = null
     crossfadeActive = false
     crossfadeTriggered = false
@@ -5464,6 +5553,10 @@
     }
     if (newKey === 'a') gainA = 1
     else gainB = 1
+    // The incoming track already ended during the fade: its `ended` event
+    // was swallowed while the fade ran, and no more timeupdates arrive, so
+    // advance from here or playback stops silently.
+    if (newKey === activeAudioKey && audioOf(newKey)?.ended) onAudioEnded()
   }
 
   // Is a track from the currently-open playlist what's playing? Drives
@@ -5553,7 +5646,7 @@
     if (playing.sourceListId !== openPlaylistId) return
     const list = playlistView.tracks
     const old = playing.sourceList
-    playing = { ...playing, sourceList: list, cursor: rebaseCursor(list, playing.cursor, playing.id) }
+    playing = { ...playing, sourceList: list, cursor: rebaseCursor(list, playing.cursor) }
     // Skip a link that would close a cycle (A→B then B→A).
     if (old !== playing.sourceList && latestList(playing.sourceList) !== old) listSuccessor.set(old, playing.sourceList)
     shufflePlan = null
@@ -6581,7 +6674,7 @@
             <p class="status error" role="alert">{errText(playlistError)}</p>
             {#if openPlaylistId}
               {@const retryId = openPlaylistId}
-              <button onclick={() => void loadPlaylistData(retryId)}>{t('err.retry')}</button>
+              <button onclick={() => void loadPlaylistData(retryId, { autoplay: isRadioId(retryId) })}>{t('err.retry')}</button>
             {/if}
           {/if}
           {#if !playlistLoading && !playlistError && playlistView && playlistView.tracks.length === 0}
@@ -6596,7 +6689,7 @@
             {:else if isRadioId(openPlaylistId)}
               {@const radioId = openPlaylistId}
               {@render emptyState(EMPTY_ICONS.radio, t('empty.radio'), t('empty.radioText'), [
-                { label: t('home.retry'), onClick: () => { if (radioId) void loadPlaylistData(radioId) }, primary: true }
+                { label: t('home.retry'), onClick: () => { if (radioId) void loadPlaylistData(radioId, { autoplay: true }) }, primary: true }
               ])}
             {:else}
               {@const kind = playlistEmptyKind(openPlaylistId, playlistView)}
@@ -7557,7 +7650,7 @@
                   {/if}
                 {/snippet}
                 {#snippet licenseCtl()}
-                  <span class="set-value">MIT</span>
+                  <span class="set-value">AGPL-3.0-or-later</span>
                 {/snippet}
                 <section class="set-group">
                   {@render setRow(t('settings.log.title'), t('settings.log.hint'), logCtl)}
@@ -7799,6 +7892,10 @@
             value={currentTime}
             oninput={onSeekInput}
             onchange={onSeekCommit}
+            onpointerup={endSeek}
+            onpointercancel={endSeek}
+            onlostpointercapture={endSeek}
+            onblur={endSeek}
             disabled={!duration}
             style:--p="{duration ? (currentTime / duration) * 100 : 0}%"
             aria-label={t('player.seek')}
@@ -8222,16 +8319,12 @@
             value={currentTime}
             aria-label={t('player.seek')}
             aria-valuetext={`${fmtTime(currentTime)} / ${fmtTime(duration)}`}
-            onpointerdown={() => (seeking = true)}
-            oninput={(e) => {
-              const v = parseFloat((e.currentTarget as HTMLInputElement).value)
-              if (Number.isFinite(v)) currentTime = v
-            }}
-            onchange={(e) => {
-              const v = parseFloat((e.currentTarget as HTMLInputElement).value)
-              if (Number.isFinite(v) && audioEl) audioEl.currentTime = v
-              seeking = false
-            }}
+            oninput={onSeekInput}
+            onchange={onSeekCommit}
+            onpointerup={endSeek}
+            onpointercancel={endSeek}
+            onlostpointercapture={endSeek}
+            onblur={endSeek}
           />
           {#if miniLayout === 'compact'}
             <!-- A: horizontal pill. Below the seek strip = a single row. -->
