@@ -2259,6 +2259,11 @@
     }
     const el = audioEl
     if (!el) return
+    // The track was given up on while playing and the auto-skip to its
+    // successor is already resolving: Play leaves it alone. Retrying here
+    // would supersede the skip with another resolve of the failed track and
+    // count the same failure twice toward the skip limit.
+    if (gaveUpForGen === committedGen && pending?.kind === 'auto') return
     // Play on a track that ended restarts it from 0:00: a new play for
     // history. The position goes back to 0 before any branch, so the
     // expiry re-resolve below (which resumes at the current position)
@@ -2276,7 +2281,9 @@
     // The recovery budget starts over (it refills only through playback,
     // so it would stay spent forever while nothing plays).
     const gaveUp = gaveUpForGen === committedGen
-    const mediaError = !!el.error
+    // Same rule as onAudioElementError: an aborted fetch (code 1) is not a
+    // failure and must not force a fresh re-resolve.
+    const mediaError = !!el.error && classifyMediaError(el.error.code, srcOf(activeAudioKey)) === 'recover'
     recovery = recoveryOnExplicitPlay(recovery, gaveUp, mediaError)
     gaveUpForGen = 0
     if ((gaveUp || mediaError) && playFailure?.kind === 'media' && playFailure.track.id === playing.id) {
