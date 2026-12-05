@@ -184,7 +184,7 @@ export const strings: Record<Lang, Strings> = {
       background: 'Background',
       plates: ['From cover', 'Dark', 'Light', 'Gradient'],
       frame: 'Demo of the eCoda widget in an OBS scene',
-      note: 'This is the widget’s real code with made-up tracks. The chat is made up too.',
+      note: 'The tracks are made up. The widget code is real, and so are the reviews in the chat <3',
       chat: {
         title: 'Stream chat',
         users: ['nightowl', 'pixel_fox', 'mira.wav', 'lofi_dan', 'kettle', 'zuzu', 'rainy_77', 'bassbox'],
@@ -400,7 +400,7 @@ export const strings: Record<Lang, Strings> = {
       background: 'Фон',
       plates: ['Из обложки', 'Тёмный', 'Светлый', 'Градиент'],
       frame: 'Демонстрация виджета eCoda в сцене OBS',
-      note: 'Это настоящий код виджета, треки выдуманные. Чат тоже.',
+      note: 'Треки выдуманные. А вот код виджета настоящий, как и отзывы в чате <3',
       chat: {
         title: 'Чат стрима',
         users: ['nightowl', 'pixel_fox', 'mira.wav', 'lofi_dan', 'kettle', 'zuzu', 'rainy_77', 'bassbox'],
