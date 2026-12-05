@@ -130,6 +130,9 @@ export interface PlaylistView {
   year?: string
   artistName?: string
   artistId?: string
+  // True when a continuation page failed (after one retry) or the page cap
+  // was hit: `tracks` is only the beginning of the list.
+  partial?: boolean
 }
 
 export interface ArtistView {

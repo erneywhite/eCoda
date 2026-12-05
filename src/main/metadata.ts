@@ -6,6 +6,7 @@ import { getCookiesFilePath, getLocale } from './auth'
 import { readYouTubeCookies } from './cookie-file'
 import { harvestTokens, innertubeFetch } from './token-harvest'
 import { getActiveAuthUser } from './auth-user'
+import { removeActionFor } from './validate'
 
 let innertube: Innertube | null = null
 let innertubeCreatedAt = 0
@@ -428,13 +429,38 @@ export async function getLibraryPlaylists(): Promise<HomeSection> {
   // same item under multiple shelves. Dedupe by id so Svelte's keyed each
   // doesn't see the same key twice.
   const seen = new Set<string>()
-  for (const renderer of findAll(data, 'musicTwoRowItemRenderer')) {
-    const item = parseTwoRowItem(renderer)
-    if (item && !seen.has(item.id)) {
-      seen.add(item.id)
-      items.push(item)
+  const collect = (page: unknown): number => {
+    let added = 0
+    for (const renderer of findAll(page, 'musicTwoRowItemRenderer')) {
+      const item = parseTwoRowItem(renderer)
+      if (item && !seen.has(item.id)) {
+        seen.add(item.id)
+        items.push(item)
+        added++
+      }
+    }
+    return added
+  }
+  collect(data)
+  // The grid comes in pages (about 25 items each, like ytmusicapi's
+  // get_library_playlists): follow the continuation, as getPlaylistTracks
+  // does, so larger libraries are complete in Library and in "Add to
+  // playlist". A failed page keeps what was collected.
+  const MAX_PAGES = 30
+  let token = findContinuationToken(data)
+  let page = 0
+  while (token && page < MAX_PAGES) {
+    page++
+    try {
+      const next = await innertubeFetch('/browse', { continuation: token }, { requireAuth: true })
+      if (collect(next) === 0) break
+      token = findContinuationToken(next)
+    } catch (err) {
+      console.warn(`[getLibraryPlaylists] continuation page ${page + 1} failed, ${items.length} items kept:`, err)
+      break
     }
   }
+  if (page > 0) console.log(`[getLibraryPlaylists] ${items.length} items across ${page + 1} pages`)
   return { title: 'Мои плейлисты', items }
 }
 
@@ -729,6 +755,9 @@ export async function getPlaylistTracks(id: string): Promise<{
   year?: string
   artistName?: string
   artistId?: string
+  // A continuation page failed (or the page cap was hit with more pages
+  // left): `tracks` is only the beginning of the list.
+  partial?: boolean
 }> {
   // Playlist browse IDs need a "VL" prefix when fed through /browse —
   // YouTube treats VL<id> as "view this playlist as a page". Our Home /
@@ -811,11 +840,20 @@ export async function getPlaylistTracks(id: string): Promise<{
   const MAX_PAGES = 50
   let nextToken = findPlaylistContinuationToken(data)
   let page = 0
+  let partial = false
   while (nextToken && page < MAX_PAGES) {
     page++
     const before = tracks.length
     try {
-      const next = await innertubeFetch('/browse', { continuation: nextToken })
+      let next: unknown
+      try {
+        next = await innertubeFetch('/browse', { continuation: nextToken })
+      } catch (err) {
+        // One retry: a single timeout or network blip on page N of a long
+        // playlist should not cut it short.
+        console.warn(`[getPlaylistTracks] continuation page ${page + 1} failed, retrying:`, err)
+        next = await innertubeFetch('/browse', { continuation: nextToken })
+      }
       parseTrackRowsInto(next, seenTrackIds, tracks)
       const added = tracks.length - before
       const newToken = findPlaylistContinuationToken(next)
@@ -829,9 +867,15 @@ export async function getPlaylistTracks(id: string): Promise<{
       if (added === 0) break
       nextToken = newToken
     } catch (err) {
-      console.warn(`[getPlaylistTracks] continuation page ${page} failed:`, err)
+      console.warn(`[getPlaylistTracks] continuation page ${page + 1} failed, list is partial:`, err)
+      partial = true
+      nextToken = null
       break
     }
+  }
+  if (nextToken && page >= MAX_PAGES) {
+    console.warn(`[getPlaylistTracks] ${id}: page cap ${MAX_PAGES} reached, list is partial`)
+    partial = true
   }
   if (page > 0) {
     console.log(`[getPlaylistTracks] ${id}: fetched ${tracks.length} tracks across ${page + 1} pages`)
@@ -908,7 +952,8 @@ export async function getPlaylistTracks(id: string): Promise<{
     isAlbum: isAlbum || undefined,
     year: year || undefined,
     artistName: artistName || undefined,
-    artistId: artistId || undefined
+    artistId: artistId || undefined,
+    partial: partial || undefined
   }
 }
 
@@ -1017,25 +1062,29 @@ export async function addTrackToPlaylist(
 }
 
 // Removes a track from a playlist via /browse/edit_playlist with
-// ACTION_REMOVE_VIDEO. YT identifies the row to drop by BOTH its
-// setVideoId (the per-playlist row id — a track added twice has two
-// distinct setVideoIds) AND its videoId, so a caller MUST pass the
-// row's setVideoId, not just the videoId. Same VL-strip + STATUS_SUCCEEDED
-// contract as the add path. Matches ytmusicapi's remove_playlist_items.
+// ACTION_REMOVE_VIDEO. YT identifies the row to drop by its setVideoId
+// (the per-playlist row id — a track added twice has two distinct
+// setVideoIds), so a caller MUST pass the row's setVideoId; the videoId
+// goes along as removedVideoId when there is a real one. Unavailable rows
+// (deleted / blocked tracks) carry the synthetic id `__unavail__<setVideoId>`
+// instead: they are removed by setVideoId alone. Same VL-strip +
+// STATUS_SUCCEEDED contract as the add path. Matches ytmusicapi's
+// remove_playlist_items. removeActionFor (validate.ts) builds the action.
 export async function removeTrackFromPlaylist(
   playlistId: string,
   videoId: string,
   setVideoId: string
 ): Promise<boolean> {
-  if (!playlistId || !videoId || !setVideoId) return false
-  if (!/^[\w-]{11}$/.test(videoId)) return false
+  if (!playlistId) return false
+  const action = removeActionFor(videoId, setVideoId)
+  if (!action) return false
   const rawId = playlistId.startsWith('VL') ? playlistId.slice(2) : playlistId
   try {
     const res = (await innertubeFetch(
       '/browse/edit_playlist',
       {
         playlistId: rawId,
-        actions: [{ action: 'ACTION_REMOVE_VIDEO', setVideoId, removedVideoId: videoId }]
+        actions: [action]
       },
       { requireAuth: true }
     )) as Record<string, unknown>
