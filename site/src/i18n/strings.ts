@@ -24,6 +24,8 @@ export interface Strings {
   htmlLang: Lang;
   title: string;
   description: string;
+  /** Для JSON-LD: другие названия, под которыми программу ищут, и ключевые слова. */
+  seo: { alternateNames: string[]; keywords: string[]; features: string[] };
   nav: { features: string; download: string; faq: string; lang: string; langShort: string; skip: string; menu: string };
   hero: {
     title: string;
@@ -83,6 +85,36 @@ export const strings: Record<Lang, Strings> = {
     title: 'eCoda: YouTube Music as a desktop app for Windows and macOS',
     description:
       'eCoda is a free, open-source desktop client for YouTube Music with its own window and player: your library, offline downloads, crossfade, a 10-band equalizer and a mini-player on top of other windows.',
+    seo: {
+      alternateNames: ['eCoda for YouTube Music', 'YouTube Music desktop app', 'YouTube Music desktop client'],
+      keywords: [
+        'YouTube Music desktop app',
+        'YouTube Music client',
+        'YouTube Music for Windows',
+        'YouTube Music for Mac',
+        'YouTube Music player',
+        'YT Music desktop',
+        'YouTube Music offline downloads',
+        'YouTube Music equalizer',
+        'YouTube Music mini player',
+        'crossfade',
+        'open source music player',
+      ],
+      features: [
+        'Your YouTube Music library: playlists, Liked Music, albums, subscriptions',
+        'Plays added to YouTube history',
+        'Similar tracks when a list ends',
+        'Browser profile and YouTube account picker',
+        'Colours from the album cover',
+        'Crossfade 0–12 s',
+        '10-band equalizer with presets',
+        'Output device selection',
+        'Always-on-top mini-player',
+        'Offline downloads',
+        'Media keys and system media controls',
+        'Automatic updates',
+      ],
+    },
     nav: { features: 'Features', download: 'Download', faq: 'FAQ', lang: 'Русский', langShort: 'RU', skip: 'Skip to content', menu: 'Menu' },
     hero: {
       title: 'Your YouTube Music, |as a real desktop app|',
@@ -234,6 +266,36 @@ export const strings: Record<Lang, Strings> = {
     title: 'eCoda: YouTube Music как приложение для Windows и macOS',
     description:
       'eCoda — бесплатный десктопный клиент YouTube Music с открытым кодом. Своё окно и свой плеер: твоя библиотека, офлайн-загрузки, кроссфейд, 10-полосный эквалайзер и мини-плеер поверх окон.',
+    seo: {
+      alternateNames: ['eCoda для YouTube Music', 'YouTube Music для компьютера', 'клиент YouTube Music'],
+      keywords: [
+        'YouTube Music на компьютер',
+        'YouTube Music для Windows',
+        'YouTube Music для Mac',
+        'клиент YouTube Music',
+        'приложение YouTube Music для ПК',
+        'плеер YouTube Music',
+        'YouTube Music офлайн',
+        'эквалайзер YouTube Music',
+        'мини-плеер',
+        'кроссфейд',
+        'музыкальный плеер с открытым кодом',
+      ],
+      features: [
+        'Твоя библиотека YouTube Music: плейлисты, «Понравившаяся музыка», альбомы, подписки',
+        'Прослушивания в истории YouTube',
+        'Похожие треки, когда список закончился',
+        'Выбор профиля браузера и аккаунта YouTube',
+        'Цвета от обложки трека',
+        'Кроссфейд 0–12 с',
+        '10-полосный эквалайзер с пресетами',
+        'Выбор устройства вывода',
+        'Мини-плеер поверх окон',
+        'Офлайн-загрузки',
+        'Медиаклавиши и системная панель музыки',
+        'Автообновление',
+      ],
+    },
     nav: { features: 'Возможности', download: 'Скачать', faq: 'Вопросы', lang: 'English', langShort: 'EN', skip: 'К содержимому', menu: 'Меню' },
     hero: {
       title: 'Твой YouTube Music |как обычное приложение|',

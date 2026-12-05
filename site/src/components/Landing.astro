@@ -82,8 +82,11 @@ const graph: object[] = [
   {
     '@type': 'SoftwareApplication',
     name: 'eCoda',
+    alternateName: t.seo.alternateNames,
     description: t.description,
+    keywords: t.seo.keywords.join(', '),
     applicationCategory: 'MultimediaApplication',
+    applicationSubCategory: 'Music player',
     operatingSystem: 'Windows 10, Windows 11, macOS 13+',
     softwareVersion: v,
     license: 'https://www.gnu.org/licenses/agpl-3.0.html',
@@ -95,7 +98,8 @@ const graph: object[] = [
     image: Astro.site ? new URL('/img/icon-512.png', Astro.site).href : undefined,
     inLanguage: ['en', 'ru'],
     author: { '@type': 'Person', name: 'Erney White', url: 'https://github.com/erneywhite' },
-    featureList: [t.colour.title, t.music.title, t.sound.title, t.mini.title, t.steady.title].map((s) => s.replace(/\|/g, '')),
+    featureList: t.seo.features,
+    sameAs: [`https://github.com/${REPO}`],
   },
   { '@type': 'WebSite', name: 'eCoda', url: Astro.site?.href, inLanguage: t.htmlLang },
   {
