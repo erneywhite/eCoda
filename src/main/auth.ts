@@ -13,7 +13,13 @@ import {
   type DefaultTab
 } from './settings-logic'
 import { addAnnounced } from './update-logic'
-import { normalizeWidgetPort, normalizeWidgetSettings, type WidgetSettings } from './widget-logic'
+import {
+  normalizePresets,
+  normalizeWidgetPort,
+  normalizeWidgetSettings,
+  type WidgetPreset,
+  type WidgetSettings
+} from './widget-logic'
 import { loadConfigFile, mergeRecoveredConfig, writeConfigFile } from './config-store'
 
 // `kind` decides how the browser is handed to yt-dlp:
@@ -540,6 +546,8 @@ interface Config {
   // Last port the widget server listened on, so the URL pasted into OBS
   // stays the same across launches.
   obsWidgetPort?: number
+  // Saved widget looks (presets), normalized on read; cap 20.
+  obsWidgetPresets?: WidgetPreset[]
 }
 
 function configPath(): string {
@@ -839,6 +847,14 @@ export async function getWidgetSettings(): Promise<WidgetSettings> {
 
 export async function setWidgetSettings(s: WidgetSettings): Promise<void> {
   await writeConfig({ ...(await readConfig()), obsWidget: normalizeWidgetSettings(s) })
+}
+
+export async function getWidgetPresets(): Promise<WidgetPreset[]> {
+  return normalizePresets((await readConfig()).obsWidgetPresets)
+}
+
+export async function setWidgetPresets(list: WidgetPreset[]): Promise<void> {
+  await writeConfig({ ...(await readConfig()), obsWidgetPresets: normalizePresets(list) })
 }
 
 export async function getWidgetPort(): Promise<number> {

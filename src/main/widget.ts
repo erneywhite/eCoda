@@ -3,6 +3,7 @@
 // The renderer pushes the now-playing state and the spectrum; this module
 // fans them out to the widget page(s) over SSE.
 import { ipcMain, type BrowserWindow } from 'electron'
+import { randomBytes } from 'node:crypto'
 import widgetHtml from './widget/widget.html?raw'
 import widgetCss from './widget/widget.css?raw'
 import widgetJs from './widget/widget.js?raw'
@@ -14,15 +15,22 @@ import unboundedCyrillic from '@fontsource-variable/unbounded/files/unbounded-cy
 import {
   getLang,
   getWidgetPort,
+  getWidgetPresets,
   getWidgetSettings,
   setWidgetPort,
+  setWidgetPresets,
   setWidgetSettings
 } from './auth'
 import { getCachedThumbPath, getDownloadedThumbnailUrl } from './downloads'
 import { createWidgetServer, type WidgetServer } from './widget-http'
 import {
+  applyLook,
+  deletePresetIn,
+  isPresetId,
   mergeWidgetSettings,
   portCandidates,
+  renamePresetIn,
+  savePresetIn,
   resolveWidgetCovers,
   sanitizeNowPlaying,
   sanitizeSpectrum,
@@ -30,6 +38,7 @@ import {
   WIDGET_DEFAULTS,
   widgetUrl,
   type WidgetNowPlaying,
+  type WidgetPreset,
   type WidgetSettings,
   type WidgetStateIn,
   type WidgetView
@@ -46,6 +55,18 @@ export interface WidgetStatus {
 
 let getWindow: () => BrowserWindow | null = () => null
 let settings: WidgetSettings = { ...WIDGET_DEFAULTS }
+let presets: WidgetPreset[] = []
+// Settings and presets are saved one write at a time: two read-modify-
+// write saves of config.json running side by side could drop one change.
+let saveChain: Promise<void> = Promise.resolve()
+
+function persist(what: string, save: () => Promise<void>): Promise<void> {
+  const run = saveChain.then(save).catch((err) => console.warn(`[widget] saving ${what} failed:`, err))
+  saveChain = run
+  return run
+}
+
+const presetRand = (): string => randomBytes(6).toString('base64url')
 let server: WidgetServer | null = null
 let lastError: WidgetStatus['error'] = null
 // Latest state from the renderer and when main received it; new SSE
@@ -165,11 +186,13 @@ export async function initWidget(getMainWindow: () => BrowserWindow | null): Pro
   // Handlers are registered before the saved settings are read (the window
   // may already be asking); they wait for the read instead of answering
   // with defaults.
-  const loaded = getWidgetSettings()
-    .catch(() => ({ ...WIDGET_DEFAULTS }))
-    .then((s) => {
-      settings = s
-    })
+  const loaded = Promise.all([
+    getWidgetSettings().catch(() => ({ ...WIDGET_DEFAULTS })),
+    getWidgetPresets().catch(() => [] as WidgetPreset[])
+  ]).then(([s, p]) => {
+    settings = s
+    presets = p
+  })
 
   ipcMain.handle('widget:getSettings', async () => {
     await loaded
@@ -179,11 +202,48 @@ export async function initWidget(getMainWindow: () => BrowserWindow | null): Pro
     await loaded
     const prev = settings
     settings = mergeWidgetSettings(settings, patch)
-    await setWidgetSettings(settings).catch((err) =>
-      console.warn('[widget] saving settings failed:', err)
-    )
+    const snapshot = settings
+    await persist('settings', () => setWidgetSettings(snapshot))
     if (prev.enabled !== settings.enabled) await enqueue()
     else await broadcastSettings()
+    return { ...settings }
+  })
+  // Presets: every handler changes the in-memory list synchronously (no
+  // await between reading and replacing it), then saves.
+  const savePresets = async (): Promise<WidgetPreset[]> => {
+    const snapshot = presets
+    await persist('presets', () => setWidgetPresets(snapshot))
+    return presets.map((p) => ({ ...p, look: { ...p.look } }))
+  }
+  ipcMain.handle('widget:getPresets', async () => {
+    await loaded
+    return presets.map((p) => ({ ...p, look: { ...p.look } }))
+  })
+  ipcMain.handle('widget:savePreset', async (_event, name: unknown, id?: unknown) => {
+    await loaded
+    if (id !== undefined && id !== null && !isPresetId(id)) throw new Error('bad preset id')
+    presets = savePresetIn(presets, settings, name, id, presetRand)
+    return savePresets()
+  })
+  ipcMain.handle('widget:renamePreset', async (_event, id: unknown, name: unknown) => {
+    await loaded
+    presets = renamePresetIn(presets, id, name)
+    return savePresets()
+  })
+  ipcMain.handle('widget:deletePreset', async (_event, id: unknown) => {
+    await loaded
+    presets = deletePresetIn(presets, id)
+    return savePresets()
+  })
+  ipcMain.handle('widget:applyPreset', async (_event, id: unknown) => {
+    await loaded
+    const preset = presets.find((p) => p.id === id)
+    if (preset) {
+      settings = applyLook(settings, preset.look)
+      const snapshot = settings
+      await persist('settings', () => setWidgetSettings(snapshot))
+      await broadcastSettings()
+    }
     return { ...settings }
   })
   ipcMain.handle('widget:getStatus', async () => {

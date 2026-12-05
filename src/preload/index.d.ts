@@ -260,6 +260,31 @@ export interface WidgetSettings {
   plateAngle: number // 0..345, multiple of 15, default 135 (CSS linear-gradient angle)
 }
 
+// A saved look: only how the widget looks, not when it shows.
+export type WidgetLook = Pick<
+  WidgetSettings,
+  | 'view'
+  | 'scale'
+  | 'plate'
+  | 'showNext'
+  | 'visualizer'
+  | 'accent'
+  | 'accentColor'
+  | 'accentGradient'
+  | 'accentColor2'
+  | 'plateMode'
+  | 'plateColor'
+  | 'plateGradient'
+  | 'plateColor2'
+  | 'plateAngle'
+>
+
+export interface WidgetPreset {
+  id: string // short random string
+  name: string // trimmed, 1..40 characters
+  look: WidgetLook
+}
+
 export interface WidgetStatus {
   running: boolean
   port: number | null
@@ -543,6 +568,17 @@ export interface EcodaApi {
     getStatus: () => Promise<WidgetStatus>
     // Try to start again after an error (no-op if not enabled).
     retry: () => Promise<WidgetStatus>
+    // Saved looks. Every change returns the whole (normalized) list.
+    getPresets: () => Promise<WidgetPreset[]>
+    // Snapshot of the current settings' look. With `id`: overwrites that
+    // preset (keeps its name unless a non-empty one is given). Without: a
+    // new preset (ignored when 20 exist or the name is empty).
+    savePreset: (name: string, id?: string) => Promise<WidgetPreset[]>
+    // Merges the look into the settings, saves, broadcasts to SSE; unknown
+    // id → current settings unchanged.
+    applyPreset: (id: string) => Promise<WidgetSettings>
+    renamePreset: (id: string, name: string) => Promise<WidgetPreset[]>
+    deletePreset: (id: string) => Promise<WidgetPreset[]>
     onStatus: (cb: (s: WidgetStatus) => void) => () => void // 'widget:status' event
     pushState: (s: WidgetNowPlaying | null) => void // fire-and-forget
     pushSpectrum: (bands: number[]) => void // exactly 32 ints 0..255

@@ -160,6 +160,92 @@ export function swatchCss(c1: string, c2: string | null, angle = 90): string {
   return b ? `linear-gradient(${Number.isFinite(angle) ? angle : 90}deg, ${a}, ${b})` : a
 }
 
+// ---- saved looks (presets) ----
+// Same keys as WIDGET_LOOK_KEYS in src/main/widget-logic.ts.
+export const WIDGET_LOOK_KEYS = [
+  'view',
+  'scale',
+  'plate',
+  'showNext',
+  'visualizer',
+  'accent',
+  'accentColor',
+  'accentGradient',
+  'accentColor2',
+  'plateMode',
+  'plateColor',
+  'plateGradient',
+  'plateColor2',
+  'plateAngle'
+] as const
+
+export const WIDGET_PRESET_CAP = 20
+export const WIDGET_PRESET_NAME_MAX = 40
+
+type LookLike = Partial<Record<(typeof WIDGET_LOOK_KEYS)[number], unknown>>
+
+// The current settings look exactly like this preset (every look field
+// equal; colours compared case-insensitively).
+export function lookEquals(a: LookLike | null | undefined, b: LookLike | null | undefined): boolean {
+  if (!a || !b) return false
+  for (const k of WIDGET_LOOK_KEYS) {
+    const x = a[k]
+    const y = b[k]
+    if (typeof x === 'string' && typeof y === 'string' ? x.toLowerCase() !== y.toLowerCase() : x !== y) return false
+  }
+  return true
+}
+
+// Stand-ins for "taken from the cover" in a preset swatch: a dim cover-ish
+// plate and a multi-colour accent line.
+export const SWATCH_COVER_PLATE = 'linear-gradient(135deg, #4a4058, #1c1924)'
+export const SWATCH_COVER_ACCENT = 'linear-gradient(90deg, #f2a65a, #e05d8c, #6c9cf0)'
+
+// CSS backgrounds for a preset's swatch: the plate (with its gradient
+// direction) and the accent line under it.
+export function presetSwatch(look: {
+  accent: string
+  accentColor: string
+  accentGradient: boolean
+  accentColor2: string
+  plateMode: string
+  plateColor: string
+  plateGradient: boolean
+  plateColor2: string
+  plateAngle: number
+}): { plate: string; accent: string } {
+  const plate =
+    look.plateMode === 'custom'
+      ? swatchCss(look.plateColor, look.plateGradient ? look.plateColor2 : null, look.plateAngle)
+      : SWATCH_COVER_PLATE
+  const accent =
+    look.accent === 'custom'
+      ? swatchCss(look.accentColor, look.accentGradient ? look.accentColor2 : null, 90)
+      : look.accent === 'brand'
+        ? BRAND_ACCENT
+        : SWATCH_COVER_ACCENT
+  return { plate, accent }
+}
+
+// Default name for a new preset: «Пресет N» with the first N (from the
+// count + 1) not already taken. `label(n)` is the localized pattern.
+export function defaultPresetName(names: readonly string[], label: (n: number) => string): string {
+  const taken = new Set(names.map((n) => n.trim().toLowerCase()))
+  let n = names.length + 1
+  while (taken.has(label(n).trim().toLowerCase())) n++
+  return label(n)
+}
+
+// The inline name field's value → what to send, or null (empty).
+export function cleanPresetName(raw: string): string | null {
+  // eslint-disable-next-line no-control-regex
+  const name = Array.from(raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim())
+    .slice(0, WIDGET_PRESET_NAME_MAX)
+    .join('')
+    .trim()
+  return name === '' ? null : name
+}
+
 // The visualizer feed runs only when someone can see it.
 export function spectrumWanted(s: {
   running: boolean

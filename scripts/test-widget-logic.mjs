@@ -20,7 +20,17 @@ import {
   sanitizeSpectrum,
   sseFrame,
   statePayload,
-  widgetUrl
+  widgetUrl,
+  WIDGET_LOOK_KEYS,
+  WIDGET_PRESET_CAP,
+  applyLook,
+  deletePresetIn,
+  lookOf,
+  newPresetId,
+  normalizePresetName,
+  normalizePresets,
+  renamePresetIn,
+  savePresetIn
 } from '../src/main/widget-logic.ts'
 
 // Defaults: missing or garbage → the contract defaults, widget off.
@@ -385,6 +395,99 @@ import {
   assert.equal(fetchAllowed('/events', { origin: 'https://evil.example' }, P), false)
   assert.equal(fetchAllowed('/events', { origin: 'null' }, P), false)
   assert.equal(fetchAllowed('/', { site: 'cross-site', mode: 'navigate', origin: 'https://evil.example' }, P), false)
+}
+
+// ---- presets ----
+{
+  // The look: exactly the 14 look fields, normalized; behaviour fields out.
+  const look = lookOf({ ...WIDGET_DEFAULTS, enabled: true, holdSec: 20, accentColor: '#ABCDEF', plateAngle: 50 })
+  assert.deepEqual(Object.keys(look).sort(), [...WIDGET_LOOK_KEYS].sort())
+  assert.equal(look.accentColor, '#abcdef')
+  assert.equal(look.plateAngle, 45)
+  assert.ok(!('enabled' in look) && !('showMode' in look) && !('holdSec' in look) && !('hideOnPause' in look))
+  assert.deepEqual(lookOf(undefined), lookOf(WIDGET_DEFAULTS))
+
+  // applyLook: look fields replaced, behaviour kept, garbage → default.
+  const cur = { ...WIDGET_DEFAULTS, enabled: true, showMode: 'onChange', holdSec: 7, hideOnPause: false, view: 'strip' }
+  const applied = applyLook(cur, { view: 'cover', plateMode: 'custom', plateColor: '#FFFFFF', enabled: false, holdSec: 30, scale: 'x' })
+  assert.equal(applied.view, 'cover')
+  assert.equal(applied.plateMode, 'custom')
+  assert.equal(applied.plateColor, '#ffffff')
+  assert.equal(applied.enabled, true)
+  assert.equal(applied.showMode, 'onChange')
+  assert.equal(applied.holdSec, 7)
+  assert.equal(applied.hideOnPause, false)
+  assert.equal(applied.scale, WIDGET_DEFAULTS.scale)
+
+  // Names: trimmed, control chars out, 40 code points, empty → null.
+  assert.equal(normalizePresetName('  Зима  '), 'Зима')
+  assert.equal(normalizePresetName('a\nb'), 'a b')
+  assert.equal(normalizePresetName('   '), null)
+  assert.equal(normalizePresetName(5), null)
+  assert.equal(normalizePresetName('x'.repeat(50)), 'x'.repeat(40))
+  assert.equal(Array.from(normalizePresetName('😀'.repeat(45))).length, 40)
+
+  // The list: garbage dropped, first of a repeated id kept, cap 20.
+  const ok = { id: 'abc', name: ' Лето ', look: { ...WIDGET_DEFAULTS, accent: 'brand' } }
+  const list = normalizePresets([
+    ok,
+    { id: 'abc', name: 'dup', look: {} },
+    { id: 'bad id!', name: 'x', look: {} },
+    { id: 'n1', name: '', look: {} },
+    { id: 'n2', name: 'no look' },
+    null,
+    'x',
+    { id: 'n3', name: 'Осень', look: { plateColor: 'red' } }
+  ])
+  assert.deepEqual(list.map((p) => [p.id, p.name]), [['abc', 'Лето'], ['n3', 'Осень']])
+  assert.equal(list[0].look.accent, 'brand')
+  assert.equal(list[1].look.plateColor, WIDGET_DEFAULTS.plateColor)
+  assert.ok(!('enabled' in list[0].look))
+  assert.deepEqual(normalizePresets(undefined), [])
+  assert.deepEqual(normalizePresets({}), [])
+  const many = Array.from({ length: 25 }, (_, i) => ({ id: `p${i}`, name: `P${i}`, look: {} }))
+  assert.equal(normalizePresets(many).length, WIDGET_PRESET_CAP)
+
+  // Ids: random when free, retried on a clash, counter as a last resort.
+  assert.equal(newPresetId([], () => 'r1'), 'r1')
+  let n = 0
+  const seq = () => ['abc', 'abc', 'zz'][n++] ?? 'zz'
+  assert.equal(newPresetId(list, seq), 'zz')
+  assert.equal(newPresetId([{ id: 'x', name: 'x', look }], () => 'x'), 'p2')
+  assert.equal(newPresetId([], () => 'bad id'), 'p1')
+
+  // Save new: snapshot of the settings' look, appended.
+  const s1 = { ...WIDGET_DEFAULTS, view: 'text', accent: 'custom', accentColor: '#112233', enabled: true }
+  let ps = savePresetIn([], s1, '  Стрим ', undefined, () => 'id1')
+  assert.equal(ps.length, 1)
+  assert.deepEqual(ps[0], { id: 'id1', name: 'Стрим', look: lookOf(s1) })
+  // Empty name → nothing.
+  assert.equal(savePresetIn(ps, s1, '  ', undefined, () => 'id2').length, 1)
+  // Cap: a full list stays as is.
+  const full = normalizePresets(many)
+  assert.equal(savePresetIn(full, s1, 'one more', undefined, () => 'idx').length, WIDGET_PRESET_CAP)
+  // Overwrite by id: new look, name kept unless a new one is given.
+  const s2 = { ...s1, view: 'card', plateMode: 'custom' }
+  ps = savePresetIn(ps, s2, '', 'id1', () => 'unused')
+  assert.equal(ps.length, 1)
+  assert.equal(ps[0].name, 'Стрим')
+  assert.equal(ps[0].look.view, 'card')
+  assert.equal(ps[0].look.plateMode, 'custom')
+  ps = savePresetIn(ps, s2, 'Новое имя', 'id1', () => 'unused')
+  assert.equal(ps[0].name, 'Новое имя')
+  // Overwrite of an unknown id: unchanged (and works on a full list).
+  assert.deepEqual(savePresetIn(ps, s1, 'x', 'nope', () => 'q'), ps)
+  assert.equal(savePresetIn(full, s1, '', 'p3', () => 'q')[3].look.view, 'text')
+
+  // Rename / delete.
+  ps = savePresetIn(ps, s1, 'Второй', undefined, () => 'id2')
+  assert.deepEqual(renamePresetIn(ps, 'id2', ' Весна ').map((p) => p.name), ['Новое имя', 'Весна'])
+  assert.deepEqual(renamePresetIn(ps, 'id2', '   '), ps)
+  assert.deepEqual(renamePresetIn(ps, 'nope', 'x'), ps)
+  assert.deepEqual(deletePresetIn(ps, 'id1').map((p) => p.id), ['id2'])
+  assert.deepEqual(deletePresetIn(ps, 'nope'), ps)
+  // Inputs are not mutated.
+  assert.equal(ps.length, 2)
 }
 
 console.log('test-widget-logic: ok')

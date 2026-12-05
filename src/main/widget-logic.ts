@@ -339,3 +339,122 @@ export function fetchAllowed(
 export function widgetUrl(port: number): string {
   return `http://127.0.0.1:${port}/`
 }
+
+// ---- saved looks (presets) ----
+// A preset keeps only how the widget looks; when and how long it shows
+// (enabled, showMode, holdSec, hideOnPause) stay as the user set them.
+export const WIDGET_LOOK_KEYS = [
+  'view',
+  'scale',
+  'plate',
+  'showNext',
+  'visualizer',
+  'accent',
+  'accentColor',
+  'accentGradient',
+  'accentColor2',
+  'plateMode',
+  'plateColor',
+  'plateGradient',
+  'plateColor2',
+  'plateAngle'
+] as const satisfies readonly (keyof WidgetSettings)[]
+
+export type WidgetLook = Pick<WidgetSettings, (typeof WIDGET_LOOK_KEYS)[number]>
+
+export interface WidgetPreset {
+  id: string
+  name: string
+  look: WidgetLook
+}
+
+export const WIDGET_PRESET_CAP = 20
+export const WIDGET_PRESET_NAME_MAX = 40
+
+// The look part of settings, normalized; a missing or garbage field →
+// default, like the settings themselves.
+export function lookOf(raw: unknown): WidgetLook {
+  const s = normalizeWidgetSettings(raw)
+  const out: Record<string, unknown> = {}
+  for (const key of WIDGET_LOOK_KEYS) out[key] = s[key]
+  return out as unknown as WidgetLook
+}
+
+// Settings with a preset's look applied; everything else unchanged.
+export function applyLook(settings: unknown, look: unknown): WidgetSettings {
+  return mergeWidgetSettings(settings, lookOf(look))
+}
+
+// Trimmed, control characters replaced, at most 40 characters (code
+// points, so an emoji isn't cut in half); empty → null.
+export function normalizePresetName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  // eslint-disable-next-line no-control-regex
+  const clean = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim()
+  const name = Array.from(clean).slice(0, WIDGET_PRESET_NAME_MAX).join('').trim()
+  return name === '' ? null : name
+}
+
+export function isPresetId(v: unknown): v is string {
+  return typeof v === 'string' && /^[\w-]{1,32}$/.test(v)
+}
+
+// Stored list → clean list: garbage entries dropped, a repeated id keeps
+// its first entry, at most 20.
+export function normalizePresets(raw: unknown): WidgetPreset[] {
+  if (!Array.isArray(raw)) return []
+  const out: WidgetPreset[] = []
+  const seen = new Set<string>()
+  for (const p of raw) {
+    if (out.length >= WIDGET_PRESET_CAP) break
+    if (!isRecord(p) || !isPresetId(p.id) || seen.has(p.id) || !isRecord(p.look)) continue
+    const name = normalizePresetName(p.name)
+    if (!name) continue
+    seen.add(p.id)
+    out.push({ id: p.id, name, look: lookOf(p.look) })
+  }
+  return out
+}
+
+// A fresh id not used in `list`. `rand` gives a short random string
+// (electron side: crypto); a few retries, then a counter.
+export function newPresetId(list: readonly WidgetPreset[], rand: () => string): string {
+  const used = new Set(list.map((p) => p.id))
+  for (let i = 0; i < 8; i++) {
+    const id = rand()
+    if (isPresetId(id) && !used.has(id)) return id
+  }
+  let n = list.length + 1
+  while (used.has(`p${n}`)) n++
+  return `p${n}`
+}
+
+// Saves the current look. With `id`: overwrites that preset's look (and
+// its name when a non-empty one is given); an unknown id changes nothing.
+// Without: appends a new preset unless the list is full or the name is
+// empty.
+export function savePresetIn(
+  list: readonly WidgetPreset[],
+  settings: unknown,
+  name: unknown,
+  id: unknown,
+  rand: () => string
+): WidgetPreset[] {
+  const look = lookOf(settings)
+  const clean = normalizePresetName(name)
+  if (id !== undefined && id !== null) {
+    return list.map((p) => (p.id === id ? { id: p.id, name: clean ?? p.name, look } : p))
+  }
+  if (list.length >= WIDGET_PRESET_CAP || !clean) return [...list]
+  return [...list, { id: newPresetId(list, rand), name: clean, look }]
+}
+
+export function renamePresetIn(list: readonly WidgetPreset[], id: unknown, name: unknown): WidgetPreset[] {
+  const clean = normalizePresetName(name)
+  if (!clean) return [...list]
+  return list.map((p) => (p.id === id ? { ...p, name: clean } : p))
+}
+
+export function deletePresetIn(list: readonly WidgetPreset[], id: unknown): WidgetPreset[] {
+  return list.filter((p) => p.id !== id)
+}

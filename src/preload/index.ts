@@ -278,6 +278,11 @@ const api = {
     setSettings: (patch: unknown) => ipcRenderer.invoke('widget:setSettings', patch),
     getStatus: () => ipcRenderer.invoke('widget:getStatus'),
     retry: () => ipcRenderer.invoke('widget:retry'),
+    getPresets: () => ipcRenderer.invoke('widget:getPresets'),
+    savePreset: (name: string, id?: string) => ipcRenderer.invoke('widget:savePreset', name, id),
+    applyPreset: (id: string) => ipcRenderer.invoke('widget:applyPreset', id),
+    renamePreset: (id: string, name: string) => ipcRenderer.invoke('widget:renamePreset', id, name),
+    deletePreset: (id: string) => ipcRenderer.invoke('widget:deletePreset', id),
     onStatus: (cb: (s: unknown) => void) => {
       const wrapped = (_e: unknown, s: unknown): void => cb(s)
       ipcRenderer.on('widget:status', wrapped)

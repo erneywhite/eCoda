@@ -5,7 +5,14 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
   BRAND_ACCENT,
+  SWATCH_COVER_ACCENT,
+  SWATCH_COVER_PLATE,
+  WIDGET_LOOK_KEYS,
   WIDGET_VIEWS,
+  cleanPresetName,
+  defaultPresetName,
+  lookEquals,
+  presetSwatch,
   createThrottle,
   hiResCover,
   needsFullResend,
@@ -215,6 +222,67 @@ assert.equal(widgetCover(''), '')
   assert.equal(swatchCss('#112233', '#445566', 45), 'linear-gradient(45deg, #112233, #445566)')
   assert.equal(swatchCss('#112233', 'bad', 45), '#112233')
   assert.equal(swatchCss('bad', null), BRAND_ACCENT)
+}
+
+// ---- presets ----
+{
+  // Same look keys as main.
+  const main = readFileSync(new URL('../src/main/widget-logic.ts', import.meta.url), 'utf8')
+  const block = /WIDGET_LOOK_KEYS = \[([\s\S]*?)\]/.exec(main)[1]
+  assert.deepEqual([...block.matchAll(/'(\w+)'/g)].map((m) => m[1]), [...WIDGET_LOOK_KEYS])
+
+  const look = {
+    view: 'card',
+    scale: 100,
+    plate: 85,
+    showNext: true,
+    visualizer: true,
+    accent: 'custom',
+    accentColor: '#112233',
+    accentGradient: true,
+    accentColor2: '#445566',
+    plateMode: 'custom',
+    plateColor: '#000000',
+    plateGradient: false,
+    plateColor2: '#ffffff',
+    plateAngle: 90
+  }
+  const settings = { ...look, enabled: true, showMode: 'onChange', holdSec: 9, hideOnPause: false }
+  assert.equal(lookEquals(settings, look), true)
+  assert.equal(lookEquals({ ...settings, accentColor: '#112233'.toUpperCase() }, look), true)
+  assert.equal(lookEquals({ ...settings, holdSec: 30 }, look), true)
+  assert.equal(lookEquals({ ...settings, scale: 105 }, look), false)
+  assert.equal(lookEquals({ ...settings, plateGradient: true }, look), false)
+  assert.equal(lookEquals(null, look), false)
+  assert.equal(lookEquals(settings, undefined), false)
+
+  // Swatch: custom colours/gradients, brand, "from the cover".
+  assert.deepEqual(presetSwatch(look), {
+    plate: '#000000',
+    accent: 'linear-gradient(90deg, #112233, #445566)'
+  })
+  assert.deepEqual(presetSwatch({ ...look, plateGradient: true, accentGradient: false }), {
+    plate: 'linear-gradient(90deg, #000000, #ffffff)',
+    accent: '#112233'
+  })
+  assert.equal(presetSwatch({ ...look, plateGradient: true, plateAngle: 225 }).plate, 'linear-gradient(225deg, #000000, #ffffff)')
+  assert.deepEqual(presetSwatch({ ...look, accent: 'brand', plateMode: 'cover' }), {
+    plate: SWATCH_COVER_PLATE,
+    accent: BRAND_ACCENT
+  })
+  assert.equal(presetSwatch({ ...look, accent: 'cover' }).accent, SWATCH_COVER_ACCENT)
+
+  // Default names skip the taken ones.
+  const label = (n) => `Пресет ${n}`
+  assert.equal(defaultPresetName([], label), 'Пресет 1')
+  assert.equal(defaultPresetName(['Лето'], label), 'Пресет 2')
+  assert.equal(defaultPresetName(['Пресет 2', 'пресет 3'], label), 'Пресет 4')
+
+  // The name field.
+  assert.equal(cleanPresetName('  Зима '), 'Зима')
+  assert.equal(cleanPresetName('  '), null)
+  assert.equal(cleanPresetName('a\tb'), 'a b')
+  assert.equal(cleanPresetName('я'.repeat(60)), 'я'.repeat(40))
 }
 
 // ---- i18n ----
