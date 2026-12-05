@@ -55,6 +55,7 @@ The look follows whatever is playing: the track's cover, blurred, is the backgro
 - Downloads music to disk: a single track, a whole playlist or everything you've liked. Listen offline later, on a plane for example.
 - Shares tracks: right-click a song → "Copy link".
 - Helps streamers: pin an intro track first, reshuffle the rest in one click, reorder tracks by dragging.
+- Shows what's playing on stream: a widget for OBS (Browser source) with the cover, the title, the next track and a visualizer that moves to the real sound. Four looks, your own colours and gradients, saved presets for different stream designs. The local server for it runs only while the widget is on.
 - Closes to the tray, and the music keeps playing. If you'd rather it quit, switch the close button in Settings.
 - Updates itself: a new version downloads in the background and installs when you quit eCoda, without interrupting the music.
 - Speaks Russian and English.
@@ -111,7 +112,7 @@ After connecting a browser:
 - The heart next to a track likes and unlikes it.
 - On the right, the "Now playing" column with the cover and the queue. In a narrow window the column hides and the queue opens from a button in the player.
 - The mini-player button is in the bottom player, next to the volume.
-- Settings at the bottom of the sidebar are split into sections: General, Sound, Downloads, Keys, Account and About.
+- Settings at the bottom of the sidebar are split into sections: General, Sound, Downloads, Keys, Streaming, Account and About. The OBS widget is set up in Streaming: turn it on, copy the link into a Browser source in OBS and set the source to the size of your scene (1920 × 1080).
 
 ## FAQ
 
