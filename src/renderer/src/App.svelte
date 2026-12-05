@@ -8386,20 +8386,6 @@
                     t('settings.widget.percent', { n: widgetSettings?.plate ?? 85 })
                   )}
                 {/snippet}
-                {#snippet widgetShowModeCtl()}
-                  <div class="seg">
-                    {#each WIDGET_SHOW_MODES as m (m)}
-                      <button
-                        class="seg-btn"
-                        class:active={widgetSettings?.showMode === m}
-                        aria-pressed={widgetSettings?.showMode === m}
-                        onclick={() => void changeWidget({ showMode: m })}
-                      >
-                        {t('settings.widget.showMode.' + m)}
-                      </button>
-                    {/each}
-                  </div>
-                {/snippet}
                 {#snippet widgetAccentCtl()}
                   <div class="seg">
                     {#each WIDGET_ACCENTS as a (a)}
@@ -8585,16 +8571,42 @@
                   <div class="set-block stream-after">
                   <h4 class="set-group-label">{t('settings.widget.group.options')}</h4>
                   <section class="set-group">
-                    {@render setRow(
-                      t('settings.widget.showMode.title'),
-                      ws.showMode === 'onChange'
-                        ? t('settings.widget.showMode.hint.onChange', { n: ws.holdSec })
-                        : t('settings.widget.showMode.hint.always'),
-                      widgetShowModeCtl
-                    )}
-                    {#if ws.showMode === 'onChange'}
-                      {@render setRow(t('settings.widget.hold.title'), null, widgetHoldCtl)}
-                    {/if}
+                    <!-- Two choices spelled out as cards: a bare "Always / On
+                         change" toggle didn't say what the widget would do. -->
+                    <div class="set-row set-row-col">
+                      <div class="set-row-text">
+                        <div class="set-row-title" id="widget-showmode-title">
+                          {t('settings.widget.showMode.title')}
+                        </div>
+                      </div>
+                      <div class="widget-modes" role="radiogroup" aria-labelledby="widget-showmode-title">
+                        {#each WIDGET_SHOW_MODES as m (m)}
+                          <button
+                            class="widget-mode"
+                            class:active={ws.showMode === m}
+                            role="radio"
+                            aria-checked={ws.showMode === m}
+                            onclick={() => void changeWidget({ showMode: m })}
+                          >
+                            <span class="widget-mode-radio" aria-hidden="true"></span>
+                            <span class="widget-mode-text">
+                              <span class="widget-mode-title">{t('settings.widget.showMode.' + m)}</span>
+                              <span class="widget-mode-hint">
+                                {m === 'onChange'
+                                  ? t('settings.widget.showMode.hint.onChange', { n: ws.holdSec })
+                                  : t('settings.widget.showMode.hint.always')}
+                              </span>
+                            </span>
+                          </button>
+                        {/each}
+                      </div>
+                      {#if ws.showMode === 'onChange'}
+                        <div class="widget-hold">
+                          <span class="widget-hold-label">{t('settings.widget.hold.title')}</span>
+                          {@render widgetHoldCtl()}
+                        </div>
+                      {/if}
+                    </div>
                     {@render setRow(t('settings.widget.showNext.title'), null, widgetShowNextCtl)}
                     {@render setRow(
                       t('settings.widget.visualizer.title'),
@@ -12241,6 +12253,70 @@
     color: var(--ink-2);
     font-size: var(--text-sm);
     text-align: center;
+  }
+  /* «Когда показывать»: two radio cards with a line of explanation each. */
+  .widget-modes {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+  }
+  .widget-modes .widget-mode {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-3);
+    padding: var(--space-3);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    background: var(--surface-1);
+    color: var(--ink-1);
+    font-weight: 400;
+    text-align: left;
+  }
+  .widget-modes .widget-mode:hover {
+    background: var(--surface-2);
+  }
+  .widget-modes .widget-mode.active {
+    border-color: var(--accent);
+    background: rgba(var(--accent-rgb), 0.12);
+  }
+  .widget-mode-radio {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    margin-top: 2px;
+    border-radius: 50%;
+    border: 2px solid var(--ink-3);
+    box-sizing: border-box;
+  }
+  .widget-mode.active .widget-mode-radio {
+    border-color: var(--accent);
+    background: radial-gradient(circle, var(--accent) 0 3px, transparent 3.5px);
+  }
+  .widget-mode-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .widget-mode-title {
+    font-size: var(--text-md);
+    font-weight: 600;
+  }
+  .widget-mode-hint {
+    font-size: var(--text-sm);
+    color: var(--ink-2);
+    line-height: 1.45;
+  }
+  .widget-hold {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+    margin-top: var(--space-3);
+  }
+  .widget-hold-label {
+    font-size: var(--text-md);
   }
   /* 3x3 position picker: one cell per corner/edge of the OBS source. */
   .widget-anchor {
