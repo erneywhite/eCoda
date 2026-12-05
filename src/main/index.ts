@@ -133,7 +133,7 @@ import {
   getCacheStats,
   clearAllDownloads,
   cancelDownload,
-  cancelAllDownloads,
+  cancelBulkDownloads,
   getDownloadedStatus,
   listDownloadedTracks,
   getDownloadsAsPlaylist,
@@ -1232,10 +1232,11 @@ app.whenReady().then(async () => {
   // .part file is swept up in downloadOne's catch block.
   ipcMain.handle('downloads:cancel', (_event, videoId: string) => cancelDownload(videoId))
   // Cancel an in-flight BULK download (the playlist-header progress
-  // chip's ✕ button). Kills the currently-running yt-dlp AND tells the
-  // downloadMany loop to stop dispatching new tracks. Already-completed
-  // tracks stay on disk.
-  ipcMain.handle('downloads:cancelAll', () => cancelAllDownloads())
+  // chip's ✕ button). Cancels the running downloadMany batch(es) and kills
+  // only the yt-dlp processes they started; single-track downloads keep
+  // going. The cancelled downloads:playlist call resolves right after.
+  // Already-completed tracks stay on disk.
+  ipcMain.handle('downloads:cancelAll', () => cancelBulkDownloads())
   // Scan the cache directory, reconcile manifest entries with files on
   // disk, and report what was patched up. Surfaced from Settings →
   // Diagnostics so the user can recover from a flaky restart by hand.

@@ -1,12 +1,23 @@
 import { app } from 'electron'
 import { join, dirname, delimiter } from 'node:path'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, readdirSync, renameSync, statSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { getAudioQuality, type AudioQuality } from './auth'
 import { ytdlpInvocation } from './ytdlp'
 import { homedir } from 'node:os'
 import { scrubHome } from './browser-profiles'
 import { assertVideoId, isHttpsUrl, isVideoId } from './validate'
+import {
+  AUDIO_EXTS,
+  BatchRegistry,
+  STALE_PARTIAL_MS,
+  finishedAudioFile,
+  parseAudioFileName,
+  parseManifest,
+  partialFileId,
+  partialFilesFor,
+  type DownloadBatch
+} from './download-logic'
 
 // Cross-platform binary paths. Resolved at runtime (rather than via
 // Vite's `?asset` import) so the same compiled main bundle works on
@@ -26,11 +37,24 @@ const binDir = app.isPackaged
 const denoPath = join(binDir, isWin ? 'deno.exe' : 'deno')
 
 // Map<videoId, ChildProcess> of in-flight yt-dlp downloads so cancel
-// requests can target the right process. Bulk downloads check
-// `bulkCancelled` between iterations to stop the loop without waiting
-// for each remaining track to error out individually.
+// requests can target the right process. Each bulk download is its own
+// batch (download-logic.ts) with its own cancel flag.
 const runningProcesses = new Map<string, ReturnType<typeof spawn>>()
-let bulkCancelled = false
+const batches = new BatchRegistry()
+// Downloads in flight by video id: a second request for the same track (a
+// row click while a playlist download reaches it) joins the first instead
+// of starting a second yt-dlp on the same files.
+const inflightDownloads = new Map<string, Promise<DownloadedTrack>>()
+
+function killProcess(id: string, why: string): void {
+  const proc = runningProcesses.get(id)
+  if (!proc) return
+  try {
+    proc.kill()
+  } catch (err) {
+    console.warn(`[downloads] ${why} kill failed for ${id}:`, err)
+  }
+}
 
 // Cancels a single in-flight download (per-track ↓ in the playlist row
 // or the player-bar chip). Returns true if a process was found and a
@@ -50,20 +74,22 @@ export function cancelDownload(videoId: string): boolean {
   return true
 }
 
-// Cancels every in-flight download AND signals downloadMany to stop
-// iterating. Used by the bulk-download cancel button so the user can
-// abort a long playlist mid-way. Tracks that already finished stay on
-// disk; the one currently mid-download is killed (partial file is
-// cleaned up by the close-handler in downloadOne).
+// The bulk-download cancel button: stops every running downloadMany batch
+// and kills only the processes those batches started. Single-track
+// downloads started from a row keep going. Tracks that already finished
+// stay on disk; the killed one's partial file is removed by downloadOne.
+export function cancelBulkDownloads(): void {
+  const running = batches.size
+  const ids = batches.cancelAll()
+  for (const id of ids) killProcess(id, 'bulk cancel')
+  if (running > 0) console.log(`[downloads] bulk cancel: ${running} batch(es), ${ids.length} process(es) killed`)
+}
+
+// Everything, single downloads included: the app is about to install an
+// update and quit.
 export function cancelAllDownloads(): void {
-  bulkCancelled = true
-  for (const [id, proc] of runningProcesses) {
-    try {
-      proc.kill()
-    } catch (err) {
-      console.warn(`[downloads] cancelAll kill failed for ${id}:`, err)
-    }
-  }
+  batches.cancelAll()
+  for (const id of [...runningProcesses.keys()]) killProcess(id, 'cancelAll')
   runningProcesses.clear()
 }
 
@@ -263,22 +289,44 @@ function loadManifest(): Manifest {
     console.log(`[downloads] loadManifest: no file at ${path} — starting empty`)
     return { version: 1, tracks: {} }
   }
+  let raw: string
   try {
-    const raw = readFileSync(path, 'utf-8')
-    const m = JSON.parse(raw) as Manifest
-    if (m && m.version === 1 && m.tracks) return m
-    console.warn(
-      `[downloads] loadManifest: file at ${path} has unexpected shape (version=${(m as { version?: unknown })?.version}), reset`
-    )
+    raw = readFileSync(path, 'utf-8')
   } catch (err) {
-    console.warn(`[downloads] loadManifest: parse failed at ${path}, reset:`, err)
+    // Locked or unreadable right now: an empty manifest for this call, the
+    // file stays as it is. shortcut: a save in this state still writes over
+    // it; add a writable flag like config.json's if that ever shows up.
+    console.warn(`[downloads] loadManifest: read failed at ${path}:`, err)
+    return { version: 1, tracks: {} }
+  }
+  const m = parseManifest(raw)
+  if (m) return m as unknown as Manifest
+  // Torn or foreign file: move it aside (never write over it, the titles
+  // and covers of the whole offline library are in there), then start
+  // empty. "Check cache" re-adopts the audio files.
+  const aside = join(dirname(path), `manifest.corrupt-${Date.now()}.json`)
+  try {
+    renameSync(path, aside)
+    console.warn(`[downloads] loadManifest: unreadable manifest moved to ${aside}, starting empty`)
+  } catch (err) {
+    console.warn(`[downloads] loadManifest: unreadable manifest at ${path} could not be moved aside:`, err)
   }
   return { version: 1, tracks: {} }
 }
 
+// Atomic: temp file in the same folder, then rename. A crash or power loss
+// mid-write leaves either the old or the new manifest, never a torn one.
 function saveManifest(m: Manifest): void {
   const path = getManifestPath()
-  writeFileSync(path, JSON.stringify(m, null, 2), 'utf-8')
+  const tmp = `${path}.tmp`
+  writeFileSync(tmp, JSON.stringify(m, null, 2), 'utf-8')
+  renameSync(tmp, path)
+}
+
+// True when a manifest extension names a finished audio file (entries
+// adopted from a `.part` file by older versions don't).
+function entryExtOk(ext: string): boolean {
+  return AUDIO_EXTS.has(ext)
 }
 
 function getThumbsDir(): string {
@@ -304,8 +352,9 @@ export function getCachedFilePath(videoId: string): string | null {
   if (!entry) return null
   const cacheDir = getCacheDir()
   const expected = join(cacheDir, `${videoId}.${entry.ext}`)
-  if (existsSync(expected)) return expected
-  // Manifest's extension drifted? Try the actual file.
+  if (entryExtOk(entry.ext) && existsSync(expected)) return expected
+  // Manifest's extension drifted (or points at a partial file)? Try the
+  // actual finished file.
   const stillThere = findCachedFile(cacheDir, videoId)
   if (stillThere) {
     const newExt = stillThere.slice(videoId.length + 1)
@@ -341,7 +390,7 @@ export function getDownloadedStatus(videoIds: string[]): string[] {
     const entry = m.tracks[id]
     if (!entry) continue
     const expected = join(cacheDir, `${id}.${entry.ext}`)
-    if (existsSync(expected)) {
+    if (entryExtOk(entry.ext) && existsSync(expected)) {
       out.push(id)
       continue
     }
@@ -368,17 +417,48 @@ export function getDownloadedStatus(videoIds: string[]): string[] {
   return out
 }
 
-// Finds any cached file in `dir` whose name starts with `<id>.` (case-
-// sensitive — videoIds are case-sensitive). Returns just the file name,
-// or null if none. Used by status/path lookups to survive a drifting
-// manifest extension.
+// Finds the finished audio file `<id>.<ext>` in `dir` (case-sensitive —
+// videoIds are case-sensitive; partial files never count). Returns just
+// the file name, or null if none. Used by status/path lookups to survive a
+// drifting manifest extension, and after a download. Several candidates
+// (re-downloaded in another container): the newest wins.
 function findCachedFile(dir: string, id: string): string | null {
   try {
-    const files = readdirSync(dir)
-    const found = files.find((f) => f.startsWith(`${id}.`))
-    return found ?? null
+    return finishedAudioFile(readdirSync(dir), id, (a, b) => mtimeOf(join(dir, b)) - mtimeOf(join(dir, a)))
   } catch {
     return null
+  }
+}
+
+function mtimeOf(path: string): number {
+  try {
+    return statSync(path).mtimeMs
+  } catch {
+    return 0
+  }
+}
+
+// File size, or -1 when it can't be read.
+function sizeOf(path: string): number {
+  try {
+    return statSync(path).size
+  } catch {
+    return -1
+  }
+}
+
+// Removes the partial files yt-dlp left for `id`.
+function removePartials(dir: string, id: string): void {
+  try {
+    for (const f of partialFilesFor(readdirSync(dir), id)) {
+      try {
+        unlinkSync(join(dir, f))
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -479,26 +559,48 @@ export function verifyCache(): CacheVerifyResult {
   // Scan disk first — anything that matches "<11 char id>.<ext>" is a
   // candidate audio file. Anything else (manifest.json, thumbs/, etc.)
   // is ignored.
+  // Only finished audio files (`<id>.<known audio ext>`) count: a `.part`
+  // left by a cut-off download is not a track. Partial files older than a
+  // day whose track is not downloading right now are removed.
   const onDisk = new Set<string>()
   const fileByIdOnDisk = new Map<string, string>()
+  const now = Date.now()
   try {
     for (const name of readdirSync(cacheDir)) {
-      const dot = name.indexOf('.')
-      if (dot !== 11) continue // YouTube ids are always 11 chars
-      const id = name.slice(0, dot)
-      // Filter junk like "manifest.json" — alphabetic-only first chars
-      // exist in real ids, but ".json" extension is a giveaway.
-      const ext = name.slice(dot + 1)
-      if (ext === 'json') continue
-      onDisk.add(id)
-      fileByIdOnDisk.set(id, name)
+      const partialId = partialFileId(name)
+      if (partialId) {
+        const full = join(cacheDir, name)
+        const busy = runningProcesses.has(partialId) || inflightDownloads.has(partialId)
+        if (!busy && now - mtimeOf(full) > STALE_PARTIAL_MS) {
+          try {
+            unlinkSync(full)
+            console.warn(`[downloads] verifyCache: stale partial ${name} removed`)
+          } catch {
+            // ignore
+          }
+        }
+        continue
+      }
+      const parsed = parseAudioFileName(name)
+      if (!parsed || onDisk.has(parsed.id)) continue
+      onDisk.add(parsed.id)
+      fileByIdOnDisk.set(parsed.id, findCachedFile(cacheDir, parsed.id) ?? name)
     }
   } catch (err) {
     console.warn('[downloads] verifyCache: readdir failed:', err)
   }
 
-  // Drop manifest entries whose file is missing on disk.
+  // Drop manifest entries whose file is missing on disk; point entries at
+  // the real file when their extension names another one (an adopted
+  // `.part` from an older version, a re-download in another container).
   for (const id of Object.keys(m.tracks)) {
+    const onDiskName = fileByIdOnDisk.get(id)
+    const diskExt = onDiskName ? onDiskName.slice(id.length + 1) : null
+    if (onDiskName && diskExt && m.tracks[id].ext !== diskExt) {
+      console.warn(`[downloads] verifyCache: ${id} ext "${m.tracks[id].ext}" -> "${diskExt}"`)
+      m.tracks[id] = { ...m.tracks[id], ext: diskExt, sizeBytes: Math.max(0, sizeOf(join(cacheDir, onDiskName))) }
+      mutated = true
+    }
     if (!onDisk.has(id)) {
       console.warn(`[downloads] verifyCache: dead entry ${id} → removed`)
       delete m.tracks[id]
@@ -514,13 +616,9 @@ export function verifyCache(): CacheVerifyResult {
     if (m.tracks[id]) continue
     const name = fileByIdOnDisk.get(id) ?? ''
     const ext = name.slice(id.length + 1)
-    let sizeBytes = 0
-    try {
-      sizeBytes = readFileSync(join(cacheDir, name)).byteLength
-    } catch {
-      // not readable — skip
-      continue
-    }
+    const sizeBytes = sizeOf(join(cacheDir, name))
+    // not readable — skip
+    if (sizeBytes < 0) continue
     console.warn(`[downloads] verifyCache: orphan ${name} → adopted as ${id}`)
     m.tracks[id] = {
       videoId: id,
@@ -630,13 +728,39 @@ function formatSelectorFor(q: AudioQuality): string {
 // percentage line during the actual byte transfer (0–100). The caller
 // uses it to drive a progress ring in the UI; we never read the value
 // back, only forward it.
-export async function downloadOne(
+//
+// A download of the same track already running is joined, not repeated.
+// `owner`: the bulk batch starting it; the batch's cancel kills only the
+// processes it started (see cancelBulkDownloads).
+export function downloadOne(
+  info: TrackInfo,
+  browser: string,
+  onProgress?: (percent: number) => void,
+  owner?: DownloadBatch
+): Promise<DownloadedTrack> {
+  try {
+    // The id becomes a file name and a yt-dlp argument.
+    assertVideoId(info.videoId)
+  } catch (err) {
+    return Promise.reject(err)
+  }
+  const id = info.videoId
+  const running = inflightDownloads.get(id)
+  if (running) return running
+  if (owner) owner.current = id
+  const run = doDownloadOne(info, browser, onProgress).finally(() => {
+    if (inflightDownloads.get(id) === run) inflightDownloads.delete(id)
+    if (owner && owner.current === id) owner.current = null
+  })
+  inflightDownloads.set(id, run)
+  return run
+}
+
+async function doDownloadOne(
   info: TrackInfo,
   browser: string,
   onProgress?: (percent: number) => void
 ): Promise<DownloadedTrack> {
-  // The id becomes a file name and a yt-dlp argument.
-  assertVideoId(info.videoId)
   const cacheDir = getCacheDir()
   // Already downloaded? short-circuit — we don't re-download to a higher
   // quality if the user bumps the preset later. They can delete + redownload
@@ -686,29 +810,22 @@ export async function downloadOne(
       info.videoId
     )
   } catch (err) {
-    // If a kill cancelled the download, sweep up any partial file yt-dlp
-    // left on disk so the user doesn't end up with a 30%-of-a-track
-    // playable file. yt-dlp normally writes `<id>.<ext>.part` during
-    // transfer and only renames on success; killing mid-flight leaves
-    // the .part behind.
-    if ((err as { cancelled?: boolean }).cancelled) {
-      try {
-        for (const f of readdirSync(cacheDir)) {
-          if (f.startsWith(`${info.videoId}.`)) {
-            try { unlinkSync(join(cacheDir, f)) } catch { /* ignore */ }
-          }
-        }
-      } catch { /* ignore */ }
-    }
+    // Any failure (a cancel, a dropped connection, a yt-dlp error) sweeps
+    // the partial files yt-dlp left (`<id>.<ext>.part`, `.ytdl`,
+    // fragments), so nothing half-downloaded is ever taken for a track.
+    // Finished files of the track are not touched.
+    removePartials(cacheDir, info.videoId)
     throw err
   }
 
-  // yt-dlp picked the extension itself — find the file it wrote.
-  const written = readdirSync(cacheDir).find((f) => f.startsWith(`${info.videoId}.`))
+  // yt-dlp picked the extension itself — find the file it wrote (a
+  // finished audio file only; the newest if an older one in another
+  // container is still there).
+  const written = findCachedFile(cacheDir, info.videoId)
   if (!written) throw new Error('yt-dlp returned but no file was written')
   const ext = written.slice(info.videoId.length + 1)
   const fullPath = join(cacheDir, written)
-  const sizeBytes = readFileSync(fullPath).byteLength
+  const sizeBytes = Math.max(0, sizeOf(fullPath))
 
   // Pull the cover down to disk too so playback (and the playlist UI for
   // already-downloaded tracks) is independent of Google CDN throttling.
@@ -784,26 +901,56 @@ export async function downloadMany(
   ) => void,
   onTrackPercent?: (videoId: string, percent: number) => void
 ): Promise<DownloadManySummary> {
-  // Reset the cancellation flag for this batch — a previous bulk that
-  // was cancelled would otherwise refuse to run anything for the next.
-  bulkCancelled = false
+  // This batch's own cancel flag: a batch started right after a cancel
+  // can't revive the cancelled one, and the cancelled one can't stop it.
+  const batch = batches.start()
+  try {
+    return await runBatch(batch, tracks, browser, onProgress, onTrackPercent)
+  } finally {
+    batches.finish(batch)
+  }
+}
+
+async function runBatch(
+  batch: DownloadBatch,
+  tracks: TrackInfo[],
+  browser: string,
+  onProgress: (
+    done: number,
+    total: number,
+    current: TrackInfo,
+    errored: boolean,
+    errorReason?: string
+  ) => void,
+  onTrackPercent?: (videoId: string, percent: number) => void
+): Promise<DownloadManySummary> {
   const total = tracks.length
   let done = 0
   let ok = 0
   const failed: DownloadManySummary['failed'] = []
   console.log(`[downloads] downloadMany: starting batch of ${total}`)
   for (const t of tracks) {
-    // Honour a bulk-cancel between tracks. The currently-running yt-dlp
-    // was killed in cancelAllDownloads; we just need to stop dispatching
-    // new ones.
-    if (bulkCancelled) {
+    // Honour a bulk-cancel between tracks. The yt-dlp this batch was
+    // running was killed in cancelBulkDownloads; we just need to stop
+    // dispatching new ones.
+    if (batch.cancelled) {
       console.log(`[downloads] downloadMany: cancelled at ${done}/${total}`)
       break
     }
     let errored = false
     let reason: string | undefined
     try {
-      await downloadOne(t, browser, (pct) => onTrackPercent?.(t.videoId, pct))
+      // A cancel ends the wait at once, also on a download this batch
+      // only joined (a row download of the same track keeps running), or
+      // while the cover of a finished one is still being fetched.
+      const outcome = await Promise.race([
+        downloadOne(t, browser, (pct) => onTrackPercent?.(t.videoId, pct), batch).then(() => 'done' as const),
+        batch.whenCancelled.then(() => 'cancelled' as const)
+      ])
+      if (outcome === 'cancelled') {
+        console.log(`[downloads] downloadMany: cancelled at ${done}/${total}`)
+        break
+      }
       ok++
     } catch (err) {
       errored = true
