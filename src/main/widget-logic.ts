@@ -14,7 +14,15 @@ export interface WidgetSettings {
   hideOnPause: boolean
   scale: number
   plate: number
-  accent: 'cover' | 'brand'
+  accent: 'cover' | 'brand' | 'custom'
+  accentColor: string
+  accentGradient: boolean
+  accentColor2: string
+  plateMode: 'cover' | 'custom'
+  plateColor: string
+  plateGradient: boolean
+  plateColor2: string
+  plateAngle: number
 }
 
 export interface WidgetNowPlaying {
@@ -41,7 +49,15 @@ export const WIDGET_DEFAULTS: WidgetSettings = {
   hideOnPause: true,
   scale: 100,
   plate: 85,
-  accent: 'cover'
+  accent: 'cover',
+  accentColor: '#c97df6',
+  accentGradient: false,
+  accentColor2: '#ff6dc8',
+  plateMode: 'cover',
+  plateColor: '#16141c',
+  plateGradient: false,
+  plateColor2: '#2a1838',
+  plateAngle: 135
 }
 
 // OBS source size at scale 100: the widget box plus a 20 px margin on
@@ -76,7 +92,13 @@ function oneOf<T extends string>(v: unknown, allowed: readonly T[]): T | undefin
 }
 
 const SHOW_MODES = ['always', 'onChange'] as const
-const ACCENTS = ['cover', 'brand'] as const
+const ACCENTS = ['cover', 'brand', 'custom'] as const
+const PLATE_MODES = ['cover', 'custom'] as const
+
+// '#rrggbb' (any case) → lower-case; anything else → undefined.
+export function normalizeHex(v: unknown): string | undefined {
+  return typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) ? v.toLowerCase() : undefined
+}
 
 // One field's value, normalized; undefined when the value is unusable.
 function fieldValue(key: keyof WidgetSettings, v: unknown): unknown {
@@ -87,6 +109,15 @@ function fieldValue(key: keyof WidgetSettings, v: unknown): unknown {
       return oneOf(v, SHOW_MODES)
     case 'accent':
       return oneOf(v, ACCENTS)
+    case 'plateMode':
+      return oneOf(v, PLATE_MODES)
+    case 'accentColor':
+    case 'accentColor2':
+    case 'plateColor':
+    case 'plateColor2':
+      return normalizeHex(v)
+    case 'plateAngle':
+      return stepped(v, 0, 345, 15)
     case 'holdSec':
       return stepped(v, 5, 30, 1)
     case 'scale':
@@ -211,13 +242,62 @@ export function sanitizeSpectrum(raw: unknown): number[] | null {
   return out
 }
 
+// A now-playing state with a second cover to try when the first fails to
+// load (see resolveWidgetCovers). Both are in the renderer's form
+// (https or media://thumb/<id>) until statePayload rewrites them.
+export type WidgetStateIn = WidgetNowPlaying & { coverFallback?: string }
+
+// googleusercontent / ggpht covers carry their size in a `=wN-hN` suffix:
+// ask for the 544 px one (the cover view shows 300 px). Other hosts → ''.
+export function hiResCover(url: unknown): string {
+  if (typeof url !== 'string' || !/^https:\/\/[^/]*(googleusercontent\.com|ggpht\.com)\//.test(url)) return ''
+  return url.replace(/=w\d+-h\d+/, '=w544-h544')
+}
+
+export interface DownloadedCoverInfo {
+  // The https thumbnail the downloads manifest kept, or null.
+  original: string | null
+  // A cached local thumbnail exists (served as /cover/<id>).
+  hasThumb: boolean
+}
+
+// Downloaded tracks come with the cached 120 px thumb (media://thumb/<id>);
+// when the manifest still knows the original googleusercontent URL, the
+// page gets its big variant and the local file only as a fallback. An
+// https cover of a downloaded track gets the local file as its fallback.
+// `lookup` reads the downloads manifest (electron side); errors count as
+// "nothing known".
+export function resolveWidgetCovers(
+  np: WidgetNowPlaying,
+  lookup: (videoId: string) => DownloadedCoverInfo
+): WidgetStateIn {
+  const info = (id: string): DownloadedCoverInfo => {
+    try {
+      return lookup(id)
+    } catch {
+      return { original: null, hasThumb: false }
+    }
+  }
+  const local = /^media:\/\/thumb\/([\w-]{11})$/.exec(np.cover)
+  if (local) {
+    const hi = hiResCover(info(local[1]).original)
+    return hi ? { ...np, cover: hi, coverFallback: np.cover } : { ...np, coverFallback: '' }
+  }
+  if (/^https:\/\//i.test(np.cover) && info(np.id).hasThumb) {
+    return { ...np, coverFallback: `media://thumb/${np.id}` }
+  }
+  return { ...np, coverFallback: '' }
+}
+
 // What the page receives as `event: state`.
 export function statePayload(
-  np: WidgetNowPlaying | null,
+  np: WidgetStateIn | null,
   at: number
-): (WidgetNowPlaying & { at: number }) | null {
+): (WidgetNowPlaying & { coverFallback: string; at: number }) | null {
   if (!np) return null
-  return { ...np, cover: rewriteCover(np.cover), at }
+  const cover = rewriteCover(np.cover)
+  const fb = rewriteCover(np.coverFallback ?? '')
+  return { ...np, cover, coverFallback: fb !== cover ? fb : '', at }
 }
 
 // One Server-Sent Events frame. JSON never contains a raw newline, but the

@@ -12,6 +12,9 @@ import {
   normalizeWidgetPort,
   normalizeWidgetSettings,
   portCandidates,
+  hiResCover,
+  normalizeHex,
+  resolveWidgetCovers,
   rewriteCover,
   sanitizeNowPlaying,
   sanitizeSpectrum,
@@ -36,7 +39,15 @@ import {
     hideOnPause: true,
     scale: 100,
     plate: 85,
-    accent: 'cover'
+    accent: 'cover',
+    accentColor: '#c97df6',
+    accentGradient: false,
+    accentColor2: '#ff6dc8',
+    plateMode: 'cover',
+    plateColor: '#16141c',
+    plateGradient: false,
+    plateColor2: '#2a1838',
+    plateAngle: 135
   })
   const g = normalizeWidgetSettings({
     enabled: 'yes',
@@ -49,6 +60,14 @@ import {
     scale: NaN,
     plate: Infinity,
     accent: 'red',
+    accentColor: 'violet',
+    accentGradient: 'yes',
+    accentColor2: '#12345',
+    plateMode: 'glass',
+    plateColor: '#zzzzzz',
+    plateGradient: 1,
+    plateColor2: 0x2a1838,
+    plateAngle: 'diagonal',
     extra: 42
   })
   assert.deepEqual(g, WIDGET_DEFAULTS)
@@ -75,6 +94,44 @@ import {
   assert.equal(n({ accent: 'brand' }).accent, 'brand')
   assert.equal(n({ enabled: true }).enabled, true)
   assert.equal(n({ showNext: false }).showNext, false)
+}
+
+// Custom colours: hex lower-cased, invalid -> default, angle on the 15 deg grid.
+{
+  const n = (o) => normalizeWidgetSettings(o)
+  assert.equal(n({ accent: 'custom' }).accent, 'custom')
+  assert.equal(n({ plateMode: 'custom' }).plateMode, 'custom')
+  assert.equal(n({ accentColor: '#FF00AA' }).accentColor, '#ff00aa')
+  assert.equal(n({ accentColor2: '#00ff00' }).accentColor2, '#00ff00')
+  assert.equal(n({ plateColor: '#ABCDEF' }).plateColor, '#abcdef')
+  assert.equal(n({ plateColor2: '#010203' }).plateColor2, '#010203')
+  for (const bad of ['#fff', 'ff00aa', '#ff00aa ', ' #ff00aa', '#gg0000', 'red', 123, null, '#ff00aa00']) {
+    assert.equal(n({ accentColor: bad }).accentColor, '#c97df6', `accentColor ${String(bad)}`)
+    assert.equal(n({ plateColor: bad }).plateColor, '#16141c', `plateColor ${String(bad)}`)
+  }
+  assert.equal(n({ accentGradient: true }).accentGradient, true)
+  assert.equal(n({ plateGradient: true }).plateGradient, true)
+  assert.equal(n({ plateAngle: 0 }).plateAngle, 0)
+  assert.equal(n({ plateAngle: 90 }).plateAngle, 90)
+  assert.equal(n({ plateAngle: 97 }).plateAngle, 90)
+  assert.equal(n({ plateAngle: 98 }).plateAngle, 105)
+  assert.equal(n({ plateAngle: 360 }).plateAngle, 345)
+  assert.equal(n({ plateAngle: -30 }).plateAngle, 0)
+  assert.equal(n({ plateAngle: NaN }).plateAngle, 135)
+  assert.equal(normalizeHex('#AbCdEf'), '#abcdef')
+  assert.equal(normalizeHex('#abc'), undefined)
+  // An old saved config (round 1, no colour fields) -> today's look.
+  const old = n({ enabled: true, view: 'strip', accent: 'brand', plate: 60 })
+  assert.equal(old.accent, 'brand')
+  assert.equal(old.plateMode, 'cover')
+  assert.equal(old.accentGradient, false)
+  assert.equal(old.plateGradient, false)
+  assert.equal(old.plateAngle, 135)
+  // Merge: a bad colour keeps the current one.
+  const cur = n({ accent: 'custom', accentColor: '#112233' })
+  assert.equal(mergeWidgetSettings(cur, { accentColor: 'nope' }).accentColor, '#112233')
+  assert.equal(mergeWidgetSettings(cur, { accentColor: '#AA0000' }).accentColor, '#aa0000')
+  assert.equal(mergeWidgetSettings(cur, { plateAngle: 50 }).plateAngle, 45)
 }
 
 // Merge: only known keys, garbage keeps the current value, result normalized.
@@ -207,6 +264,65 @@ import {
   assert.equal(p.at, 1234)
   assert.equal(np.cover, 'media://thumb/dQw4w9WgXcQ', 'input not mutated')
   assert.equal(statePayload(null, 1), null)
+}
+
+// Covers of downloaded tracks: the big original first, the local thumb as
+// the fallback; https covers of downloaded tracks get the local fallback.
+{
+  const ID = 'dQw4w9WgXcQ'
+  const base = sanitizeNowPlaying({
+    id: ID,
+    title: 'S',
+    artist: 'A',
+    cover: `media://thumb/${ID}`,
+    duration: 10,
+    position: 1,
+    paused: false,
+    accent: '#123456',
+    next: null
+  })
+  const gu = 'https://lh3.googleusercontent.com/abc=w120-h120-l90-rj'
+  assert.equal(hiResCover(gu), 'https://lh3.googleusercontent.com/abc=w544-h544-l90-rj')
+  assert.equal(hiResCover('https://yt3.ggpht.com/x=w60-h60'), 'https://yt3.ggpht.com/x=w544-h544')
+  assert.equal(hiResCover('https://i.ytimg.com/vi/x/hqdefault.jpg'), '')
+  assert.equal(hiResCover(null), '')
+  const look = (map) => (id) => map[id] ?? { original: null, hasThumb: false }
+
+  // media://thumb + googleusercontent original -> big cover, local fallback.
+  const a = resolveWidgetCovers(base, look({ [ID]: { original: gu, hasThumb: true } }))
+  assert.equal(a.cover, 'https://lh3.googleusercontent.com/abc=w544-h544-l90-rj')
+  assert.equal(a.coverFallback, `media://thumb/${ID}`)
+  const pa = statePayload(a, 5)
+  assert.equal(pa.cover, 'https://lh3.googleusercontent.com/abc=w544-h544-l90-rj')
+  assert.equal(pa.coverFallback, `/cover/${ID}`)
+  assert.equal(base.cover, `media://thumb/${ID}`, 'input not mutated')
+
+  // media://thumb + i.ytimg original (or none) -> local file as before, no fallback.
+  const b = resolveWidgetCovers(base, look({ [ID]: { original: 'https://i.ytimg.com/vi/x/hq.jpg', hasThumb: true } }))
+  assert.equal(statePayload(b, 5).cover, `/cover/${ID}`)
+  assert.equal(statePayload(b, 5).coverFallback, '')
+  const c = resolveWidgetCovers(base, look({}))
+  assert.equal(statePayload(c, 5).cover, `/cover/${ID}`)
+  assert.equal(statePayload(c, 5).coverFallback, '')
+  // A throwing lookup counts as "nothing known".
+  const d = resolveWidgetCovers(base, () => {
+    throw new Error('manifest')
+  })
+  assert.equal(statePayload(d, 5).cover, `/cover/${ID}`)
+
+  // https cover of a downloaded track -> local fallback; not downloaded -> none.
+  const web = { ...base, cover: 'https://lh3.googleusercontent.com/abc=w544-h544' }
+  const e = resolveWidgetCovers(web, look({ [ID]: { original: gu, hasThumb: true } }))
+  assert.equal(statePayload(e, 5).cover, web.cover)
+  assert.equal(statePayload(e, 5).coverFallback, `/cover/${ID}`)
+  const f = resolveWidgetCovers(web, look({}))
+  assert.equal(statePayload(f, 5).coverFallback, '')
+  // No cover at all.
+  const g = resolveWidgetCovers({ ...base, cover: '' }, look({ [ID]: { original: gu, hasThumb: true } }))
+  assert.equal(statePayload(g, 5).cover, '')
+  assert.equal(statePayload(g, 5).coverFallback, '')
+  // Plain state without a fallback field still works.
+  assert.equal(statePayload(base, 5).coverFallback, '')
 }
 
 // Spectrum: exactly 32 finite numbers, clamped and rounded.

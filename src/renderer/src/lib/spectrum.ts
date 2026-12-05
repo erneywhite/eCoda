@@ -11,7 +11,6 @@ export const BAND_MAX_HZ = 16000
 // -30 dB, so every bar was pinned at the top.
 export const ANALYSER_MIN_DB = -85
 export const ANALYSER_MAX_DB = -20
-const BYTES_PER_DB = 255 / (ANALYSER_MAX_DB - ANALYSER_MIN_DB)
 
 export function zeroBands(bandCount = BAND_COUNT): number[] {
   return new Array<number>(bandCount).fill(0)
@@ -47,13 +46,41 @@ export function toBands(bytes: ArrayLike<number>, sampleRate: number, bandCount 
 }
 
 // The analyser taps the graph after element.volume, so the bars would shrink
-// with the volume slider. Adds back -20·log10(gain) dB on the analyser's byte
-// scale. Silent bands (0) stay 0; gain ≈ 0 (or muted, passed as 0) → zeros.
-export function compensateVolume(bands: readonly number[], gain: number): number[] {
-  if (!(gain > 0.001)) return bands.map(() => 0)
-  const add = gain >= 1 ? 0 : -20 * Math.log10(gain) * BYTES_PER_DB
-  return bands.map((v) => {
-    if (!(v > 0)) return 0
-    return Math.max(0, Math.min(255, Math.round(v + add)))
-  })
+// with the volume slider, and quiet bands would fall below minDecibels and be
+// lost before any later correction could add them back. Instead the
+// analyser's dB window moves down by the master gain: -85..-20 dB at full
+// volume becomes -85+20·log10(g)..-20+20·log10(g) at gain g, so the bytes
+// come out the same at any volume. Gain is clamped to 1e-3..1.
+export const MIN_ANALYSER_GAIN = 1e-3
+
+export function analyserRange(gain: number): { min: number; max: number } {
+  const g = Number.isFinite(gain) ? Math.min(1, Math.max(MIN_ANALYSER_GAIN, gain)) : 1
+  const shift = 20 * Math.log10(g)
+  // Rounded to 0.01 dB so float noise doesn't count as a change.
+  const r = (v: number): number => Math.round(v * 100) / 100
+  return { min: r(ANALYSER_MIN_DB + shift), max: r(ANALYSER_MAX_DB + shift) }
+}
+
+// Muted or (almost) zero gain: nothing to show, the page gets zeros.
+export function spectrumSilent(gain: number, muted: boolean): boolean {
+  return muted || !(gain > MIN_ANALYSER_GAIN)
+}
+
+// Writes a range to an AnalyserNode-like object. The setters throw
+// IndexSizeError whenever min >= max at any step, so the order matters:
+// moving the window up past the current max sets max first, otherwise min
+// goes first. Returns false when the node already has this range.
+export function applyAnalyserRange(
+  node: { minDecibels: number; maxDecibels: number },
+  range: { min: number; max: number }
+): boolean {
+  if (node.minDecibels === range.min && node.maxDecibels === range.max) return false
+  if (range.min >= node.maxDecibels) {
+    node.maxDecibels = range.max
+    node.minDecibels = range.min
+  } else {
+    node.minDecibels = range.min
+    node.maxDecibels = range.max
+  }
+  return true
 }

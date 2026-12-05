@@ -35,11 +35,32 @@
     U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
-/* Lets the accent colour crossfade. */
+/* Registered so colour changes crossfade (accent, its gradient end, the
+   custom plate colours and angle). */
 @property --accent {
   syntax: '<color>';
   inherits: true;
   initial-value: #c97df6;
+}
+@property --accent2 {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #c97df6;
+}
+@property --plate-c1 {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #0e0f13;
+}
+@property --plate-c2 {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #0e0f13;
+}
+@property --plate-angle {
+  syntax: '<angle>';
+  inherits: true;
+  initial-value: 135deg;
 }
 
 html,
@@ -65,8 +86,18 @@ body {
   top: 20px;
   transform-origin: top left;
   --accent: #c97df6;
+  --accent2: #c97df6;
   --plate: 0.85;
-  transition: --accent 400ms ease;
+  --plate-c1: #0e0f13;
+  --plate-c2: #0e0f13;
+  --plate-angle: 135deg;
+  --plate-bg: linear-gradient(var(--plate-angle), var(--plate-c1), var(--plate-c2));
+  transition:
+    --accent 400ms ease,
+    --accent2 400ms ease,
+    --plate-c1 400ms ease,
+    --plate-c2 400ms ease,
+    --plate-angle 400ms ease;
 }
 
 img {
@@ -166,19 +197,21 @@ img.off {
 
 .bar {
   display: block;
-  background: var(--accent);
+  background-color: var(--accent);
   border-radius: 2px;
   transform-origin: bottom;
   transform: scaleY(0.06);
   will-change: transform;
+  /* Per-bar gradient colours are set inline and crossfade too. */
+  transition: background-color 400ms ease;
 }
 
+/* Full track width, revealed by clip-path: with an accent gradient the end
+   colour shows only near the end of the track. */
 .fill {
   height: 100%;
-  background: var(--accent);
-  transform-origin: left;
-  transform: scaleX(0);
-  will-change: transform;
+  background: linear-gradient(90deg, var(--accent), var(--accent2));
+  clip-path: inset(0 100% 0 0);
 }
 
 /* Backplate layer: opacity follows the «Подложка» setting. */
@@ -208,6 +241,19 @@ img.off {
   position: absolute;
   inset: 0;
   background: rgba(10, 12, 16, 0.55);
+}
+
+/* The user's own plate colour (card): fades in over the blurred cover. */
+.pfill {
+  position: absolute;
+  inset: 0;
+  background: var(--plate-bg);
+  opacity: 0;
+  transition: opacity 400ms ease;
+}
+
+.plate-custom .pfill {
+  opacity: 1;
 }
 
 /* ---- card (500 x 140) -------------------------------------------------- */
@@ -312,7 +358,7 @@ img.off {
 
 .v-strip .plate {
   border-radius: 14px;
-  background: rgb(14, 15, 19);
+  background: var(--plate-bg);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
 }
 
@@ -444,7 +490,7 @@ img.off {
   position: absolute;
   inset: 0;
   border-radius: 12px;
-  background: rgb(14, 15, 19);
+  background: var(--plate-bg);
   opacity: var(--plate);
 }
 
@@ -510,6 +556,42 @@ img.off {
   color: #e4e7ee;
 }
 
+/* ---- dark text on a light custom plate (never the text view) -------------- */
+
+.title,
+.artist,
+.time,
+.next,
+.next b,
+.v-strip .line {
+  transition: color 400ms ease;
+}
+
+#stage.dark-text .w:not(.v-text) .title {
+  color: #14121a;
+}
+
+#stage.dark-text .w:not(.v-text) .artist,
+#stage.dark-text .w:not(.v-text) .time,
+#stage.dark-text .w:not(.v-text) .next,
+#stage.dark-text .v-strip .line {
+  color: rgba(20, 18, 26, 0.7);
+}
+
+#stage.dark-text .w:not(.v-text) .next b {
+  color: rgba(20, 18, 26, 0.88);
+}
+
+#stage.dark-text .v-card .track,
+#stage.dark-text .v-strip .track,
+#stage.dark-text .v-strip .divider {
+  background: rgba(20, 18, 26, 0.16);
+}
+
+#stage.dark-text .v-cover .next {
+  border-top-color: rgba(20, 18, 26, 0.15);
+}
+
 /* ---- reduced motion: every change is instant --------------------------- */
 
 @media (prefers-reduced-motion: reduce) {
@@ -517,7 +599,15 @@ img.off {
   .w,
   .content,
   .content.in,
-  .bd {
+  .bd,
+  .pfill,
+  .bar,
+  .title,
+  .artist,
+  .time,
+  .next,
+  .next b,
+  .v-strip .line {
     transition: none !important;
   }
 }

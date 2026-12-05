@@ -65,7 +65,15 @@
   import { uniqueBy, uniqueSectionItems } from './lib/unique'
   import { normalizeStartTab, startEntry, type StartTab } from './lib/start-tab'
   import { updateDot, updateView, type UpdateAction } from './lib/update-view'
-  import { ANALYSER_MAX_DB, ANALYSER_MIN_DB, compensateVolume, toBands, zeroBands } from './lib/spectrum'
+  import {
+    ANALYSER_MAX_DB,
+    ANALYSER_MIN_DB,
+    analyserRange,
+    applyAnalyserRange,
+    spectrumSilent,
+    toBands,
+    zeroBands
+  } from './lib/spectrum'
   import {
     SPECTRUM_INTERVAL_MS,
     WIDGET_HEARTBEAT_MS,
@@ -76,9 +84,12 @@
     needsFullResend,
     nowPlayingKey,
     obsSize,
+    normalizeColorInput,
     previewFit,
     spectrumWanted,
+    swatchCss,
     widgetBase,
+    widgetColorRows,
     widgetStatusLine,
     withPosition,
     type Throttle,
@@ -2083,10 +2094,23 @@
     if (!an || !ctx) return
     const buf = new Uint8Array(an.frequencyBinCount)
     const id = setInterval(() => {
-      an.getByteFrequencyData(buf)
-      const gain = muted ? 0 : sliderToGain(volume)
+      const gain = sliderToGain(volume)
+      let bands: number[]
+      if (spectrumSilent(gain, muted)) {
+        bands = zeroBands()
+      } else {
+        // The analyser sits after element.volume: its dB window follows
+        // the master gain (written only when it actually changes).
+        try {
+          applyAnalyserRange(an, analyserRange(gain))
+        } catch {
+          // a rejected range keeps the previous one; the next tick retries
+        }
+        an.getByteFrequencyData(buf)
+        bands = toBands(buf, ctx.sampleRate)
+      }
       try {
-        window.api.widget.pushSpectrum(compensateVolume(toBands(buf, ctx.sampleRate), gain))
+        window.api.widget.pushSpectrum(bands)
       } catch {
         // main gone mid-quit: nothing to do
       }
@@ -2125,20 +2149,29 @@
     }
   }
 
-  type WidgetSliderField = 'holdSec' | 'scale' | 'plate'
-  // Sliders update the UI at once and send at most every 120 ms while
-  // dragging; the value the user lets go at is always sent.
-  function widgetSliderThrottle(field: WidgetSliderField): Throttle<number> {
-    return createThrottle<number>((v) => {
+  type WidgetSliderField = 'holdSec' | 'scale' | 'plate' | 'plateAngle'
+  type WidgetColorField = 'accentColor' | 'accentColor2' | 'plateColor' | 'plateColor2'
+  type WidgetLiveField = WidgetSliderField | WidgetColorField
+  // Sliders and colour pickers update the UI at once and send at most every
+  // 120 ms while dragging; the value the user lets go at is always sent.
+  function widgetLiveThrottle<T extends number | string>(field: WidgetLiveField): Throttle<T> {
+    return createThrottle<T>((v) => {
       void sendWidgetSlider(field, v)
     }, WIDGET_SLIDER_THROTTLE_MS)
   }
   const widgetSliders: Record<WidgetSliderField, Throttle<number>> = {
-    holdSec: widgetSliderThrottle('holdSec'),
-    scale: widgetSliderThrottle('scale'),
-    plate: widgetSliderThrottle('plate')
+    holdSec: widgetLiveThrottle<number>('holdSec'),
+    scale: widgetLiveThrottle<number>('scale'),
+    plate: widgetLiveThrottle<number>('plate'),
+    plateAngle: widgetLiveThrottle<number>('plateAngle')
   }
-  async function sendWidgetSlider(field: WidgetSliderField, v: number): Promise<void> {
+  const widgetColors: Record<WidgetColorField, Throttle<string>> = {
+    accentColor: widgetLiveThrottle<string>('accentColor'),
+    accentColor2: widgetLiveThrottle<string>('accentColor2'),
+    plateColor: widgetLiveThrottle<string>('plateColor'),
+    plateColor2: widgetLiveThrottle<string>('plateColor2')
+  }
+  async function sendWidgetSlider(field: WidgetLiveField, v: number | string): Promise<void> {
     const token = ++widgetSaveToken
     try {
       const saved = await window.api.widget.setSettings({ [field]: v } as Partial<WidgetSettings>)
@@ -2165,6 +2198,13 @@
     widgetSettings = { ...widgetSettings, [field]: v }
     widgetSliders[field].push(v)
     if (final) widgetSliders[field].flush()
+  }
+  function onWidgetColor(field: WidgetColorField, raw: string, final: boolean): void {
+    const v = normalizeColorInput(raw)
+    if (!widgetSettings || !v) return
+    widgetSettings = { ...widgetSettings, [field]: v }
+    widgetColors[field].push(v)
+    if (final) widgetColors[field].flush()
   }
 
   async function retryWidget(): Promise<void> {
@@ -2212,7 +2252,9 @@
   )
   const widgetLine = $derived(widgetStatusLine(widgetStatus))
   const WIDGET_SHOW_MODES: WidgetSettings['showMode'][] = ['always', 'onChange']
-  const WIDGET_ACCENTS: WidgetSettings['accent'][] = ['cover', 'brand']
+  const WIDGET_ACCENTS: WidgetSettings['accent'][] = ['cover', 'brand', 'custom']
+  const WIDGET_PLATE_MODES: WidgetSettings['plateMode'][] = ['cover', 'custom']
+  const widgetColorShown = $derived(widgetSettings ? widgetColorRows(widgetSettings) : null)
   const WIDGET_VIEW_LABELS: Record<WidgetView, string> = {
     card: 'settings.widget.view.card',
     strip: 'settings.widget.view.strip',
@@ -8167,6 +8209,103 @@
                     {/each}
                   </div>
                 {/snippet}
+                {#snippet widgetPlateModeCtl()}
+                  <div class="seg">
+                    {#each WIDGET_PLATE_MODES as m (m)}
+                      <button
+                        class="seg-btn"
+                        class:active={widgetSettings?.plateMode === m}
+                        aria-pressed={widgetSettings?.plateMode === m}
+                        onclick={() => void changeWidget({ plateMode: m })}
+                      >
+                        {t('settings.widget.plateMode.' + m)}
+                      </button>
+                    {/each}
+                  </div>
+                {/snippet}
+                {#snippet widgetColorInput(field: 'accentColor' | 'accentColor2' | 'plateColor' | 'plateColor2', label: string)}
+                  <input
+                    type="color"
+                    class="widget-color"
+                    aria-label={label}
+                    title={label}
+                    value={widgetSettings?.[field] ?? '#000000'}
+                    oninput={(e) => onWidgetColor(field, (e.currentTarget as HTMLInputElement).value, false)}
+                    onchange={(e) => onWidgetColor(field, (e.currentTarget as HTMLInputElement).value, true)}
+                  />
+                {/snippet}
+                {#snippet widgetColorPair(
+                  c1: 'accentColor' | 'plateColor',
+                  c2: 'accentColor2' | 'plateColor2',
+                  gradField: 'accentGradient' | 'plateGradient',
+                  label1: string,
+                  label2: string
+                )}
+                  {@const grad = !!widgetSettings?.[gradField]}
+                  <div class="widget-colors">
+                    {@render widgetColorInput(c1, label1)}
+                    {#if grad}
+                      <span class="widget-color-arrow" aria-hidden="true">→</span>
+                      {@render widgetColorInput(c2, label2)}
+                    {/if}
+                    <span class="widget-grad">
+                      <span class="widget-grad-label">{t('settings.widget.gradient')}</span>
+                      {@render switchBtn(grad, t('settings.widget.gradient'), false, () =>
+                        void changeWidget({ [gradField]: !grad } as Partial<WidgetSettings>)
+                      )}
+                    </span>
+                  </div>
+                {/snippet}
+                {#snippet widgetAccentColorCtl()}
+                  {@render widgetColorPair(
+                    'accentColor',
+                    'accentColor2',
+                    'accentGradient',
+                    t('settings.widget.color1'),
+                    t('settings.widget.color2')
+                  )}
+                {/snippet}
+                {#snippet widgetPlateColorCtl()}
+                  {@render widgetColorPair(
+                    'plateColor',
+                    'plateColor2',
+                    'plateGradient',
+                    t('settings.widget.color1'),
+                    t('settings.widget.color2')
+                  )}
+                {/snippet}
+                {#snippet widgetAngleCtl()}
+                  {@const angle = widgetSettings?.plateAngle ?? 135}
+                  <div class="crossfade-row widget-angle-row">
+                    <span
+                      class="widget-angle-swatch"
+                      aria-hidden="true"
+                      style:background={swatchCss(
+                        widgetSettings?.plateColor ?? '',
+                        widgetSettings?.plateColor2 ?? '',
+                        angle
+                      )}
+                    >
+                      <span class="widget-angle-arrow" style:transform="rotate({angle}deg)">↑</span>
+                    </span>
+                    <input
+                      type="range"
+                      class="crossfade-slider"
+                      aria-label={t('settings.widget.angle.title')}
+                      aria-valuetext={`${angle}°`}
+                      min="0"
+                      max="345"
+                      step="15"
+                      value={angle}
+                      oninput={(e) =>
+                        onWidgetSlider('plateAngle', Number((e.currentTarget as HTMLInputElement).value), false)}
+                      onchange={(e) =>
+                        onWidgetSlider('plateAngle', Number((e.currentTarget as HTMLInputElement).value), true)}
+                      style:--p="{(angle / 345) * 100}%"
+                    />
+                    <span class="crossfade-value widget-angle-value">{angle}°</span>
+                  </div>
+                {/snippet}
                 <section class="set-group">
                   {@render setRow(
                     t('settings.widget.title'),
@@ -8271,8 +8410,21 @@
                     )}
                     {@render setRow(t('settings.widget.hideOnPause.title'), null, widgetHideCtl)}
                     {@render setRow(t('settings.widget.scale.title'), null, widgetScaleCtl)}
+                  </section>
+                  <h4 class="set-group-label">{t('settings.widget.group.colors')}</h4>
+                  <section class="set-group">
+                    {@render setRow(t('settings.widget.accent.title'), t('settings.widget.accent.hint'), widgetAccentCtl)}
+                    {#if widgetColorShown?.accentColor}
+                      {@render setRow(t('settings.widget.accentColor.title'), null, widgetAccentColorCtl)}
+                    {/if}
+                    {@render setRow(t('settings.widget.plateMode.title'), null, widgetPlateModeCtl)}
+                    {#if widgetColorShown?.plateColor}
+                      {@render setRow(t('settings.widget.plateColor.title'), null, widgetPlateColorCtl)}
+                    {/if}
+                    {#if widgetColorShown?.plateAngle}
+                      {@render setRow(t('settings.widget.angle.title'), null, widgetAngleCtl)}
+                    {/if}
                     {@render setRow(t('settings.widget.plate.title'), t('settings.widget.plate.hint'), widgetPlateCtl)}
-                    {@render setRow(t('settings.widget.accent.title'), null, widgetAccentCtl)}
                   </section>
                   <h4 class="set-group-label">{t('settings.widget.group.obs')}</h4>
                   <section class="set-group">
@@ -11645,6 +11797,73 @@
     align-self: center;
     margin-top: 0;
     white-space: nowrap;
+  }
+  /* Colour pickers: a rounded swatch, no native frame. */
+  .widget-colors {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+  }
+  .widget-colors .widget-color {
+    flex: 0 0 auto;
+    width: 40px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 8px;
+    background: none;
+    cursor: pointer;
+  }
+  .widget-colors .widget-color:hover {
+    border-color: rgba(255, 255, 255, 0.4);
+  }
+  .widget-color::-webkit-color-swatch-wrapper {
+    padding: 2px;
+  }
+  .widget-color::-webkit-color-swatch {
+    border: none;
+    border-radius: 6px;
+  }
+  .widget-color-arrow {
+    color: var(--ink-3);
+    font-size: 0.85rem;
+  }
+  .widget-grad {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: 6px;
+  }
+  .widget-grad-label {
+    color: var(--ink-2);
+    font-size: var(--text-sm);
+  }
+  /* Direction: a small swatch with the gradient and an arrow pointing the
+     same way as the CSS angle (0° = up), then the slider. */
+  .crossfade-row.widget-angle-row {
+    width: 300px;
+    gap: 0.7rem;
+  }
+  .widget-angle-swatch {
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+  }
+  .widget-angle-arrow {
+    display: block;
+    color: #ffffff;
+    font-size: 14px;
+    line-height: 1;
+    text-shadow: 0 0 3px rgba(0, 0, 0, 0.8);
+    transition: transform var(--dur-fast) var(--ease-out);
+  }
+  .crossfade-value.widget-angle-value {
+    min-width: 44px;
   }
 
   /* ---- equalizer ---------------------------------------------------------- */

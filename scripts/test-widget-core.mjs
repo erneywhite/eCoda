@@ -8,8 +8,16 @@ import {
   BRAND_ACCENT,
   DISCONNECT_HIDE_MS,
   PAUSE_HIDE_MS,
+  DARK_PLATE,
+  DEFAULT_SETTINGS,
+  accentColors,
   accentFor,
   applyState,
+  barColors,
+  luminance,
+  mixHex,
+  plateColors,
+  textOnPlate,
   createShowModel,
   currentPosition,
   formatTime,
@@ -221,6 +229,71 @@ import {
   assert.equal(settleSwap(oldT, nextT, fresher), fresher, 'same id: latest state')
   assert.equal(settleSwap(oldT, nextT, null), nextT, 'stopped mid-swap: swap target')
   assert.equal(settleSwap(oldT, nextT, { id: 'third' }), nextT)
+}
+
+// Custom accent, gradients, plate colours, text on the plate.
+{
+  const custom = { accent: 'custom', accentColor: '#FF0000', accentGradient: false, accentColor2: '#0000ff' }
+  assert.equal(accentFor(custom, { accent: '#112233' }), '#ff0000')
+  assert.equal(accentFor({ accent: 'custom', accentColor: 'bad' }, null), BRAND_ACCENT)
+  assert.deepEqual(accentColors(custom, null), { c1: '#ff0000', c2: null })
+  assert.deepEqual(accentColors({ ...custom, accentGradient: true }, null), { c1: '#ff0000', c2: '#0000ff' })
+  // A gradient flag without the custom accent does nothing.
+  assert.deepEqual(accentColors({ accent: 'brand', accentGradient: true, accentColor2: '#0000ff' }, null), {
+    c1: BRAND_ACCENT,
+    c2: null
+  })
+  assert.deepEqual(accentColors({ accent: 'cover', accentGradient: true }, { accent: '#123456' }), {
+    c1: '#123456',
+    c2: null
+  })
+
+  assert.equal(mixHex('#000000', '#ffffff', 0), '#000000')
+  assert.equal(mixHex('#000000', '#ffffff', 1), '#ffffff')
+  assert.equal(mixHex('#000000', '#ffffff', 0.5), '#808080')
+  assert.equal(mixHex('#ff0000', '#0000ff', 2), '#0000ff')
+  assert.deepEqual(barColors('#000000', '#ffffff', 3), ['#000000', '#808080', '#ffffff'])
+  assert.deepEqual(barColors('#ff0000', null, 2), ['#ff0000', '#ff0000'])
+  assert.deepEqual(barColors('#ff0000', '#0000ff', 1), ['#ff0000'])
+  const b14 = barColors('#c97df6', '#ff6dc8', 14)
+  assert.equal(b14.length, 14)
+  assert.equal(b14[0], '#c97df6')
+  assert.equal(b14[13], '#ff6dc8')
+
+  assert.equal(plateColors({ plateMode: 'cover', plateColor: '#ffffff' }), null)
+  assert.equal(plateColors(null), null)
+  assert.deepEqual(plateColors({ plateMode: 'custom', plateColor: '#AABBCC', plateGradient: false, plateAngle: 90 }), {
+    c1: '#aabbcc',
+    c2: '#aabbcc',
+    angle: 90
+  })
+  assert.deepEqual(
+    plateColors({ plateMode: 'custom', plateColor: '#111111', plateGradient: true, plateColor2: '#222222', plateAngle: 400 }),
+    { c1: '#111111', c2: '#222222', angle: 345 }
+  )
+  assert.deepEqual(plateColors({ plateMode: 'custom', plateColor: 'x', plateAngle: 'y' }), {
+    c1: DEFAULT_SETTINGS.plateColor,
+    c2: DEFAULT_SETTINGS.plateColor,
+    angle: 135
+  })
+  assert.equal(DARK_PLATE, '#0e0f13')
+
+  assert.equal(luminance('#000000'), 0)
+  assert.ok(Math.abs(luminance('#ffffff') - 1) < 1e-9)
+  // White text on dark plates, dark text on light ones (opacity >= 50%).
+  assert.equal(textOnPlate('#16141c', 85), 'light')
+  assert.equal(textOnPlate('#ffffff', 85), 'dark')
+  assert.equal(textOnPlate('#f5e6a8', 50), 'dark')
+  assert.equal(textOnPlate('#ffffff', 45), 'light', 'a see-through plate keeps white text')
+  assert.equal(textOnPlate('#ff0000', 100), 'light', 'pure red: luminance 0.21')
+  assert.equal(textOnPlate('#bcbcbc', 100), 'dark', 'luminance ~0.50')
+  assert.equal(textOnPlate('#b9b9b9', 100), 'light', 'luminance ~0.49')
+  // Gradient: the average of the two stops decides.
+  assert.equal(textOnPlate(['#ffffff', '#000000'], 100), 'light')
+  assert.equal(textOnPlate(['#ffffff', '#dddddd'], 100), 'dark')
+  assert.equal(textOnPlate(['#ffffff', 'junk'], 100), 'dark')
+  assert.equal(textOnPlate('junk', 100), 'light')
+  assert.equal(textOnPlate([], 100), 'light')
 }
 
 console.log('test-widget-core: ok')

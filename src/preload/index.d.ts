@@ -249,7 +249,15 @@ export interface WidgetSettings {
   hideOnPause: boolean // default true
   scale: number // 80..150, multiple of 5, default 100
   plate: number // 0..100, multiple of 5, default 85
-  accent: 'cover' | 'brand' // default 'cover'
+  accent: 'cover' | 'brand' | 'custom' // default 'cover'
+  accentColor: string // '#rrggbb', default '#c97df6'; used when accent === 'custom'
+  accentGradient: boolean // default false; custom accent goes accentColor → accentColor2
+  accentColor2: string // '#rrggbb', default '#ff6dc8'
+  plateMode: 'cover' | 'custom' // default 'cover' (blurred cover backdrop / dark plates)
+  plateColor: string // '#rrggbb', default '#16141c'; used when plateMode === 'custom'
+  plateGradient: boolean // default false; custom plate goes plateColor → plateColor2
+  plateColor2: string // '#rrggbb', default '#2a1838'
+  plateAngle: number // 0..345, multiple of 15, default 135 (CSS linear-gradient angle)
 }
 
 export interface WidgetStatus {

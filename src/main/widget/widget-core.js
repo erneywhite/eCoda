@@ -20,8 +20,21 @@ export const DEFAULT_SETTINGS = {
   scale: 100,
   plate: 85,
   accent: 'cover',
+  accentColor: '#c97df6',
+  accentGradient: false,
+  accentColor2: '#ff6dc8',
+  plateMode: 'cover',
+  plateColor: '#16141c',
+  plateGradient: false,
+  plateColor2: '#2a1838',
+  plateAngle: 135,
   lang: 'ru'
 }
+
+// Dark plate of the strip / cover title plate when the backplate follows
+// the cover (the card shows the blurred cover there instead).
+export const DARK_PLATE = '#0e0f13'
+export const DARK_TEXT = '#14121a'
 
 // `?view=strip&preview=1` → { view: 'strip' | null, preview: true }.
 export function parseQuery(search) {
@@ -94,10 +107,85 @@ export function smoothBars(prev, target, dtMs) {
   })
 }
 
+function isHex(v) {
+  return typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v)
+}
+
+function hexOr(v, fallback) {
+  return isHex(v) ? v.toLowerCase() : fallback
+}
+
+// The main accent colour: brand violet, the user's own colour, or the
+// cover's accent.
 export function accentFor(settings, state) {
   if (settings && settings.accent === 'brand') return BRAND_ACCENT
+  if (settings && settings.accent === 'custom') return hexOr(settings.accentColor, BRAND_ACCENT)
   const a = state && typeof state.accent === 'string' ? state.accent : ''
-  return /^#[0-9a-f]{6}$/i.test(a) ? a : BRAND_ACCENT
+  return isHex(a) ? a : BRAND_ACCENT
+}
+
+// Both ends of the accent: c2 is null unless a custom gradient is on.
+export function accentColors(settings, state) {
+  const c1 = accentFor(settings, state)
+  const grad = !!(settings && settings.accent === 'custom' && settings.accentGradient)
+  return { c1, c2: grad ? hexOr(settings.accentColor2, c1) : null }
+}
+
+function rgbOf(hex) {
+  const n = parseInt(hex.slice(1), 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
+// Linear mix of two '#rrggbb' colours, t in 0..1 → '#rrggbb'.
+export function mixHex(a, b, t) {
+  const k = Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0))
+  const pa = rgbOf(hexOr(a, BRAND_ACCENT))
+  const pb = rgbOf(hexOr(b, BRAND_ACCENT))
+  return (
+    '#' +
+    pa
+      .map((v, i) => Math.round(v + (pb[i] - v) * k).toString(16).padStart(2, '0'))
+      .join('')
+  )
+}
+
+// Colour of each of `count` bars: c1 on the left → c2 on the right, by the
+// bar's position. Without c2 every bar is c1.
+export function barColors(c1, c2, count) {
+  const out = []
+  for (let i = 0; i < count; i++) out.push(c2 ? mixHex(c1, c2, count > 1 ? i / (count - 1) : 0) : hexOr(c1, BRAND_ACCENT))
+  return out
+}
+
+// The backplate colours: { c1, c2, angle } (c2 === c1 for a solid colour),
+// or null when the plate follows the cover.
+export function plateColors(settings) {
+  if (!settings || settings.plateMode !== 'custom') return null
+  const c1 = hexOr(settings.plateColor, DEFAULT_SETTINGS.plateColor)
+  const c2 = settings.plateGradient ? hexOr(settings.plateColor2, c1) : c1
+  const a = Number(settings.plateAngle)
+  const angle = Number.isFinite(a) ? Math.min(345, Math.max(0, Math.round(a / 15) * 15)) : 135
+  return { c1, c2, angle }
+}
+
+// WCAG relative luminance of '#rrggbb', 0..1.
+export function luminance(hex) {
+  const lin = rgbOf(hexOr(hex, '#000000')).map((v) => {
+    const c = v / 255
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+  })
+  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+}
+
+// Text colour on a custom plate: 'dark' when the plate is light (relative
+// luminance > 0.5, averaged over both gradient stops) and solid enough
+// (opacity ≥ 50 %) to carry dark text; 'light' (white, as today) otherwise.
+// `hex` is one colour or [c1, c2]; `plateOpacity` is the 0..100 setting.
+export function textOnPlate(hex, plateOpacity) {
+  const list = Array.isArray(hex) ? hex.filter(isHex) : isHex(hex) ? [hex] : []
+  if (list.length === 0 || !(Number(plateOpacity) >= 50)) return 'light'
+  const lum = list.reduce((sum, c) => sum + luminance(c), 0) / list.length
+  return lum > 0.5 ? 'dark' : 'light'
 }
 
 export function strings(lang) {

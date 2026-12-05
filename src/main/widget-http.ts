@@ -12,7 +12,7 @@ import {
   isVideoIdLike,
   sseFrame,
   statePayload,
-  type WidgetNowPlaying,
+  type WidgetStateIn,
   type WidgetSettings
 } from './widget-logic'
 
@@ -44,7 +44,7 @@ export interface WidgetServer {
   port: () => number | null
   clients: () => number
   setSettings: (s: WidgetSettings & { lang: 'ru' | 'en' }) => void
-  setState: (np: WidgetNowPlaying | null, at: number) => void
+  setState: (np: WidgetStateIn | null, at: number) => void
   sendSpectrum: (bands: number[]) => void
 }
 

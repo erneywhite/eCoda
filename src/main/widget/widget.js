@@ -4,21 +4,25 @@
 // through classes and the CSSOM (el.style.x = ...).
 import {
   BAR_COUNTS,
+  DARK_PLATE,
   DEFAULT_SETTINGS,
-  accentFor,
+  accentColors,
   applyState,
+  barColors,
   createShowModel,
   currentPosition,
   formatTime,
   isVisible,
   parseQuery,
   placeholderState,
+  plateColors,
   progressFraction,
   setConnected,
   settleSwap,
   smoothBars,
   spectrumTarget,
-  strings
+  strings,
+  textOnPlate
 } from './widget-core.js'
 
 const query = parseQuery(location.search)
@@ -38,6 +42,7 @@ let builtFor = '' // view + visualizer the DOM was built for
 let visible = false
 let swapTimers = []
 let swapTarget = null // track a running change animation moves to
+let swapAccent = false // the accent already shows swapTarget
 let rafId = 0
 let lastFrame = 0
 
@@ -55,21 +60,40 @@ function coverImg(cls) {
   img.alt = ''
   img.decoding = 'async'
   img.addEventListener('load', () => img.classList.remove('off'))
-  // A cover that fails to load leaves the neutral block, never a broken icon.
-  img.addEventListener('error', () => img.classList.add('off'))
+  // A cover that fails to load tries the fallback once (the local thumb of
+  // a downloaded track), then leaves the neutral block, never a broken icon.
+  img.addEventListener('error', () => {
+    const fb = img.dataset.fallback || ''
+    img.dataset.fallback = ''
+    if (fb && img.getAttribute('src') !== fb) {
+      img.src = fb
+      return
+    }
+    img.classList.add('off')
+  })
   return img
 }
 
-function setImg(img, src) {
+// What an image was asked to show: the cover and its fallback. Compared
+// instead of the src attribute, which is the fallback after an error.
+function imgKey(src, fallback) {
+  return src || fallback ? `${src || ''}|${fallback || ''}` : ''
+}
+
+function setImg(img, src, fallback) {
   if (!img) return
-  if (!src) {
+  const key = imgKey(src, fallback)
+  if ((img.dataset.want || '') === key) return
+  img.dataset.want = key
+  if (!key) {
+    img.dataset.fallback = ''
     img.removeAttribute('src')
     img.classList.add('off')
     return
   }
-  if (img.getAttribute('src') === src) return
+  img.dataset.fallback = src && fallback && fallback !== src ? fallback : ''
   img.classList.add('off')
-  img.src = src
+  img.src = src || fallback
 }
 
 function setText(node, text) {
@@ -102,7 +126,9 @@ function view() {
 function buildCard(withBars) {
   const bdA = coverImg('bd')
   const bdB = coverImg('bd')
-  const plate = el('div', 'plate', bdA, bdB, el('div', 'scrim'))
+  // `pfill` is the user's own plate colour; it fades in over the blurred
+  // cover when «Свой цвет» is on.
+  const plate = el('div', 'plate', bdA, bdB, el('div', 'scrim'), el('div', 'pfill'))
   const img = coverImg()
   const cover = el('div', 'cover', img)
   const title = el('div', 'title ell')
@@ -213,8 +239,10 @@ function fillNext(node, s) {
   node.append(label, b, n.artist ? ` · ${n.artist}` : '')
 }
 
-// Static parts of a track: texts and covers.
-function drawTrack(s0, instantBackdrop) {
+// Static parts of a track: texts and covers. `textsOnly` leaves the images
+// alone (a settings frame in the middle of a track change must not snap
+// the backdrop back to the old cover).
+function drawTrack(s0, instantBackdrop, textsOnly) {
   if (!ui) return
   const s = s0 || displayState()
   if (!s) return
@@ -225,25 +253,27 @@ function drawTrack(s0, instantBackdrop) {
     setText(ui.title, s.title)
     setText(ui.artist, s.artist)
   }
-  setImg(ui.img, s.cover)
-  setImg(ui.glow, s.cover)
-  if (ui.backdrops) setBackdrop(s.cover, instantBackdrop)
+  if (!textsOnly) {
+    setImg(ui.img, s.cover, s.coverFallback)
+    setImg(ui.glow, s.cover, s.coverFallback)
+    if (ui.backdrops) setBackdrop(s.cover, s.coverFallback, instantBackdrop)
+  }
   fillNext(ui.next, s)
 }
 
-function setBackdrop(src, instant) {
+function setBackdrop(src, fallback, instant) {
   const [a, b] = ui.backdrops
   const cur = ui.backdropOn === 0 ? a : b
-  if ((cur.getAttribute('src') || '') === (src || '')) return
+  if ((cur.dataset.want || '') === imgKey(src, fallback)) return
   const other = cur === a ? b : a
   if (instant || reducedMotion.matches) {
-    setImg(cur, src)
+    setImg(cur, src, fallback)
     cur.classList.add('on')
     other.classList.remove('on')
     return
   }
   // Crossfade: the new cover fades in over the old one.
-  setImg(other, src)
+  setImg(other, src, fallback)
   other.classList.add('on')
   cur.classList.remove('on')
   ui.backdropOn = ui.backdropOn === 0 ? 1 : 0
@@ -255,7 +285,9 @@ function drawFrame(now, dt) {
   if (!ui || !s) return
   const live = state && shown && state.id === shown.id ? state : s
   const frac = progressFraction(live, now)
-  if (ui.fill) ui.fill.style.transform = `scaleX(${frac.toFixed(4)})`
+  // Clipped, not scaled: the fill keeps the full track width, so an accent
+  // gradient spans the whole track and the progress only reveals it.
+  if (ui.fill) ui.fill.style.clipPath = `inset(0 ${((1 - frac) * 100).toFixed(3)}% 0 0)`
   const pos = formatTime(currentPosition(live, now))
   const dur = live.duration > 0 ? formatTime(live.duration) : ''
   if (ui.pos) {
@@ -276,11 +308,43 @@ function drawFrame(now, dt) {
 function applySettingsToStage() {
   stage.style.transform = `scale(${settings.scale / 100})`
   stage.style.setProperty('--plate', String(settings.plate / 100))
+  // Plate colours are registered custom properties, so a change crossfades.
+  const pc = plateColors(settings)
+  stage.style.setProperty('--plate-c1', pc ? pc.c1 : DARK_PLATE)
+  stage.style.setProperty('--plate-c2', pc ? pc.c2 : DARK_PLATE)
+  stage.style.setProperty('--plate-angle', `${pc ? pc.angle : 135}deg`)
+  stage.classList.toggle('plate-custom', !!pc)
+  // The text view has no plate: its text stays white.
+  const dark = !!pc && view() !== 'text' && textOnPlate([pc.c1, pc.c2], settings.plate) === 'dark'
+  stage.classList.toggle('dark-text', dark)
   updateAccent()
 }
 
+// During a track change the accent moves to the next track at 250 ms
+// (`swapAccent`), while `shown` still holds the old one until 650 ms.
+function accentSource() {
+  if (swapTarget && swapAccent) return settleSwap(shown, swapTarget, state)
+  return shown || state
+}
+
 function updateAccent() {
-  stage.style.setProperty('--accent', accentFor(settings, shown || state))
+  const { c1, c2 } = accentColors(settings, accentSource())
+  stage.style.setProperty('--accent', c1)
+  stage.style.setProperty('--accent2', c2 || c1)
+  paintBars(c1, c2)
+}
+
+// Accent gradient: each bar takes the colour at its x position. Written
+// only when the colours or the bar count change.
+function paintBars(c1, c2) {
+  if (!ui || !ui.bars) return
+  const key = c2 ? `${c1}|${c2}|${ui.bars.length}` : ''
+  if (ui.barKey === key) return
+  ui.barKey = key
+  const colors = c2 ? barColors(c1, c2, ui.bars.length) : null
+  ui.bars.forEach((b, i) => {
+    b.style.backgroundColor = colors ? colors[i] : ''
+  })
 }
 
 // ---- track change sequence ---------------------------------------------------
@@ -289,6 +353,7 @@ function cancelSwap() {
   for (const t of swapTimers) clearTimeout(t)
   swapTimers = []
   swapTarget = null
+  swapAccent = false
   if (ui) ui.content.classList.remove('out', 'enter', 'in')
 }
 
@@ -311,13 +376,18 @@ function changeTrack(next) {
   const c = ui.content
   c.classList.add('out')
   later(250, () => {
-    if (ui.backdrops) setBackdrop(next.cover, false)
+    const to = settleSwap(shown, next, state)
+    if (ui.backdrops) setBackdrop(to.cover, to.coverFallback, false)
+    // The accent follows the next track from here on.
+    swapAccent = true
     updateAccent()
   })
   later(650, () => {
     shown = settleSwap(shown, next, state)
     swapTarget = null
+    swapAccent = false
     drawTrack(shown, false)
+    updateAccent()
     c.classList.remove('out')
     c.classList.add('enter')
     void c.offsetWidth // commit the start position before animating
@@ -328,6 +398,13 @@ function changeTrack(next) {
     c.classList.remove('in')
     swapTimers = []
     swapTarget = null
+    swapAccent = false
+    // Same-track updates that arrived during the change were held back.
+    if (state && shown && state.id === shown.id && state !== shown) {
+      shown = state
+      drawTrack(shown, false)
+    }
+    updateAccent()
   })
 }
 
@@ -382,7 +459,10 @@ function onSettings(data) {
   }
   applySettingsToStage()
   rebuildIfNeeded()
-  drawTrack(shown, true)
+  // A track change still running owns the covers and the backdrop: only
+  // texts and the next line follow the new settings (a rebuild above has
+  // already settled the change if the view changed).
+  drawTrack(shown, true, swapTimers.length > 0)
   refresh()
 }
 

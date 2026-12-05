@@ -18,11 +18,12 @@ import {
   setWidgetPort,
   setWidgetSettings
 } from './auth'
-import { getCachedThumbPath } from './downloads'
+import { getCachedThumbPath, getDownloadedThumbnailUrl } from './downloads'
 import { createWidgetServer, type WidgetServer } from './widget-http'
 import {
   mergeWidgetSettings,
   portCandidates,
+  resolveWidgetCovers,
   sanitizeNowPlaying,
   sanitizeSpectrum,
   WIDGET_BASE_SIZES,
@@ -30,6 +31,7 @@ import {
   widgetUrl,
   type WidgetNowPlaying,
   type WidgetSettings,
+  type WidgetStateIn,
   type WidgetView
 } from './widget-logic'
 
@@ -48,8 +50,26 @@ let server: WidgetServer | null = null
 let lastError: WidgetStatus['error'] = null
 // Latest state from the renderer and when main received it; new SSE
 // clients get it on connect (widget-http keeps the frame).
-let latestState: WidgetNowPlaying | null = null
+let latestState: WidgetStateIn | null = null
 let latestAt = 0
+// The manifest lookup behind the covers runs once per (track, cover), not
+// on every heartbeat. shortcut: a download that finishes mid-track gets
+// its local fallback only from the next track on; key on the downloads
+// state too if that ever matters.
+let coverMemo: { key: string; np: WidgetStateIn } | null = null
+
+function withCovers(np: WidgetNowPlaying | null): WidgetStateIn | null {
+  if (!np) return null
+  const key = `${np.id}|${np.cover}`
+  if (coverMemo?.key !== key) {
+    const resolved = resolveWidgetCovers(np, (id) => ({
+      original: getDownloadedThumbnailUrl(id),
+      hasThumb: getCachedThumbPath(id) !== null
+    }))
+    coverMemo = { key, np: resolved }
+  }
+  return { ...np, cover: coverMemo.np.cover, coverFallback: coverMemo.np.coverFallback }
+}
 // Start/stop run one at a time so a quick on/off/on can't leave two
 // servers or a server for a disabled widget.
 let chain: Promise<void> = Promise.resolve()
@@ -177,7 +197,7 @@ export async function initWidget(getMainWindow: () => BrowserWindow | null): Pro
   })
   ipcMain.on('widget:state', (event, raw: unknown) => {
     if (!fromMainWindow(event.sender)) return
-    latestState = sanitizeNowPlaying(raw)
+    latestState = withCovers(sanitizeNowPlaying(raw))
     latestAt = Date.now()
     server?.setState(latestState, latestAt)
   })

@@ -3,10 +3,15 @@
 // Run: node scripts/test-spectrum.mjs
 import assert from 'node:assert/strict'
 import {
+  ANALYSER_MAX_DB,
+  ANALYSER_MIN_DB,
   BAND_COUNT,
   BAND_MAX_HZ,
   BAND_MIN_HZ,
-  compensateVolume,
+  MIN_ANALYSER_GAIN,
+  analyserRange,
+  applyAnalyserRange,
+  spectrumSilent,
   toBands,
   zeroBands
 } from '../src/renderer/src/lib/spectrum.ts'
@@ -66,21 +71,81 @@ function tone(hz, level = 200) {
   assert.deepEqual(toBands(tone(1000), 0), zeroBands())
 }
 
-// ---- compensateVolume ----
+// ---- analyserRange ----
 {
-  const bands = [0, 10, 100, 250]
-  assert.deepEqual(compensateVolume(bands, 1), bands)
-  // Half amplitude = -6.02 dB → +6.02 * 255/65 ≈ +23.6 bytes.
-  assert.deepEqual(compensateVolume(bands, 0.5), [0, 34, 124, 255])
-  // Silent bands stay silent, muted / zero gain → zeros.
-  assert.deepEqual(compensateVolume(bands, 0), [0, 0, 0, 0])
-  assert.deepEqual(compensateVolume(bands, 0.0001), [0, 0, 0, 0])
-  assert.deepEqual(compensateVolume(bands, Number.NaN), [0, 0, 0, 0])
-  // 10% slider = gain 0.01 → +40 dB ≈ +157 bytes, clamped at 255.
-  assert.deepEqual(compensateVolume([50, 150], 0.01), [207, 255])
-  // Gain above 1 never lowers the bars.
-  assert.deepEqual(compensateVolume([50], 1.5), [50])
-  assert.equal(compensateVolume(zeroBands(), 0.3).length, BAND_COUNT)
+  assert.deepEqual(analyserRange(1), { min: ANALYSER_MIN_DB, max: ANALYSER_MAX_DB })
+  // Slider 20% = gain 0.04 → -27.96 dB: the window moves down by that much.
+  const r = analyserRange(0.04)
+  assert.equal(r.min, -112.96)
+  assert.equal(r.max, -47.96)
+  assert.equal(r.max - r.min, ANALYSER_MAX_DB - ANALYSER_MIN_DB)
+  // Half amplitude = -6.02 dB.
+  assert.deepEqual(analyserRange(0.5), { min: -91.02, max: -26.02 })
+  // Clamped: never below -60 dB, never above full scale; garbage → full scale.
+  assert.deepEqual(analyserRange(0), { min: ANALYSER_MIN_DB - 60, max: ANALYSER_MAX_DB - 60 })
+  assert.deepEqual(analyserRange(1e-9), analyserRange(MIN_ANALYSER_GAIN))
+  assert.deepEqual(analyserRange(1.5), analyserRange(1))
+  assert.deepEqual(analyserRange(Number.NaN), analyserRange(1))
+}
+
+// ---- spectrumSilent ----
+{
+  assert.equal(spectrumSilent(1, false), false)
+  assert.equal(spectrumSilent(0.04, false), false)
+  assert.equal(spectrumSilent(0.5, true), true)
+  assert.equal(spectrumSilent(0, false), true)
+  assert.equal(spectrumSilent(MIN_ANALYSER_GAIN, false), true)
+  assert.equal(spectrumSilent(Number.NaN, false), true)
+}
+
+// ---- applyAnalyserRange: setter order never lets min >= max ----
+{
+  // A strict stand-in for AnalyserNode: each setter throws like the real one.
+  function fakeNode(min, max) {
+    let lo = min
+    let hi = max
+    let writes = 0
+    return {
+      get minDecibels() {
+        return lo
+      },
+      set minDecibels(v) {
+        if (v >= hi) throw new RangeError('IndexSizeError')
+        lo = v
+        writes++
+      },
+      get maxDecibels() {
+        return hi
+      },
+      set maxDecibels(v) {
+        if (v <= lo) throw new RangeError('IndexSizeError')
+        hi = v
+        writes++
+      },
+      get writes() {
+        return writes
+      }
+    }
+  }
+  // Far down (window no longer overlaps the old one), then far back up.
+  const n = fakeNode(ANALYSER_MIN_DB, ANALYSER_MAX_DB)
+  const low = analyserRange(MIN_ANALYSER_GAIN)
+  assert.equal(applyAnalyserRange(n, low), true)
+  assert.equal(n.minDecibels, low.min)
+  assert.equal(n.maxDecibels, low.max)
+  assert.equal(applyAnalyserRange(n, analyserRange(1)), true)
+  assert.equal(n.minDecibels, ANALYSER_MIN_DB)
+  assert.equal(n.maxDecibels, ANALYSER_MAX_DB)
+  // Small steps both ways.
+  for (const g of [0.9, 0.5, 0.04, 0.2, 1, 0.01, 0.6]) {
+    applyAnalyserRange(n, analyserRange(g))
+    assert.deepEqual({ min: n.minDecibels, max: n.maxDecibels }, analyserRange(g))
+  }
+  // Same range again: nothing written.
+  const before = n.writes
+  assert.equal(applyAnalyserRange(n, analyserRange(0.6)), false)
+  assert.equal(n.writes, before)
+  assert.equal(zeroBands().length, BAND_COUNT)
 }
 
 console.log('test-spectrum: ok')

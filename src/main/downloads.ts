@@ -400,6 +400,15 @@ export function getCachedThumbPath(videoId: string): string | null {
   return existsSync(path) ? path : null
 }
 
+// The original (https) thumbnail URL the manifest keeps for a downloaded
+// track, or null (not downloaded, or no usable URL). The OBS widget uses it
+// to show a big cover instead of the small cached file.
+export function getDownloadedThumbnailUrl(videoId: string): string | null {
+  const entry = loadManifest().tracks[videoId]
+  const url = entry?.thumbnail
+  return typeof url === 'string' && isHttpsUrl(url) ? url : null
+}
+
 // File path of a cached track. Null if not downloaded. Repairs a stale
 // extension automatically (same recovery path as getDownloadedStatus).
 export function getCachedFilePath(videoId: string): string | null {

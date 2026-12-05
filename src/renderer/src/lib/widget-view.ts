@@ -122,6 +122,44 @@ export function previewFit(w: number, h: number, boxW: number, boxH: number): nu
   return Math.min(1, boxW / w, boxH / h)
 }
 
+// `<input type="color">` value → '#rrggbb' lower-case, or '' (ignored).
+export function normalizeColorInput(raw: unknown): string {
+  return typeof raw === 'string' && /^#[0-9a-f]{6}$/i.test(raw) ? raw.toLowerCase() : ''
+}
+
+// Which colour controls the «Цвета» group shows for the current settings.
+export interface WidgetColorRows {
+  accentColor: boolean
+  accentColor2: boolean
+  plateColor: boolean
+  plateColor2: boolean
+  plateAngle: boolean
+}
+
+export function widgetColorRows(s: {
+  accent: string
+  accentGradient: boolean
+  plateMode: string
+  plateGradient: boolean
+}): WidgetColorRows {
+  const accent = s.accent === 'custom'
+  const plate = s.plateMode === 'custom'
+  return {
+    accentColor: accent,
+    accentColor2: accent && !!s.accentGradient,
+    plateColor: plate,
+    plateColor2: plate && !!s.plateGradient,
+    plateAngle: plate && !!s.plateGradient
+  }
+}
+
+// CSS for a small swatch showing a colour or a gradient (Settings only).
+export function swatchCss(c1: string, c2: string | null, angle = 90): string {
+  const a = normalizeColorInput(c1) || BRAND_ACCENT
+  const b = c2 === null ? '' : normalizeColorInput(c2)
+  return b ? `linear-gradient(${Number.isFinite(angle) ? angle : 90}deg, ${a}, ${b})` : a
+}
+
 // The visualizer feed runs only when someone can see it.
 export function spectrumWanted(s: {
   running: boolean

@@ -9,11 +9,14 @@ import {
   createThrottle,
   hiResCover,
   needsFullResend,
+  normalizeColorInput,
   nowPlayingKey,
   obsSize,
   previewFit,
   spectrumWanted,
+  swatchCss,
   widgetBase,
+  widgetColorRows,
   widgetCover,
   widgetStatusLine,
   withPosition
@@ -179,16 +182,52 @@ assert.equal(widgetCover(''), '')
   assert.deepEqual(sent, ['a', 'c'])
 }
 
+// ---- colours ----
+{
+  assert.equal(normalizeColorInput('#AABBCC'), '#aabbcc')
+  assert.equal(normalizeColorInput('#abc'), '')
+  assert.equal(normalizeColorInput(''), '')
+  assert.equal(normalizeColorInput(null), '')
+  const off = { accent: 'cover', accentGradient: true, plateMode: 'cover', plateGradient: true }
+  assert.deepEqual(widgetColorRows(off), {
+    accentColor: false,
+    accentColor2: false,
+    plateColor: false,
+    plateColor2: false,
+    plateAngle: false
+  })
+  assert.deepEqual(widgetColorRows({ accent: 'custom', accentGradient: false, plateMode: 'custom', plateGradient: false }), {
+    accentColor: true,
+    accentColor2: false,
+    plateColor: true,
+    plateColor2: false,
+    plateAngle: false
+  })
+  assert.deepEqual(widgetColorRows({ accent: 'custom', accentGradient: true, plateMode: 'custom', plateGradient: true }), {
+    accentColor: true,
+    accentColor2: true,
+    plateColor: true,
+    plateColor2: true,
+    plateAngle: true
+  })
+  assert.equal(widgetColorRows({ accent: 'brand', accentGradient: true, plateMode: 'cover', plateGradient: false }).accentColor2, false)
+  assert.equal(swatchCss('#112233', null), '#112233')
+  assert.equal(swatchCss('#112233', '#445566', 45), 'linear-gradient(45deg, #112233, #445566)')
+  assert.equal(swatchCss('#112233', 'bad', 45), '#112233')
+  assert.equal(swatchCss('bad', null), BRAND_ACCENT)
+}
+
 // ---- i18n ----
 {
   const src = readFileSync(new URL('../src/renderer/src/App.svelte', import.meta.url), 'utf8')
   const used = new Set(['settings.section.stream'])
   for (const m of src.matchAll(/'(settings\.widget\.[\w.]+)'/g)) used.add(m[1])
   for (const m of ['always', 'onChange']) used.add('settings.widget.showMode.' + m)
-  for (const a of ['cover', 'brand']) used.add('settings.widget.accent.' + a)
+  for (const a of ['cover', 'brand', 'custom']) used.add('settings.widget.accent.' + a)
+  for (const m of ['cover', 'custom']) used.add('settings.widget.plateMode.' + m)
   for (const k of ['starting', 'running', 'portBusy', 'failed']) used.add('settings.widget.status.' + k)
   // Prefixes built in code, not keys themselves.
-  for (const k of ['settings.widget.showMode.', 'settings.widget.accent.']) used.delete(k)
+  for (const k of ['settings.widget.showMode.', 'settings.widget.accent.', 'settings.widget.plateMode.']) used.delete(k)
   assert.ok(used.size > 30, `found ${used.size} keys`)
   for (const k of used) {
     const ru = translate('ru', k)
