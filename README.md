@@ -178,7 +178,6 @@ No Linux build yet. The code is cross-platform (Electron, youtubei.js and yt-dlp
 
 ## Credits
 
-- The raccoon mascot and the logo were drawn by [╻٭𝕊˙𖣐˙ℝ˙𝔸˙𝕊٭╹](https://t.me/S_O_R_A_S).
 - Without [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [youtubei.js](https://github.com/LuanRT/YouTube.js) this app wouldn't exist.
 - Everything runs on [Electron](https://www.electronjs.org/), [Svelte](https://svelte.dev/) and [Deno](https://deno.com/). Fonts: [Onest](https://fonts.google.com/specimen/Onest) and [Unbounded](https://fonts.google.com/specimen/Unbounded) (OFL).
 

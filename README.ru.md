@@ -178,7 +178,6 @@ Safari хранит cookies в защищённой папке, и чтобы и
 
 ## Благодарности
 
-- Енота-маскота и логотип нарисовал [╻٭𝕊˙𖣐˙ℝ˙𝔸˙𝕊٭╹](https://t.me/S_O_R_A_S).
 - Без [yt-dlp](https://github.com/yt-dlp/yt-dlp) и [youtubei.js](https://github.com/LuanRT/YouTube.js) этого приложения бы не было.
 - Всё работает на [Electron](https://www.electronjs.org/), [Svelte](https://svelte.dev/) и [Deno](https://deno.com/). Шрифты — [Onest](https://fonts.google.com/specimen/Onest) и [Unbounded](https://fonts.google.com/specimen/Unbounded) (OFL).
 
