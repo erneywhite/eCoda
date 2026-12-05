@@ -357,7 +357,6 @@ h2 {
   max-width: 1100px;
   margin: clamp(48px, 7vw, 80px) auto 0;
   padding: 0 var(--space-6);
-  perspective: 1600px;
 }
 .hero-shot img {
   width: 100%;
@@ -366,7 +365,6 @@ h2 {
   box-shadow:
     0 40px 120px -40px rgba(var(--accent-rgb), 0.55),
     0 30px 80px -30px rgba(0, 0, 0, 0.8);
-  transform-origin: 50% 0%;
 }
 
 /* ── Сцены ─────────────────────────────────────────────────────────── */

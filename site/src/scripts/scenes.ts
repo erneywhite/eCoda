@@ -83,6 +83,16 @@ export function initScenes(data: SceneData) {
   }
   const scrollTo = (y: number) => (lenis ? lenis.scrollTo(y, { duration: 1 }) : window.scrollTo({ top: y }));
 
+  // Логотип ведёт на эту же страницу: вместо перезагрузки плавно едем наверх.
+  $<HTMLAnchorElement>('.logo').addEventListener('click', (e) => {
+    const a = e.currentTarget as HTMLAnchorElement;
+    if (a.pathname !== location.pathname || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    if (lenis) lenis.scrollTo(0, { duration: Math.min(2.2, 0.8 + window.scrollY / 6000), easing: (t: number) => 1 - Math.pow(1 - t, 4) });
+    else window.scrollTo({ top: 0 });
+    history.replaceState(null, '', a.pathname);
+  });
+
   // ── Герой ───────────────────────────────────────────────────────────
   const heroEl = $('[data-hero]');
   function heroIntro(motion: boolean) {
@@ -95,15 +105,9 @@ export function initScenes(data: SceneData) {
     const tl = gsap.timeline({ defaults: { ease: 'power3.out' } });
     tl.from(split.words, { yPercent: 110, duration: 0.9, stagger: 0.06 })
       .from('[data-hero-fade]', { autoAlpha: 0, y: 16, duration: 0.7, stagger: 0.08 }, 0.35)
-      .from(shot, { autoAlpha: 0, y: 90, duration: 1.3 }, 0.45)
+      .from(shot, { autoAlpha: 0, y: 28, duration: 1.1, ease: 'power2.out' }, 0.5)
       // Трек «заиграл»: страница перетекает из фирменного фиолетового в цвета обложки со скриншота.
       .call(() => setPalette(pals.sunset, 2), [], 1.1);
-    // Окно на скриншоте чуть наклонено и выпрямляется, пока прокручиваешь героя.
-    gsap.fromTo(
-      shot,
-      { rotateX: 14, scale: 0.94 },
-      { rotateX: 0, scale: 1, ease: 'none', scrollTrigger: { trigger: '[data-hero-shot]', start: 'top 85%', end: 'top 25%', scrub: true } },
-    );
   }
 
   // ── Красится под обложку ────────────────────────────────────────────
