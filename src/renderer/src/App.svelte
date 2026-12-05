@@ -450,11 +450,17 @@
       // after the visible ones, and their pins stay.
       if (playlistPartial) {
         const prev = await window.api.settings.getPlaylistOverride(id)
-        if (prev) {
-          const shown = new Set(order)
-          order = [...order, ...prev.order.filter((k) => !shown.has(k))]
-          pinned = [...pinned, ...prev.pinned.filter((k) => !shown.has(k))]
+        if (!prev) {
+          // No saved order to fall back on: an order built from the loaded
+          // rows alone would make every unloaded row look "new" on the next
+          // full load (and jump to the top of prepend lists). The change
+          // stays for this view only.
+          showToast(t('playlist.partialNotSaved'))
+          return
         }
+        const shown = new Set(order)
+        order = [...order, ...prev.order.filter((k) => !shown.has(k))]
+        pinned = [...pinned, ...prev.pinned.filter((k) => !shown.has(k))]
       }
       await window.api.settings.setPlaylistOverride(id, {
         order,
@@ -2010,7 +2016,11 @@
     // previous playlist). Without these deps the effect would fire once
     // against the stale/empty DOM and never retry.
     const rowCount = playlistView?.tracks.length ?? 0
-    const key = `${id}|${playingRowIndex}|${openPlaylistId}|${view}`
+    // Key on the playing row's identity, not its position: a drag, pin or
+    // removal above it shifts the index but must not re-scroll the list.
+    const playingRow = playingRowIndex >= 0 ? playlistView?.tracks[playingRowIndex] : undefined
+    const rowId = playingRow ? rowKey(playingRow) : ''
+    const key = `${id}|${rowId}|${openPlaylistId}|${view}`
     if (!id || miniMode || view !== 'playlist' || playlistLoading) return
     if (!openPlaylistId || openPlaylistId !== srcId) return
     if (rowCount === 0) return
