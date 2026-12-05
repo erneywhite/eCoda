@@ -49,6 +49,19 @@ export function decideRecovery(
   return { action: 'give-up', next: s }
 }
 
+// An explicit Play (button, Space, media key) on a track that was given up
+// on, or whose element holds a media error, starts the recovery budget
+// over: the user asks for a fresh attempt, and the progress-based budget
+// never refills while nothing plays. Otherwise the state is kept, so Play
+// can't hand out free attempts to a track that is still being tried.
+export function recoveryOnExplicitPlay(
+  s: RecoveryState | null,
+  gaveUp: boolean,
+  hasMediaError: boolean
+): RecoveryState | null {
+  return gaveUp || hasMediaError ? null : s
+}
+
 // `streak` counts consecutive failures including the current one.
 export function autoSkipDecision(streak: number): 'skip' | 'stop' {
   return streak < MAX_AUTO_SKIPS ? 'skip' : 'stop'
