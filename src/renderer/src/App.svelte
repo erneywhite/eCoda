@@ -6359,12 +6359,15 @@
                 onclick={() =>
                   openPlaylist(p.id, { fallbackTitle: p.title, fallbackThumbnail: p.thumbnail })}
               >
+                <!-- Liked Music always gets our own gradient + heart: YouTube's
+                     remote cover for it sometimes failed to load as a CSS
+                     background (no retry) and left an empty square. -->
                 <div
                   class="pin-thumb"
-                  class:liked-thumb={!p.thumbnail && isLikedMusicId(p.id)}
-                  style:background-image={p.thumbnail ? `url("${p.thumbnail}")` : 'none'}
+                  class:liked-thumb={isLikedMusicId(p.id)}
+                  style:background-image={p.thumbnail && !isLikedMusicId(p.id) ? `url("${p.thumbnail}")` : 'none'}
                 >
-                  {#if !p.thumbnail && isLikedMusicId(p.id)}
+                  {#if isLikedMusicId(p.id)}
                     <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
                       <path d="M12 20s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.5-7 10-7 10z" />
                     </svg>
@@ -6468,10 +6471,10 @@
                 >
                   <span
                     class="pin-tile-cover"
-                    class:liked-thumb={!p.thumbnail && isLikedMusicId(p.id)}
-                    style:background-image={p.thumbnail ? `url("${p.thumbnail}")` : 'none'}
+                    class:liked-thumb={isLikedMusicId(p.id)}
+                    style:background-image={p.thumbnail && !isLikedMusicId(p.id) ? `url("${p.thumbnail}")` : 'none'}
                   >
-                    {#if !p.thumbnail && isLikedMusicId(p.id)}
+                    {#if isLikedMusicId(p.id)}
                       <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true">
                         <path d="M12 20s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.5-7 10-7 10z" />
                       </svg>
