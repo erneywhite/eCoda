@@ -321,6 +321,40 @@ export interface DownloadsPlaylistView {
   }>
 }
 
+// OBS widget (1.14.0). Main runs a 127.0.0.1-only HTTP server while enabled.
+export type WidgetView = 'card' | 'strip' | 'cover' | 'text'
+export interface WidgetSettings {
+  enabled: boolean
+  view: WidgetView
+  showMode: 'always' | 'onChange'
+  holdSec: number
+  showNext: boolean
+  visualizer: boolean
+  hideOnPause: boolean
+  scale: number
+  plate: number
+  accent: 'cover' | 'brand'
+}
+export interface WidgetStatus {
+  running: boolean
+  port: number | null
+  url: string | null
+  clients: number
+  error: 'port-busy' | 'failed' | null
+  baseSizes: Record<WidgetView, { w: number; h: number }>
+}
+export interface WidgetNowPlaying {
+  id: string
+  title: string
+  artist: string
+  cover: string
+  duration: number
+  position: number
+  paused: boolean
+  accent: string
+  next: { title: string; artist: string } | null
+}
+
 export interface EcodaApi {
   resolveAudio: (input: string, opts?: ResolveOptions) => Promise<ResolvedAudio>
   prefetchAudio: (ids: string[]) => Promise<boolean>
@@ -489,6 +523,15 @@ export interface EcodaApi {
     // twice is queued once, two plays of one track are two entries.
     report: (videoId: string, playId: string) => Promise<void>
     flush: () => Promise<void>
+  }
+  widget: {
+    getSettings: () => Promise<WidgetSettings>
+    setSettings: (patch: Partial<WidgetSettings>) => Promise<WidgetSettings>
+    getStatus: () => Promise<WidgetStatus>
+    retry: () => Promise<WidgetStatus>
+    onStatus: (cb: (s: WidgetStatus) => void) => () => void
+    pushState: (s: WidgetNowPlaying | null) => void
+    pushSpectrum: (bands: number[]) => void
   }
   // Dev builds only: the handlers are not registered in the packaged app.
   debug: {
