@@ -1,6 +1,6 @@
 import { session } from 'electron'
 import { getCookiesFilePath } from './auth'
-import { readYouTubeCookies } from './cookie-file'
+import { cookieFileStamp, readYouTubeCookies } from './cookie-file'
 
 // Webview <webview partition="persist:music"> shares this partition.
 // Cookies imported here are seen by music.youtube.com when the Library tab
@@ -45,11 +45,40 @@ const CHROME_UA = `Mozilla/5.0 (${UA_PLATFORM}) AppleWebKit/537.36 (KHTML, like 
 let importGen = 0
 let importTail: Promise<unknown> = Promise.resolve()
 let latestImport: Promise<number> = Promise.resolve(0)
+// Imports queued or running right now.
+let importsPending = 0
+// The cookies file the partition was last fully imported from (see
+// cookieFileStamp) and how many cookies that run set. Reset by a wipe.
+let lastImport: { stamp: string; count: number } | null = null
 
 export function importCookiesToMusicSession(): Promise<number> {
+  return queueImport(false)
+}
+
+// For callers that only need the partition to hold the current cookies
+// before they open a page on it (token harvest, the proxy page). The full
+// import wipes the partition first, so running it under a live proxy page
+// left that page without SAPISID for a moment, and an in-page call landing
+// then failed auth and started a whole session refresh; it also put back
+// older copies of cookies the page had rotated. So: nothing happens when
+// the cookies file is the one last imported and the partition still has
+// SAPISID, and an import already queued or running is simply awaited (it
+// reads the current file). The auth flows (connect, refresh, profile
+// switch) keep calling importCookiesToMusicSession, which always imports.
+export function ensureMusicSessionCookies(): Promise<number> {
+  if (importsPending > 0) return latestImport
+  return queueImport(true)
+}
+
+function queueImport(ifChanged: boolean): Promise<number> {
   const gen = ++importGen
   const isLatest = (): boolean => gen === importGen
-  const run = importTail.then(() => (isLatest() ? runImport(isLatest) : 0))
+  importsPending++
+  const run = importTail
+    .then(() => (isLatest() ? runImport(isLatest, ifChanged) : 0))
+    .finally(() => {
+      importsPending--
+    })
   importTail = run.then(
     () => undefined,
     () => undefined
@@ -67,13 +96,30 @@ export function importCookiesToMusicSession(): Promise<number> {
   return result
 }
 
-async function runImport(isLatest: () => boolean): Promise<number> {
-  const cookies = readYouTubeCookies(getCookiesFilePath())
+async function hasSapisid(ses: Electron.Session): Promise<boolean> {
+  try {
+    const stored = await ses.cookies.get({ name: 'SAPISID' })
+    return stored.some((c) => c.name === 'SAPISID' && !!c.value)
+  } catch {
+    return false
+  }
+}
+
+async function runImport(isLatest: () => boolean, ifChanged = false): Promise<number> {
+  const path = getCookiesFilePath()
+  // Taken before the read: a file rewritten meanwhile gets a new stamp and
+  // is imported again next time.
+  const stamp = cookieFileStamp(path)
+  const ses = session.fromPartition(MUSIC_PARTITION)
+  const prev = lastImport
+  if (ifChanged && stamp !== null && prev?.stamp === stamp && (await hasSapisid(ses))) return prev.count
+  const cookies = readYouTubeCookies(path)
   if (cookies.length === 0) return 0
 
-  const ses = session.fromPartition(MUSIC_PARTITION)
   ses.setUserAgent(CHROME_UA)
 
+  // Anything that started clearing is no longer the last full import.
+  lastImport = null
   await clearAllCookies()
 
   let imported = 0
@@ -124,6 +170,7 @@ async function runImport(isLatest: () => boolean): Promise<number> {
   await ensureConsentCookies(ses)
 
   console.log(`[library-session] imported ${imported} cookies into ${MUSIC_PARTITION}`)
+  if (stamp !== null && isLatest() && imported > 0) lastImport = { stamp, count: imported }
 
   // Verification log — what does Electron actually have for youtube.com
   // now? Tells us at a glance whether the most critical auth cookies are
@@ -184,6 +231,7 @@ async function ensureConsentCookies(ses: Electron.Session): Promise<void> {
 // or running, so none of them writes cookies back after the wipe.
 export function clearMusicSessionCookies(): Promise<void> {
   ++importGen
+  lastImport = null
   const run = importTail.then(() => clearAllCookies())
   importTail = run.then(
     () => undefined,

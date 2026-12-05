@@ -78,6 +78,54 @@ try {
   h.file = [{ name: 'SID', value: 'again' }]
   assert.equal(await ls.importCookiesToMusicSession(), 1)
   assert.deepEqual(values(), ['SID=again'])
+
+  // ensureMusicSessionCookies: no wipe when the file is the one last
+  // imported and SAPISID is still there.
+  h.file = [
+    { name: 'SID', value: 's1' },
+    { name: 'SAPISID', value: 's1' }
+  ]
+  h.stamp = 'cookies.txt|1|100'
+  assert.equal(await ls.importCookiesToMusicSession(), 2)
+  h.log.length = 0
+  assert.equal(await ls.ensureMusicSessionCookies(), 2)
+  assert.deepEqual(h.log, [], 'unchanged file: nothing cleared or set')
+  // A cookie the page rotated in the meantime is left alone.
+  for (const c of h.jar.values()) if (c.name === 'SID') c.value = 'rotated'
+  assert.equal(await ls.ensureMusicSessionCookies(), 2)
+  assert.deepEqual(values(), ['SAPISID=s1', 'SID=rotated'])
+  // The file changed: imported again.
+  h.file = [
+    { name: 'SID', value: 's2' },
+    { name: 'SAPISID', value: 's2' }
+  ]
+  h.stamp = 'cookies.txt|2|100'
+  assert.equal(await ls.ensureMusicSessionCookies(), 2)
+  assert.deepEqual(values(), ['SAPISID=s2', 'SID=s2'])
+  // SAPISID gone from the partition: imported again even with the same file.
+  for (const [k, c] of h.jar) if (c.name === 'SAPISID') h.jar.delete(k)
+  h.log.length = 0
+  assert.equal(await ls.ensureMusicSessionCookies(), 2)
+  assert.deepEqual(values(), ['SAPISID=s2', 'SID=s2'])
+  // While a full import is queued or running, ensure joins it instead of
+  // starting another one.
+  h.stamp = 'cookies.txt|3|100'
+  h.file = [{ name: 'SAPISID', value: 's3' }]
+  h.log.length = 0
+  const full = ls.importCookiesToMusicSession()
+  const joined = ls.ensureMusicSessionCookies()
+  assert.equal(await full, 1)
+  assert.equal(await joined, 1)
+  assert.equal(h.log.filter((l) => l === 'set SAPISID=s3').length, 1)
+  // A wipe forgets the last import: the next ensure imports.
+  await ls.clearMusicSessionCookies()
+  assert.equal(await ls.ensureMusicSessionCookies(), 1)
+  assert.deepEqual(values(), ['SAPISID=s3'])
+  // No stamp (file unreadable): always imported.
+  h.stamp = null
+  h.log.length = 0
+  await ls.ensureMusicSessionCookies()
+  assert.ok(h.log.includes('set SAPISID=s3'))
 } finally {
   console.log = realLog
 }

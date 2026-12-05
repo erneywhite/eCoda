@@ -8,7 +8,7 @@
 // YouTube/Google lines are kept in the real file, and the scratch file is
 // deleted right away.
 
-import { chmodSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
 export const NETSCAPE_HEADER = '# Netscape HTTP Cookie File\n'
@@ -60,6 +60,17 @@ export function parseNetscapeLine(rawLine: string): NetscapeCookie | null {
 }
 
 // YouTube/Google cookies from a cookies file. Empty if it doesn't exist.
+// Identity of the cookies file as written: path + mtime + size. null when
+// the file is missing or unreadable.
+export function cookieFileStamp(path: string): string | null {
+  try {
+    const st = statSync(path)
+    return `${path}|${st.mtimeMs}|${st.size}`
+  } catch {
+    return null
+  }
+}
+
 export function readYouTubeCookies(path: string): NetscapeCookie[] {
   if (!existsSync(path)) return []
   const out: NetscapeCookie[] = []

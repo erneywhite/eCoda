@@ -134,6 +134,21 @@ export function getAccountState(): AccountState {
   return snapshot()
 }
 
+// Who requests go to right now, per the last account discovery: the key
+// (channel id or email key) of the account at the active index. null while
+// that is not known: discovery still running, or failed with a list that
+// may be stale, or nobody listed at that index. `known`: signed-in
+// accounts with a key in that list.
+export function activeAccountIdentity(): { active: string | null; known: number; selected: string | null } {
+  const fresh =
+    state.status !== 'loading' && state.status !== 'not-connected' && (state.status !== 'error' || partialListFresh)
+  return {
+    active: fresh ? accountAt(state.accounts, getActiveAuthUser()) : null,
+    known: fresh ? state.accounts.filter((a) => !!a.channelId).length : 0,
+    selected: state.selectedChannelId
+  }
+}
+
 export function onAccountState(cb: (s: AccountState) => void): () => void {
   listeners.add(cb)
   return () => listeners.delete(cb)

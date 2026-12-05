@@ -124,9 +124,25 @@ for (const e of [
 ]) {
   assert.equal(codeFromUnknown(new Error(`${e} loading 'https://music.youtube.com/'`)), 'network', e)
 }
-// Other Chromium failures stay unknown (not a connectivity problem).
-assert.equal(codeFromUnknown(new Error("ERR_ABORTED (-3) loading 'https://music.youtube.com/'")), 'unknown')
-assert.equal(codeFromUnknown(new Error('ERR_CERT_AUTHORITY_INVALID (-202)')), 'unknown')
+// Every other Chromium net error is a failed load too, not something about
+// the request: a captive portal's certificate, a reset connection, resume
+// from sleep, a firewall block, an aborted load.
+for (const e of [
+  "ERR_ABORTED (-3) loading 'https://music.youtube.com/'",
+  'ERR_CERT_AUTHORITY_INVALID (-202)',
+  'net::ERR_CONNECTION_RESET',
+  'ERR_CONNECTION_CLOSED (-100)',
+  'ERR_NETWORK_IO_SUSPENDED (-12)',
+  'ERR_NETWORK_ACCESS_DENIED (-138)',
+  'ERR_SSL_PROTOCOL_ERROR (-107)',
+  'ERR_EMPTY_RESPONSE (-324)',
+  'ERR_TUNNEL_CONNECTION_FAILED (-111)'
+]) {
+  assert.equal(codeFromUnknown(new Error(e)), 'network', e)
+}
+// Our own tag is not a Chromium code.
+assert.equal(codeFromUnknown(new Error('ECODA_ERR_SOMETHING happened')), 'unknown')
+assert.equal(codeFromUnknown(new Error('XERR_FOO')), 'unknown')
 assert.equal(codeFromUnknown(new Error('Cannot read properties of undefined')), 'unknown')
 assert.equal(codeFromUnknown(new CodedError('auth', 'z')), 'auth')
 assert.equal(codeFromUnknown(undefined), 'unknown')

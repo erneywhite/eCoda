@@ -8,6 +8,7 @@ import {
   expiredReason,
   isSessionRefreshed,
   markSessionHealthy,
+  noteAuthSuccess,
   refreshSession,
   withAuthRetry
 } from '../src/main/session-refresh.ts'
@@ -18,8 +19,9 @@ assert.equal(REFRESH_MIN_INTERVAL_MS, 60 * SEC)
 assert.equal(FAILURE_COOLDOWN_MS, 10 * MIN)
 
 function setup(outcomes) {
-  const state = { now: 1_000_000, refreshes: 0, expired: [], outcomes: [...outcomes] }
+  const state = { now: 1_000_000, refreshes: 0, expired: [], recovered: 0, outcomes: [...outcomes] }
   configureSessionRefresh({
+    onRecovered: () => state.recovered++,
     refresher: async () => {
       state.refreshes++
       await new Promise((r) => setTimeout(r, 5))
@@ -223,6 +225,59 @@ const authErr = () => Object.assign(new Error('ECODA_ERR:auth: x'), { code: 'aut
   }, { retryInPlace: false }).catch((e) => e)
   assert.equal(err2.code, 'auth')
   assert.deepEqual(t.expired, ['logged-out'])
+}
+
+// 'busy' (a Connect / profile switch in flight) is never cached: the next
+// auth error refreshes right away instead of waiting out the cooldown.
+{
+  const s = setup(['busy', 'ok'])
+  assert.equal(await refreshSession('a'), 'busy')
+  assert.equal(s.refreshes, 1)
+  s.now += 5 * SEC
+  assert.equal(await refreshSession('b'), 'ok')
+  assert.equal(s.refreshes, 2)
+  // withAuthRetry passes a busy refresh through as the original error, no
+  // expiry.
+  const t = setup(['busy'])
+  const err = await withAuthRetry(async () => {
+    throw authErr()
+  }).catch((e) => e)
+  assert.equal(err.code, 'auth')
+  assert.deepEqual(t.expired, [])
+  // An 'error' outcome still is cached.
+  const u = setup(['error', 'ok'])
+  assert.equal(await refreshSession('a'), 'error')
+  u.now += 5 * SEC
+  assert.equal(await refreshSession('b'), 'error')
+  assert.equal(u.refreshes, 1)
+}
+
+// A success after an expiry clears it and reports the recovery once.
+{
+  const s = setup(['ok'])
+  let n = 0
+  // Fresh cookies, still rejected: expired 'rejected'.
+  await withAuthRetry(async () => {
+    n++
+    throw authErr()
+  }).catch(() => undefined)
+  assert.equal(n, 2)
+  assert.equal(expiredReason(), 'rejected')
+  assert.deepEqual(s.expired, ['rejected'])
+  // Nothing to clear while healthy... and now an authenticated call works.
+  noteAuthSuccess()
+  assert.equal(expiredReason(), null)
+  assert.equal(s.recovered, 1)
+  noteAuthSuccess()
+  assert.equal(s.recovered, 1)
+  // The cooldown left by the rejection is gone: the next auth error may
+  // refresh at once, and a later expiry is reported again.
+  s.now += 2 * MIN
+  await withAuthRetry(async () => {
+    throw authErr()
+  }).catch(() => undefined)
+  assert.equal(s.refreshes, 2)
+  assert.deepEqual(s.expired, ['rejected', 'rejected'])
 }
 
 console.log('test-session-refresh: all passed')

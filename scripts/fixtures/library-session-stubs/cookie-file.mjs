@@ -10,3 +10,8 @@ export function readYouTubeCookies() {
     ...c
   }))
 }
+
+// The file's identity: whatever the test put in globalThis.__libsess.stamp.
+export function cookieFileStamp() {
+  return globalThis.__libsess.stamp ?? null
+}

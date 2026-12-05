@@ -1,10 +1,10 @@
 import { BrowserWindow } from 'electron'
-import { MUSIC_PARTITION, importCookiesToMusicSession } from './library-session'
+import { MUSIC_PARTITION, ensureMusicSessionCookies } from './library-session'
 import { isYouTubeAuthDomain } from './cookie-file'
 import { getLocale } from './auth'
 import { CodedError, codeFromUnknown } from './errors'
 import { classifyInnertubeResponse } from './innertube-response'
-import { withAuthRetry } from './session-refresh'
+import { noteAuthSuccess, withAuthRetry } from './session-refresh'
 import { getActiveAuthUser, normalizeAuthUser, storeActiveAuthUser } from './auth-user'
 import { buildPlaybackPingUrl } from './history-logic'
 
@@ -91,8 +91,9 @@ export async function harvestTokens(): Promise<HarvestedTokens | null> {
 
 async function doHarvest(authUser: number): Promise<HarvestedTokens | null> {
   // Make sure cookies are loaded into the partition before we open a
-  // window on it. Idempotent and cheap if they're already there.
-  await importCookiesToMusicSession().catch(() => undefined)
+  // window on it. A no-op when they already are (no wipe under a live
+  // proxy page, see ensureMusicSessionCookies).
+  await ensureMusicSessionCookies().catch(() => undefined)
 
   const win = new BrowserWindow({
     show: false,
@@ -211,7 +212,7 @@ async function getProxyWindow(): Promise<BrowserWindow> {
   // for the old index is never adopted.
   const authUser = getActiveAuthUser()
   const ready = (async () => {
-    await importCookiesToMusicSession().catch(() => undefined)
+    await ensureMusicSessionCookies().catch(() => undefined)
     const win = new BrowserWindow({
       show: false,
       width: 1024,
@@ -382,11 +383,14 @@ export async function innertubeFetch(
   // Hold authenticated calls until the launch-time cookie refresh lands —
   // see setAuthReadyGate above. Resolved (or timed out) within seconds.
   await authReadyGate
-  return withAuthRetry(
+  const result = await withAuthRetry(
     () => fetchWithProxyRecovery(endpoint, body, requireAuth, null, pin, brokenPinIsAuth),
     // A pinned page is retired by the refresh: never retry on it.
     pin ? { retryInPlace: false } : {}
   )
+  // A logged-in answer proves the session works (clears a stale "expired").
+  if (requireAuth) noteAuthSuccess()
+  return result
 }
 
 async function fetchWithProxyRecovery(

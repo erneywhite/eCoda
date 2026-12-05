@@ -15,8 +15,11 @@
 // sent: plays go straight to the queue and flushes wait for the refresh.
 //
 // Plays belong to the person who listened: Disconnect, a browser profile
-// switch and an account switch clear the queue. YouTube takes no play time
-// either, so a flushed play shows up in the history at flush time.
+// switch and an account switch clear the queue, and every queued play
+// carries the key of the account it was counted under, so a flush never
+// sends it to anyone else (another person signed in at the same index
+// after a restart). YouTube takes no play time either, so a flushed play
+// shows up in the history at flush time.
 //
 // Full URLs are never logged: they carry session identifiers.
 
@@ -30,6 +33,7 @@ import { expiredReason, isSessionRefreshed } from './session-refresh'
 import { innertubeFetch, isPinnedBroken, pinProxyWindow, sendPlaybackPing, type ProxyPin } from './token-harvest'
 import { isVideoId } from './validate'
 import {
+  accountVerdict,
   enqueuePlay,
   failureAction,
   flushFailure,
@@ -41,6 +45,7 @@ import {
   removeQueued,
   runOnFreshPin,
   setAttempts,
+  type ActiveAccount,
   type QueuedPlay
 } from './history-logic'
 
@@ -48,6 +53,28 @@ const FLUSH_INTERVAL_MS = 10 * 60 * 1000
 // Pause between queued plays during a flush, so a long offline stretch
 // doesn't fire a burst of requests.
 const FLUSH_GAP_MS = 400
+// While the session is marked expired, the timer flush tries the oldest
+// queued play at most this often: if it goes out, the session works again
+// (noteAuthSuccess clears the flag) and the rest follows.
+const EXPIRED_PROBE_INTERVAL_MS = 30 * 60 * 1000
+let lastExpiredProbe = 0
+
+// Who reports go to (see accountVerdict). Wired by index.ts to the account
+// discovery, so this module does not import accounts.ts. `selected`: the
+// saved choice, used to tag a play queued while discovery is still running.
+export interface HistoryAccounts extends ActiveAccount {
+  selected: string | null
+}
+let accountsNow: () => HistoryAccounts = () => ({ active: null, known: 0, selected: null })
+export function setHistoryAccountProvider(fn: () => HistoryAccounts): void {
+  accountsNow = fn
+}
+
+// The account a play counted now belongs to.
+function playAccount(): string | null {
+  const a = accountsNow()
+  return a.active ?? a.selected
+}
 
 // The account index changed between /player and the ping: the tracking URL
 // belongs to another account than the page that would send it.
@@ -155,8 +182,14 @@ async function sendPair(videoId: string, pin: ProxyPin, brokenPinIsAuth: boolean
   return await sendPlaybackPing(tracking.baseUrl, makeCpn(), pin)
 }
 
-function addToQueue(videoId: string, at: number, playId: string, gen: number): Promise<QueuedPlay[]> {
-  return updateQueue((q) => (gen === queueGen ? enqueuePlay(q, videoId, at, playId) : null))
+function addToQueue(
+  videoId: string,
+  at: number,
+  playId: string,
+  gen: number,
+  account: string | null
+): Promise<QueuedPlay[]> {
+  return updateQueue((q) => (gen === queueGen ? enqueuePlay(q, videoId, at, playId, account) : null))
 }
 
 function fallbackPlayId(videoId: string, at: number): string {
@@ -172,11 +205,14 @@ export async function reportPlay(raw: unknown, rawPlayId?: unknown): Promise<voi
   const at = Date.now()
   const playId = isPlayId(rawPlayId) ? rawPlayId : fallbackPlayId(videoId, at)
   const gen = queueGen
+  // Taken when the play is counted: by the time a queued play is flushed,
+  // the browser may be signed in to someone else.
+  const account = playAccount()
   if (expiredReason() !== null) {
     // No auth traffic while the session is known expired: the play waits
     // for the refresh (onSessionRestored).
     console.warn(`[history] ${videoId} queued (session expired)`)
-    await addToQueue(videoId, at, playId, gen)
+    await addToQueue(videoId, at, playId, gen, account)
     return
   }
   try {
@@ -190,7 +226,7 @@ export async function reportPlay(raw: unknown, rawPlayId?: unknown): Promise<voi
     const code = failureCode(err)
     if (failureAction(code) === 'keep') {
       console.warn(`[history] ${videoId} not reported (${code}), queued`)
-      await addToQueue(videoId, at, playId, gen)
+      await addToQueue(videoId, at, playId, gen, account)
     } else {
       console.warn(`[history] ${videoId} not reported (${code}), dropped`)
     }
@@ -212,8 +248,10 @@ export function flushHistoryQueue(reason: string, sessionProven = false): Promis
   return run
 }
 
-function canSend(gen: number): Promise<boolean> | boolean {
-  if (gen !== queueGen || expiredReason() !== null) return false
+// `probe`: this send is the one allowed while the session is marked
+// expired (see EXPIRED_PROBE_INTERVAL_MS).
+function canSend(gen: number, probe = false): Promise<boolean> | boolean {
+  if (gen !== queueGen || (!probe && expiredReason() !== null)) return false
   return reportingAllowed()
 }
 
@@ -225,18 +263,37 @@ async function doFlush(reason: string, sessionProven: boolean): Promise<void> {
     return pruned.length !== q.length ? pruned : null
   })
   if (pending.length === 0) return
+  let probe = false
   if (expiredReason() !== null) {
-    console.log(`[history] ${pending.length} queued, session expired: flush (${reason}) waits for a refresh`)
-    return
+    if (reason !== 'timer' || now - lastExpiredProbe < EXPIRED_PROBE_INTERVAL_MS) {
+      console.log(`[history] ${pending.length} queued, session expired: flush (${reason}) waits for a refresh`)
+      return
+    }
+    // A tray session can run for days with nothing else touching the
+    // session: try one play to see whether it works again.
+    lastExpiredProbe = now
+    probe = true
   }
-  if (!(await canSend(gen))) return
-  console.log(`[history] flushing ${pending.length} queued (${reason})`)
+  if (!(await canSend(gen, probe))) return
+  console.log(`[history] flushing ${pending.length} queued (${reason}${probe ? ', probing the session' : ''})`)
   // A snapshot: entries added during the flush wait for the next one.
   const entries = [...pending]
   let sent = 0
   let consecutive = 0
+  let probed = false
   for (const entry of entries) {
-    if (!(await canSend(gen))) return
+    if (!(await canSend(gen, probe && !probed))) return
+    const verdict = accountVerdict(entry.account, accountsNow())
+    if (verdict === 'hold') {
+      console.log(`[history] flush (${reason}) waits: active account not known yet`)
+      return
+    }
+    if (verdict === 'drop') {
+      console.warn(`[history] queued ${entry.videoId} dropped (counted under another account)`)
+      await updateQueue((q) => (gen === queueGen ? removeQueued(q, entry.playId) : null))
+      continue
+    }
+    probed = true
     try {
       await sendPlay(entry.videoId)
       sent++
@@ -260,6 +317,8 @@ async function doFlush(reason: string, sessionProven: boolean): Promise<void> {
         console.warn(`[history] flush stopped (${code}), ${sent} sent`)
         return
       }
+      // A failed probe says the session is still not usable: stop there.
+      if (probe && expiredReason() !== null) return
     }
     await new Promise((r) => setTimeout(r, FLUSH_GAP_MS))
   }

@@ -14,6 +14,9 @@ export interface QueuedPlay {
   // Flushes in which sending this entry failed for a reason tied to the
   // entry (see flushFailure).
   attempts: number
+  // Key (channel id or `em:` email key) of the Google account the play
+  // was counted under. Missing in queues written before 1.13.0.
+  account?: string
 }
 
 export const QUEUE_CAP = 200
@@ -102,24 +105,21 @@ export function isPlayId(raw: unknown): raw is string {
   return typeof raw === 'string' && PLAY_ID_RE.test(raw)
 }
 
-// What to do with a play whose report failed, by error code. Retryable
-// failures stay queued: no network, a timeout, a session that a refresh
-// will heal, YouTube throttling, a server error, or the account index
-// changing between /player and the ping, or a session refresh that retired
-// the page the report ran on. Anything that says the video itself is wrong
-// drops the entry.
+// What to do with a play whose report failed, by error code. Only a
+// failure that says the video itself is wrong (gone, blocked, a bad id)
+// drops the entry. Everything else stays queued: no network, a timeout, a
+// session that a refresh will heal, YouTube throttling, a server error, the
+// account index changing between /player and the ping, a session refresh
+// that retired the page the report ran on, and any failure we can't
+// classify ('unknown'): an unrecognised load error of the proxy page must
+// not wipe the queue.
 export function failureAction(code: string): 'keep' | 'drop' {
   switch (code) {
-    case 'network':
-    case 'timeout':
-    case 'auth':
-    case 'rate-limited':
-    case 'http':
-    case 'account-changed':
-    case 'session-refreshed':
-      return 'keep'
-    default:
+    case 'unavailable':
+    case 'invalid':
       return 'drop'
+    default:
+      return 'keep'
   }
 }
 
@@ -129,7 +129,11 @@ export function failureAction(code: string): 'keep' | 'drop' {
 const GLOBAL_FAILURES = new Set(['network', 'timeout', 'rate-limited', 'account-changed', 'session-refreshed'])
 // Failures that may be tied to the entry or to the session. They are
 // charged only once the session is proven to work (see flushFailure).
-const ENTRY_OR_SESSION_FAILURES = new Set(['auth', 'http'])
+// Everything that is neither global nor a definite "the video is wrong"
+// ('unavailable' / 'invalid') falls in this group, 'unknown' included.
+function entryOrSessionFailure(code: string): boolean {
+  return !GLOBAL_FAILURES.has(code) && failureAction(code) === 'keep'
+}
 
 export interface FlushFailure {
   // 'keep' (with `attempts` as the new count) or 'drop'.
@@ -163,7 +167,7 @@ export function flushFailure(
   sessionProven: boolean
 ): FlushFailure {
   if (GLOBAL_FAILURES.has(code)) return { entry: 'keep', attempts, stop: true, charged: false }
-  if (ENTRY_OR_SESSION_FAILURES.has(code) && !sessionProven) {
+  if (entryOrSessionFailure(code) && !sessionProven) {
     return { entry: 'keep', attempts, stop: true, charged: false }
   }
   if (failureAction(code) === 'drop') return { entry: 'drop', attempts, stop: false, charged: false }
@@ -225,14 +229,15 @@ export function parseQueue(raw: unknown): QueuedPlay[] {
   const out: QueuedPlay[] = []
   for (const e of list) {
     if (!e || typeof e !== 'object') continue
-    const { videoId, at, playId, attempts } = e as Record<string, unknown>
+    const { videoId, at, playId, attempts, account } = e as Record<string, unknown>
     if (typeof videoId !== 'string' || !VIDEO_ID_RE.test(videoId)) continue
     if (typeof at !== 'number' || !Number.isFinite(at)) continue
     out.push({
       videoId,
       at,
       playId: isPlayId(playId) ? playId : `${videoId}-${Math.trunc(Math.abs(at))}`,
-      attempts: typeof attempts === 'number' && Number.isInteger(attempts) && attempts > 0 ? attempts : 0
+      attempts: typeof attempts === 'number' && Number.isInteger(attempts) && attempts > 0 ? attempts : 0,
+      ...(isAccountTag(account) ? { account } : {})
     })
   }
   return out
@@ -263,10 +268,38 @@ export function enqueuePlay(
   entries: readonly QueuedPlay[],
   videoId: string,
   at: number,
-  playId: string
+  playId: string,
+  account?: string | null
 ): QueuedPlay[] {
   if (entries.some((e) => e.playId === playId)) return pruneQueue(entries, at)
-  return pruneQueue([...entries, { videoId, at, playId, attempts: 0 }], at)
+  const entry: QueuedPlay = { videoId, at, playId, attempts: 0 }
+  if (isAccountTag(account)) entry.account = account
+  return pruneQueue([...entries, entry], at)
+}
+
+function isAccountTag(v: unknown): v is string {
+  return typeof v === 'string' && v.length > 0 && v.length <= 128
+}
+
+// Who a flush would send to right now. `active`: key of the account at the
+// active index per the last account discovery, null while unknown
+// (discovery running or failed). `known`: signed-in accounts in that list.
+export interface ActiveAccount {
+  active: string | null
+  known: number
+}
+
+// Whether a queued play may go out to the active account. A play belongs
+// to the account it was counted under and is never sent to another one
+// (the browser may now be signed in to someone else at the same index).
+// 'hold': who would receive it is not known yet, so the flush waits.
+// Plays queued before entries carried an account go out only when the
+// browser has exactly one account, the only case where it can't be someone
+// else's.
+export function accountVerdict(entryAccount: string | undefined, a: ActiveAccount): 'send' | 'drop' | 'hold' {
+  if (a.active === null) return 'hold'
+  if (entryAccount === undefined) return a.known === 1 ? 'send' : 'drop'
+  return entryAccount === a.active ? 'send' : 'drop'
 }
 
 // Video ids of the first `limit` rows of a /browse FEmusic_history

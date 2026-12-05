@@ -9,6 +9,7 @@ import {
   QUEUE_MAX_AGE_MS,
   buildPlaybackPingUrl,
   enqueuePlay,
+  accountVerdict,
   failureAction,
   flushFailure,
   historyTopIds,
@@ -128,12 +129,30 @@ const ID2 = 'abcdefghijk'
 
 // ---- failure handling ----
 {
-  for (const c of ['network', 'timeout', 'auth', 'rate-limited', 'http', 'account-changed', 'session-refreshed']) {
+  for (const c of [
+    'network',
+    'timeout',
+    'auth',
+    'rate-limited',
+    'http',
+    'account-changed',
+    'session-refreshed',
+    // Not entry-specific: an unclassified proxy page failure must not wipe
+    // the queue.
+    'unknown',
+    'resolve',
+    'not-connected'
+  ]) {
     assert.equal(failureAction(c), 'keep', c)
   }
-  for (const c of ['invalid', 'unavailable', 'unknown', 'resolve', 'not-connected']) {
+  for (const c of ['invalid', 'unavailable']) {
     assert.equal(failureAction(c), 'drop', c)
   }
+  // 'unknown' behaves like auth/http: before the session is proven it stops
+  // the flush uncharged; once proven it costs an attempt.
+  assert.deepEqual(flushFailure('unknown', 0, 0, false), { entry: 'keep', attempts: 0, stop: true, charged: false })
+  assert.deepEqual(flushFailure('unknown', 1, 0, true), { entry: 'keep', attempts: 2, stop: false, charged: true })
+  assert.equal(flushFailure('unknown', MAX_ATTEMPTS - 1, 0, true).entry, 'drop')
 
   // Network-wide failures: stop, entry kept, no attempt charged.
   for (const c of ['network', 'timeout', 'rate-limited', 'account-changed', 'session-refreshed']) {
@@ -459,6 +478,34 @@ const ID2 = 'abcdefghijk'
   assert.deepEqual(historyTopIds(resp), [ID, ID2, ID, 'aaaaaaaaaaa', 'bbbbbbbbbbb'])
   assert.deepEqual(historyTopIds(resp, 2), [ID, ID2])
   assert.deepEqual(historyTopIds({}), [])
+}
+
+// ---- queued plays carry their account ----
+{
+  const now = 1_800_000_000_000
+  const A = 'UCaaaaaaaaaaaaaaaaaaaaaa'
+  const B = 'UCbbbbbbbbbbbbbbbbbbbbbb'
+  let q = enqueuePlay([], ID, now, 'play-acc-01', A)
+  q = enqueuePlay(q, ID2, now + 1, 'play-acc-02', null)
+  assert.equal(q[0].account, A)
+  assert.equal('account' in q[1], false)
+  // Survives the file round trip; junk is ignored.
+  const back = parseQueue(JSON.parse(JSON.stringify(q)))
+  assert.equal(back[0].account, A)
+  assert.equal(back[1].account, undefined)
+  assert.equal(parseQueue([{ videoId: ID, at: now, playId: 'play-x-0001', account: 42 }])[0].account, undefined)
+  assert.equal(parseQueue([{ videoId: ID, at: now, playId: 'play-x-0001', account: '' }])[0].account, undefined)
+
+  // Same account: send. Another person at the active index: drop.
+  assert.equal(accountVerdict(A, { active: A, known: 2 }), 'send')
+  assert.equal(accountVerdict(A, { active: B, known: 1 }), 'drop')
+  // Not known who would receive it: wait.
+  assert.equal(accountVerdict(A, { active: null, known: 0 }), 'hold')
+  assert.equal(accountVerdict(undefined, { active: null, known: 0 }), 'hold')
+  // Old entries without an account: only when the browser has one account.
+  assert.equal(accountVerdict(undefined, { active: B, known: 1 }), 'send')
+  assert.equal(accountVerdict(undefined, { active: B, known: 2 }), 'drop')
+  assert.equal(accountVerdict(undefined, { active: B, known: 0 }), 'drop')
 }
 
 console.log('test-history-logic: ok')

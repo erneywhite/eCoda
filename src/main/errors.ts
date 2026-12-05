@@ -191,11 +191,19 @@ function errorText(err: unknown): string {
   return String(err)
 }
 
+// Any Chromium net error code ("net::ERR_CONNECTION_RESET", "ERR_CERT_…",
+// "ERR_SSL_…", "ERR_EMPTY_RESPONSE", "ERR_ABORTED", …), as BrowserWindow
+// loadURL and the network stack report them. None of them says anything
+// about the request itself: the page or the connection failed to load. The
+// lookbehind keeps our own "ECODA_ERR:" tag from matching.
+const CHROMIUM_NET_ERROR_RE = /(?<![A-Za-z0-9_])(?:net::)?ERR_[A-Z][A-Z0-9_]*/
+
 // For youtubei.js / fetch / Electron load errors that carry no code of ours.
 export function codeFromUnknown(err: unknown): ErrorCode {
   if (isCoded(err)) return err.code
   const text = errorText(err)
-  return NETWORK_MARKERS.some((m) => text.includes(m)) ? 'network' : 'unknown'
+  if (NETWORK_MARKERS.some((m) => text.includes(m))) return 'network'
+  return CHROMIUM_NET_ERROR_RE.test(text) ? 'network' : 'unknown'
 }
 
 // Passes a coded error through unchanged; wraps anything else.

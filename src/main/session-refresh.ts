@@ -14,7 +14,10 @@
 // Pure module: no imports, so Node can load it directly in tests
 // (scripts/test-session-refresh.mjs). index.ts wires the real refresher.
 
-export type RefreshOutcome = 'ok' | 'logged-out' | 'needs-access' | 'no-browser' | 'error'
+// 'busy': the refresh could not run because a Connect / profile switch is
+// rewriting the session right now (or overtook it). Says nothing about the
+// session, so it is never cached: the next auth error may refresh at once.
+export type RefreshOutcome = 'ok' | 'logged-out' | 'needs-access' | 'no-browser' | 'error' | 'busy'
 export type ExpiredReason = 'logged-out' | 'rejected'
 
 export const REFRESH_MIN_INTERVAL_MS = 60_000
@@ -23,11 +26,15 @@ export const FAILURE_COOLDOWN_MS = 10 * 60_000
 interface RefreshConfig {
   refresher: (reason: string) => Promise<RefreshOutcome>
   onExpired: (r: ExpiredReason) => void
+  // The session was marked expired and an authenticated call has since
+  // succeeded (noteAuthSuccess): it works again.
+  onRecovered?: () => void
   now?: () => number
 }
 
 let refresher: ((reason: string) => Promise<RefreshOutcome>) | null = null
 let onExpired: (r: ExpiredReason) => void = () => {}
+let onRecovered: () => void = () => {}
 let now: () => number = Date.now
 let inflight: Promise<RefreshOutcome> | null = null
 let last: { outcome: RefreshOutcome; at: number } | null = null
@@ -37,6 +44,7 @@ let expired: ExpiredReason | null = null
 export function configureSessionRefresh(o: RefreshConfig): void {
   refresher = o.refresher
   onExpired = o.onExpired
+  onRecovered = o.onRecovered ?? (() => {})
   now = o.now ?? Date.now
   inflight = null
   last = null
@@ -61,7 +69,7 @@ export function refreshSession(reason: string): Promise<RefreshOutcome> {
     } catch {
       outcome = 'error'
     }
-    last = { outcome, at: now() }
+    if (outcome !== 'busy') last = { outcome, at: now() }
     return outcome
   })().finally(() => {
     inflight = null
@@ -142,6 +150,23 @@ export async function withAuthRetry<T>(fn: () => Promise<T>, opts: AuthRetryOpti
 export function markSessionHealthy(): void {
   expired = null
   last = null
+}
+
+// An authenticated call (one that checks the logged-in flag) succeeded.
+// While the session was marked expired, that is proof it works again: a
+// rejection that YouTube took back by itself (a few minutes of "Premium
+// not detected"), or a refresh misread as a logout. Without this the flag
+// stayed set for the rest of the run (history reporting suspended) because
+// no later auth error would ever trigger the refresh that clears it.
+export function noteAuthSuccess(): void {
+  if (expired === null) return
+  expired = null
+  last = null
+  try {
+    onRecovered()
+  } catch {
+    // A listener failure must not fail the successful call.
+  }
 }
 
 export function expiredReason(): ExpiredReason | null {

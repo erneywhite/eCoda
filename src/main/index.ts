@@ -148,10 +148,12 @@ import {
   flushHistoryQueue,
   onSessionRestored,
   reportPlay,
+  setHistoryAccountProvider,
   startHistoryScheduler
 } from './history'
 import { historyTopIds } from './history-logic'
 import {
+  activeAccountIdentity,
   clearAccountsForProfileSwitch,
   getAccountState,
   onAccountState,
@@ -1540,6 +1542,16 @@ app.whenReady().then(async () => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('auth:expired', { reason })
       }
+    },
+    // An authenticated call went through after the expiry: same as a
+    // successful refresh for the renderer (banner gone, auth caches
+    // dropped) and for history (held plays go out).
+    onRecovered: () => {
+      console.log('[session] authenticated call succeeded: session no longer expired')
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('auth:refreshed', { reason: 'auth-error' })
+      }
+      onSessionRestored()
     }
   })
   // URLs are bound to the client IP (ip=), and after sleep the network has
@@ -1563,6 +1575,10 @@ app.whenReady().then(async () => {
     .catch((err) => console.warn('[history] startup flush failed:', err))
   startHistoryScheduler()
 })
+
+// Queued plays are tagged with, and only sent to, the account they were
+// counted under (history.ts).
+setHistoryAccountProvider(activeAccountIdentity)
 
 // Rethrows any metadata failure as a CodedError, so the renderer finds an
 // ECODA_ERR code in the IPC rejection message.
@@ -1874,7 +1890,9 @@ function reconnectSession(reason: 'startup' | 'auth-error'): Promise<RefreshOutc
 async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<RefreshOutcome> {
   const tag = reason === 'startup' ? '[startup-reconnect]' : '[session-refresh]'
   const epoch = authEpoch
-  if (connectsInFlight > 0) return 'error'
+  // A Connect / profile switch is rewriting the session: not a failed
+  // refresh (never cached, see RefreshOutcome 'busy').
+  if (connectsInFlight > 0) return 'busy'
   const browser = await getBrowser()
   if (!browser) return 'no-browser'
   // macOS: no Full Disk Access → the cookie read can't succeed. Say so
@@ -1914,7 +1932,7 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
     })
     if (epoch !== authEpoch) {
       console.warn(`${tag} superseded by connect/disconnect; result dropped`)
-      return 'error'
+      return 'busy'
     }
     if (check === 'read-failed') {
       // Locked cookie DB, decryption error, network, bot check: not proof
@@ -1939,7 +1957,7 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
     }
     if (epoch !== authEpoch) {
       console.warn(`${tag} superseded by connect/disconnect; result dropped`)
-      return 'error'
+      return 'busy'
     }
     markSessionHealthy()
     // Re-resolve the account index on the fresh cookies before telling the
@@ -1952,7 +1970,7 @@ async function doReconnectSession(reason: 'startup' | 'auth-error'): Promise<Ref
     )
     if (epoch !== authEpoch) {
       console.warn(`${tag} superseded by connect/disconnect; result dropped`)
-      return 'error'
+      return 'busy'
     }
     console.log(`${tag} done in ${Date.now() - t0}ms`)
     if (mainWindow && !mainWindow.isDestroyed()) {

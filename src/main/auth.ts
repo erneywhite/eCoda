@@ -2,7 +2,6 @@ import { isAccountKey } from './account-parse'
 import { browserSpec, getActiveProfile, profileSourceFor, type ProfileSource } from './browser-profiles'
 import { app } from 'electron'
 import { existsSync, readdirSync, statSync } from 'node:fs'
-import { readFile, writeFile, rename } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -14,6 +13,7 @@ import {
   type DefaultTab
 } from './settings-logic'
 import { addAnnounced } from './update-logic'
+import { loadConfigFile, writeConfigFile } from './config-store'
 
 // `kind` decides how the browser is handed to yt-dlp:
 //  - 'native'       — yt-dlp knows this browser; pass the id directly
@@ -557,18 +557,45 @@ export function getCookiesFilePath(): string {
 //     volume) and serialized through a chain, so the independent savers
 //     (window-state on move/resize/close, session on play, every settings
 //     setter) can't truncate each other or interleave a rename.
+//  3. (1.13) A failed read no longer turns into `{}` that the next setter
+//     writes over the file: see config-store.ts (locked file retried and
+//     never overwritten, corrupt file moved aside and the .bak used,
+//     fsync before rename). The first load is single-flight, so two early
+//     readers can't each assign the cache and drop a setter's update.
 let cachedConfig: Config | null = null
+let configLoad: Promise<Config> | null = null
 let configWriteChain: Promise<void> = Promise.resolve()
+// false while an existing config.json could not be read: writes stay in
+// memory until a later read succeeds (see writeConfig).
+let configWritable = true
+// config.json on disk is a good config: copy it to .bak before replacing.
+let configDiskGood = false
 
 async function readConfig(): Promise<Config> {
-  if (!cachedConfig) {
-    try {
-      cachedConfig = JSON.parse(await readFile(configPath(), 'utf8')) as Config
-    } catch {
-      cachedConfig = {}
-    }
+  if (cachedConfig) return cachedConfig
+  if (!configLoad) {
+    configLoad = loadConfigFile(configPath()).then((r) => {
+      configWritable = r.writable
+      configDiskGood = r.diskGood
+      if (!cachedConfig) cachedConfig = r.config as Config
+      return cachedConfig
+    })
   }
-  return cachedConfig
+  return configLoad
+}
+
+// The file was unreadable at load: try again before the first write. On
+// success the changes made in memory meanwhile are laid over what the file
+// holds. Returns the config to write, or null to keep holding back.
+async function recoverUnwritableConfig(target: string): Promise<Config | null> {
+  const r = await loadConfigFile(target, { retries: 1 })
+  if (!r.writable) return null
+  configWritable = true
+  configDiskGood = r.diskGood
+  const merged = { ...(r.config as Config), ...(cachedConfig ?? {}) }
+  cachedConfig = merged
+  console.warn(`[config] config.json readable again (${r.source}): saving`)
+  return merged
 }
 
 async function writeConfig(config: Config): Promise<void> {
@@ -577,11 +604,16 @@ async function writeConfig(config: Config): Promise<void> {
   // sees the new value rather than clobbering it with a stale snapshot.
   cachedConfig = config
   const target = configPath()
-  const tmp = `${target}.tmp`
-  const data = JSON.stringify(config, null, 2)
   const run = configWriteChain.then(async () => {
-    await writeFile(tmp, data, 'utf8')
-    await rename(tmp, target)
+    if (!configWritable && !(await recoverUnwritableConfig(target))) {
+      console.warn('[config] config.json still unreadable: change kept in memory only')
+      return
+    }
+    // The latest state, not this call's snapshot: a recovery above may have
+    // merged the file's contents in after later writes were queued.
+    const data = JSON.stringify(cachedConfig ?? config, null, 2)
+    await writeConfigFile(target, data, configDiskGood)
+    configDiskGood = true
   })
   // Keep the chain alive even if this particular write rejects, so the next
   // save still runs; the caller still sees this write's own rejection.
