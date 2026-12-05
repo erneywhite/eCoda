@@ -20,7 +20,7 @@ The look follows whatever is playing: the track's cover, blurred, is the backgro
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshots/playlist.png" alt="A playlist with the Now playing column" /></td>
-    <td width="50%"><img src="docs/screenshots/settings-general.png" alt="Settings, General section" /></td>
+    <td width="50%"><img src="docs/screenshots/settings-stream.png" alt="Settings, Streaming section with the OBS widget preview" /></td>
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/mini-square.png" alt="Mini-player with the cover" height="240" /></td>

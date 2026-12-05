@@ -20,7 +20,7 @@ eCoda — десктоп-клиент для YouTube Music со своим ок�
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshots/playlist-ru.png" alt="Плейлист и колонка «Сейчас играет»" /></td>
-    <td width="50%"><img src="docs/screenshots/settings-general-ru.png" alt="Настройки, раздел «Общие»" /></td>
+    <td width="50%"><img src="docs/screenshots/settings-stream-ru.png" alt="Настройки, раздел «Для стрима» с превью виджета для OBS" /></td>
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/mini-square.png" alt="Мини-плеер с обложкой" height="240" /></td>
