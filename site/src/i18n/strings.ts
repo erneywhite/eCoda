@@ -26,7 +26,19 @@ export interface Strings {
   description: string;
   /** Для JSON-LD: другие названия, под которыми программу ищут, и ключевые слова. */
   seo: { alternateNames: string[]; keywords: string[]; features: string[] };
-  nav: { features: string; download: string; faq: string; lang: string; langShort: string; skip: string; menu: string };
+  nav: {
+    features: string;
+    download: string;
+    faq: string;
+    lang: string;
+    langShort: string;
+    skip: string;
+    menu: string;
+    /** Кнопка списка разделов (телефон и узкое окно) и подпись боковой рельсы. */
+    sections: string;
+    /** Разделы страницы для рельсы и списка: id секции → короткое название. */
+    list: { id: string; label: string }[];
+  };
   hero: {
     title: string;
     lead: string;
@@ -128,7 +140,27 @@ export const strings: Record<Lang, Strings> = {
         'Automatic updates',
       ],
     },
-    nav: { features: 'Features', download: 'Download', faq: 'FAQ', lang: 'Русский', langShort: 'RU', skip: 'Skip to content', menu: 'Menu' },
+    nav: {
+      features: 'Features',
+      download: 'Download',
+      faq: 'FAQ',
+      lang: 'Русский',
+      langShort: 'RU',
+      skip: 'Skip to content',
+      menu: 'Menu',
+      sections: 'Sections',
+      list: [
+        { id: 'colour', label: 'Cover colours' },
+        { id: 'music', label: 'Library' },
+        { id: 'sound', label: 'Sound' },
+        { id: 'mini', label: 'Mini-player' },
+        { id: 'stream', label: 'On stream' },
+        { id: 'steady', label: 'Never silent' },
+        { id: 'comfort', label: 'Small things' },
+        { id: 'download', label: 'Download' },
+        { id: 'faq', label: 'FAQ' },
+      ],
+    },
     hero: {
       title: 'Your YouTube Music, |as a real desktop app|',
       lead: 'eCoda gives your music its own window and its own player. It doesn’t get lost among thirty browser tabs, and the look follows whatever is playing.',
@@ -344,7 +376,27 @@ export const strings: Record<Lang, Strings> = {
         'Автообновление',
       ],
     },
-    nav: { features: 'Возможности', download: 'Скачать', faq: 'Вопросы', lang: 'English', langShort: 'EN', skip: 'К содержимому', menu: 'Меню' },
+    nav: {
+      features: 'Возможности',
+      download: 'Скачать',
+      faq: 'Вопросы',
+      lang: 'English',
+      langShort: 'EN',
+      skip: 'К содержимому',
+      menu: 'Меню',
+      sections: 'Разделы',
+      list: [
+        { id: 'colour', label: 'Цвет от обложки' },
+        { id: 'music', label: 'Библиотека' },
+        { id: 'sound', label: 'Звук' },
+        { id: 'mini', label: 'Мини-плеер' },
+        { id: 'stream', label: 'Стрим' },
+        { id: 'steady', label: 'Не замолкает' },
+        { id: 'comfort', label: 'Мелочи' },
+        { id: 'download', label: 'Скачать' },
+        { id: 'faq', label: 'Вопросы' },
+      ],
+    },
     hero: {
       title: 'Твой YouTube Music |как обычное приложение|',
       lead: 'У музыки своё окно и свой плеер. Она не теряется среди тридцати вкладок браузера, а оформление подстраивается под то, что играет.',

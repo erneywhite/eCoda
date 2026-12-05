@@ -72,6 +72,62 @@ export function initScenes(data: SceneData) {
   window.addEventListener('scroll', onScroll, { passive: true });
   onScroll();
 
+  // ── Разделы: рельса справа и шторка в шапке ─────────────────────────
+  // Переходы по якорям плавные сами: их перехватывает Lenis (anchors).
+  const rail = $('[data-rail]');
+  const railLinks = $$<HTMLAnchorElement>('[data-rail-link]');
+  const secBtn = $<HTMLButtonElement>('[data-sec-btn]');
+  const secSheet = $('[data-sec-sheet]');
+  const secLinks = $$<HTMLAnchorElement>('[data-sec-link]');
+  const setSheet = (open: boolean) => {
+    secSheet.hidden = !open;
+    secBtn.setAttribute('aria-expanded', String(open));
+  };
+  secBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setSheet(secSheet.hidden);
+  });
+  secLinks.forEach((a) => a.addEventListener('click', () => setSheet(false)));
+  document.addEventListener('click', (e) => {
+    if (!secSheet.hidden && !secSheet.contains(e.target as Node)) setSheet(false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !secSheet.hidden) {
+      setSheet(false);
+      secBtn.focus();
+    }
+  });
+  const markSection = (id: string | null) => {
+    railLinks.forEach((a) => a.classList.toggle('on', a.dataset.railLink === id));
+    secLinks.forEach((a) => a.classList.toggle('on', a.dataset.secLink === id));
+  };
+  // Создаются после закрепления сцены обложек: иначе границы разделов ниже неё сбиты.
+  function sectionTriggers() {
+    const list = railLinks.map((a) => a.dataset.railLink!);
+    const triggers = list.map((id) =>
+      ScrollTrigger.create({
+        trigger: `#${id}`,
+        start: 'top 50%',
+        end: 'bottom 50%',
+        onToggle: (s) => s.isActive && markSection(id),
+      }),
+    );
+    // Рельса появляется после героя и прячется у подвала.
+    triggers.push(
+      ScrollTrigger.create({
+        trigger: `#${list[0]}`,
+        start: 'top 70%',
+        endTrigger: '.foot',
+        end: 'top 60%',
+        onToggle: (s) => {
+          rail.classList.toggle('shown', s.isActive);
+          if (!s.isActive) markSection(null);
+        },
+      }),
+    );
+    return () => triggers.forEach((t) => t.kill());
+  }
+
   // ── Плавная прокрутка ───────────────────────────────────────────────
   // Lenis сглаживает колесо, прокрутка остаётся родной (sticky и якоря работают).
   let lenis: Lenis | null = null;
@@ -641,6 +697,7 @@ export function initScenes(data: SceneData) {
     }
     const cleanups = [colourScene(wide && motion, motion), musicScene(motion), soundScene(motion), miniScene(motion), streamScene(motion), steadyScene(motion)];
     paletteTriggers();
+    cleanups.push(sectionTriggers());
     return () => cleanups.forEach((c) => c && c());
   });
 

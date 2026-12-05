@@ -140,11 +140,22 @@ const jsonLd = JSON.stringify({ '@context': 'https://schema.org', '@graph': grap
       <a class="stars" href={`https://github.com/${REPO}`} data-stars hidden={!starsOn} rel="noopener">
         <Fragment set:html={svg('github')} /><span class="stars-n"><Fragment set:html={svg('star', 'ic ic-star')} /><span data-stars-n>{starsOn ? nf.format(stats.stars!) : ''}</span></span>
       </a>
+      <button class="sec-btn" type="button" aria-expanded="false" aria-controls="sec-sheet" data-sec-btn>
+        <Fragment set:html={svg('list')} /><span>{t.nav.sections}</span>
+      </button>
       <a class="lang" href={other} hreflang={ru ? 'en' : 'ru'} lang={ru ? 'en' : 'ru'}>
         <Fragment set:html={svg('lang')} /><span class="lang-long">{t.nav.lang}</span><span class="lang-short">{t.nav.langShort}</span>
       </a>
     </nav>
+    <div class="sec-sheet" id="sec-sheet" hidden data-sec-sheet>
+      {t.nav.list.map((s) => <a href={`#${s.id}`} data-sec-link={s.id}>{s.label}</a>)}
+    </div>
   </header>
+
+  <!-- Рельса разделов на широком экране: засечка на раздел, текущий подсвечен. -->
+  <nav class="rail" aria-label={t.nav.sections} data-rail>
+    {t.nav.list.map((s) => <a href={`#${s.id}`} data-rail-link={s.id}><span>{s.label}</span><i></i></a>)}
+  </nav>
 
   <main id="main">
     <!-- ── Герой ──────────────────────────────────────────────────────── -->

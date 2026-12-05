@@ -286,6 +286,133 @@ h2 {
   display: none;
 }
 
+/* ── Разделы: кнопка со шторкой (узко) и рельса (широко) ──────────── */
+.sec-btn {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sec-btn:hover,
+.sec-btn[aria-expanded='true'] {
+  color: var(--ink-1);
+  background: var(--surface-1);
+}
+.sec-btn .ic {
+  width: 18px;
+  height: 18px;
+}
+.sec-sheet {
+  pointer-events: auto;
+  position: absolute;
+  top: calc(100% + var(--space-2));
+  left: 50%;
+  width: min(340px, calc(100vw - 2 * var(--space-4)));
+  translate: -50% 0;
+  display: grid;
+  padding: var(--space-2);
+  border-radius: var(--radius-lg);
+  background: rgba(16, 12, 20, 0.92);
+  border: 1px solid var(--hairline);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 20px 60px -20px rgba(0, 0, 0, 0.8);
+}
+.sec-sheet a {
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  color: var(--ink-2);
+  text-decoration: none;
+  font-weight: 500;
+}
+.sec-sheet a:hover,
+.sec-sheet a:focus-visible {
+  color: var(--ink-1);
+  background: var(--surface-1);
+}
+.sec-sheet a.on {
+  color: var(--accent);
+}
+.rail {
+  position: fixed;
+  right: var(--space-5);
+  top: 50%;
+  z-index: 40;
+  display: none;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  translate: 0 -50%;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.3s var(--ease-out);
+}
+.rail.shown {
+  opacity: 1;
+  pointer-events: auto;
+}
+.rail a {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  height: 22px;
+  text-decoration: none;
+}
+.rail i {
+  width: 14px;
+  height: 2px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.3);
+  transition: width 0.25s var(--ease-out), background 0.25s;
+}
+.rail span {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-1);
+  white-space: nowrap;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: rgba(16, 12, 20, 0.78);
+  opacity: 0;
+  translate: 6px 0;
+  transition: opacity 0.2s, translate 0.2s var(--ease-out);
+}
+.rail a:hover i,
+.rail a:focus-visible i {
+  width: 22px;
+  background: var(--ink-1);
+}
+.rail a.on i {
+  width: 30px;
+  background: var(--accent);
+}
+.rail a:hover span,
+.rail a:focus-visible span {
+  opacity: 1;
+  translate: 0 0;
+}
+/* Рельса только там, где ей хватает поля справа от текста и есть мышь. */
+@media (min-width: 1320px) and (pointer: fine) {
+  .rail {
+    display: flex;
+  }
+}
+@media (max-width: 1319px), (pointer: coarse) {
+  .sec-btn {
+    display: inline-flex;
+  }
+}
+
 /* ── Кнопки ────────────────────────────────────────────────────────── */
 .btn {
   display: inline-flex;
@@ -1443,6 +1570,9 @@ html.js .tile {
   .links,
   .lang-long {
     display: none;
+  }
+  .sec-btn {
+    padding: 0 var(--space-3);
   }
   .lang-short {
     display: inline;
