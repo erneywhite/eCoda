@@ -14693,6 +14693,9 @@
     flex-direction: column;
     gap: 2px;
     padding-left: 28px;
+    /* Inside .set-group the `> * + *` separator would draw a line above the
+       brand block only; account rows have no separators, so neither does this. */
+    border-top: none;
   }
   .acct-row-kind {
     color: var(--accent);
