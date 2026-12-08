@@ -5,16 +5,19 @@
 # cookies cover all of them, and YouTube picks the account by index:
 # webpages by the `authuser` query parameter, InnerTube calls by the
 # X-Goog-AuthUser header. yt-dlp takes the index from SESSION_INDEX in the
-# ytcfg of the webpage it downloaded, which without `authuser` is always
-# the default account (index 0).
+# ytcfg of the webpage it downloaded, which without `authuser` belongs to
+# whichever account (or brand channel) the browser used last, not to index 0.
 #
 # apply(get_index) installs two hooks on YoutubeBaseInfoExtractor:
-#   * _extract_session_index returns get_index() when it is > 0, so every
-#     InnerTube request carries X-Goog-AuthUser: N;
+#   * _extract_session_index returns get_index(), so every InnerTube request
+#     carries X-Goog-AuthUser: N;
 #   * _download_webpage_with_retries adds authuser=N to the query of
 #     youtube.com / m.youtube.com / music.youtube.com page downloads, so the
 #     ytcfg (DATASYNC_ID, SESSION_INDEX) belongs to the same account.
-# With index 0 both hooks fall through to the original code unchanged.
+# Index 0 is applied too: without it the page's ytcfg (SESSION_INDEX, a
+# delegated DATASYNC_ID -> X-Goog-PageId) came from the browser's last-used
+# account, and audio was requested as an account without Premium. Only an
+# unusable index (-1) falls through to the original code.
 #
 # get_index is called on every request, so one long-lived YoutubeDL can
 # follow index changes (the daemon still keys its instances by index).
@@ -37,8 +40,8 @@ def _safe_index(get_index) -> int:
     try:
         n = int(get_index() or 0)
     except Exception:  # noqa: BLE001
-        return 0
-    return n if 0 < n < 100 else 0
+        return -1
+    return n if 0 <= n < 100 else -1
 
 
 def _wants_authuser(url) -> bool:
@@ -78,13 +81,13 @@ def apply(get_index) -> bool:
 
     def _extract_session_index(*data):
         n = _safe_index(get_index)
-        if n > 0:
+        if n >= 0:
             return n
         return orig_session_fn(*data)
 
     def _download_webpage_with_retries(self, *args, **kwargs):
         n = _safe_index(get_index)
-        if n > 0 and args and _wants_authuser(args[0]):
+        if n >= 0 and args and _wants_authuser(args[0]):
             query = kwargs.get("query")
             if query is None:
                 kwargs["query"] = {"authuser": str(n)}

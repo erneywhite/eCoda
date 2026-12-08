@@ -52,14 +52,17 @@ def run_all():
     return list(calls), session, headers
 
 
-# Index 0: untouched behaviour.
+# Index 0 is applied too: the page's ytcfg must not decide the account (it
+# belongs to whichever account the browser used last; here it says 3).
+FAKE_PAGE = 'ytcfg.set({"SESSION_INDEX": 3, "LOGGED_IN": true});'
 state["index"] = 0
 c, session, headers = run_all()
 assert c[0][0] == f"https://music.youtube.com/watch?v={VID}", c
-assert "authuser" not in (c[0][1] or {}), c
-assert c[1] == ("https://music.youtube.com", None), c
+assert c[0][1].get("authuser") == "0", c
+assert c[1] == ("https://music.youtube.com", {"authuser": "0"}), c
 assert session == 0, session
 assert str(headers.get("X-Goog-AuthUser")) == "0", headers
+FAKE_PAGE = 'ytcfg.set({"SESSION_INDEX": 0, "LOGGED_IN": true});'
 
 # Index 2: watch page and client-config page carry authuser=2, session
 # index and X-Goog-AuthUser follow it even though the page's ytcfg says 0.
@@ -82,10 +85,11 @@ assert calls == [
     ("https://example.com/page", None),
 ], calls
 
-# A broken index getter means index 0, never a crash.
+# A broken index getter falls through to yt-dlp's own choice, never a crash.
 state["index"] = "junk"
 c, session, headers = run_all()
-assert session == 0 and c[1] == ("https://music.youtube.com", None), c
+assert c[1] == ("https://music.youtube.com", None), c
+assert "authuser" not in (c[0][1] or {}), c
 
 # The per-call launcher applies the patch quietly and runs yt-dlp's CLI.
 import subprocess  # noqa: E402

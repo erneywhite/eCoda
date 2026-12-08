@@ -167,12 +167,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert r["ok"], r
         return json.loads(r["title"])
 
-    # No authuser / 0: original behaviour, no query added.
+    # No authuser / 0: index 0 is applied too (the browser's last-used account
     t = info()
-    assert t["session"] == 0 and t["page"] == {"bpctr": "1"} and t["cfg"] is None, t
+    assert t["session"] == 0 and t["page"] == {"bpctr": "1", "authuser": "0"} and t["cfg"] == {"authuser": "0"}, t
     first = t["n"]
     t = info(authuser=0)
-    assert t["session"] == 0 and t["cfg"] is None and t["n"] == first, t
+    assert t["session"] == 0 and t["cfg"] == {"authuser": "0"} and t["n"] == first, t
 
     # Index 2: forced session index, authuser on YouTube pages, not on the
     # public iframe API; a separate YoutubeDL instance.
@@ -186,15 +186,15 @@ with tempfile.TemporaryDirectory() as tmp:
     t = info(authuser=2)
     assert t["n"] == second, t
 
-    # Back to 0: hooks fall through again; the index-2 instance was dropped
+    # Back to 0: authuser=0 again; the index-2 instance was dropped
     # when the index-0 one was rebuilt.
     t = info()
-    assert t["session"] == 0 and t["cfg"] is None and t["n"] not in (first, second), t
+    assert t["session"] == 0 and t["cfg"] == {"authuser": "0"} and t["n"] not in (first, second), t
 
     # Junk authuser values are treated as 0.
     for junk in ("1", True, -1, 500, None):
         t = info(authuser=junk)
-        assert t["session"] == 0 and t["cfg"] is None, (junk, t)
+        assert t["session"] == 0 and t["cfg"] == {"authuser": "0"}, (junk, t)
 
     proc.stdin.close()
     proc.wait(timeout=10)
