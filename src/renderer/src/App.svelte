@@ -113,9 +113,11 @@
     accountView,
     chooserTrigger,
     initialOf,
+    isBrand,
     isSelectable,
     premiumChipKey,
     settledStatus,
+    type AccountGroup,
     type AccountInfo,
     type AccountState,
     type AccountStatus
@@ -6677,6 +6679,11 @@
         <span class="acct-row-name">{a.name}</span>
         {#if !selectable}
           <span class="acct-row-sub">{t('account.noChannel')}</span>
+        {:else if isBrand(a)}
+          <!-- Brand channel: the kind label tells it apart from its Google account. -->
+          <span class="acct-row-sub">
+            <span class="acct-row-kind">{t('account.channel')}</span>{#if a.handle}{' · '}{a.handle}{/if}
+          </span>
         {:else if a.handle || a.email}
           <!-- Email only stands in when there is no handle to tell rows apart. -->
           <span class="acct-row-sub">{a.handle ?? a.email}</span>
@@ -6693,6 +6700,19 @@
         {/if}
       </span>
     </button>
+  {/snippet}
+  <!-- Accounts grouped as Google account → its brand channels (indented). -->
+  {#snippet accountGroups(groups: AccountGroup[], selectedId: string | null)}
+    {#each groups as g (accountKey(g.google))}
+      {@render accountRow(g.google, selectedId)}
+      {#if g.channels.length > 0}
+        <div class="acct-sub-rows">
+          {#each g.channels as ch (accountKey(ch))}
+            {@render accountRow(ch, selectedId)}
+          {/each}
+        </div>
+      {/if}
+    {/each}
   {/snippet}
   <!-- One browser profile as a pressable row; Settings and the chooser. -->
   {#snippet profileRow(p: BrowserProfile, selectedId: string | null)}
@@ -8897,6 +8917,14 @@
                           <span class="set-row-title acct-name">{cur.name}</span>
                           {@render premiumChip(cur.premium)}
                         </div>
+                        {#if isBrand(cur)}
+                          {@const parentName = av.currentParent?.name || cur.email}
+                          {#if parentName}
+                            <p class="settings-hint acct-parent">
+                              {t('account.channelOf', { name: parentName })}
+                            </p>
+                          {/if}
+                        {/if}
                         {#if cur.handle || cur.email}
                           <p class="settings-hint acct-ids">
                             {[cur.handle, cur.email].filter(Boolean).join(' · ')}
@@ -8963,9 +8991,7 @@
                   <div class="set-col">
                   <h4 class="set-group-label">{t('settings.account.others')}</h4>
                   <section class="set-group acct-list">
-                    {#each av.list as a (accountKey(a))}
-                      {@render accountRow(a, av.selectedId)}
-                    {/each}
+                    {@render accountGroups(av.groups, av.selectedId)}
                   </section>
                   </div>
                 {/if}
@@ -10146,9 +10172,7 @@
             : t('account.chooser.body', { browser })}
         </div>
         <div class="acct-chooser-list">
-          {#each accountState.accounts as a (accountKey(a))}
-            {@render accountRow(a, acctView.selectedId)}
-          {/each}
+          {@render accountGroups(acctView.groups, acctView.selectedId)}
         </div>
         <div class="confirm-actions">
           <button class="confirm-btn cancel" onclick={closeAccountChooser}>
@@ -14662,6 +14686,23 @@
     display: inline-flex;
     justify-content: center;
     color: var(--accent);
+  }
+  /* Brand channels under their Google account, like .prof-rows. */
+  .acct-sub-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-left: 28px;
+    /* Inside .set-group the `> * + *` separator would draw a line above the
+       brand block only; account rows have no separators, so neither does this. */
+    border-top: none;
+  }
+  .acct-row-kind {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .acct-parent {
+    overflow-wrap: anywhere;
   }
   .acct-chooser {
     width: min(460px, 92vw);
