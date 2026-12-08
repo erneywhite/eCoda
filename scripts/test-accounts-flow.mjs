@@ -22,6 +22,8 @@ const h = {
   // the proxy page is broken (no ytcfg) while the active index is one of these
   brokenPages: new Set(),
   menuFailures: new Map(),
+  // index -> number of accounts_list failures left
+  listFailures: new Map(),
   fetch: null,
   onWrite: null,
   onRead: null,
@@ -32,7 +34,7 @@ register('./fixtures/accounts-loader.mjs', import.meta.url)
 
 const acc = await import('../src/main/accounts.ts')
 const { CodedError } = await import('../src/main/errors.ts')
-const { getActiveAuthUser } = await import('../src/main/auth-user.ts')
+const { getActiveAuthUser, getActiveIdentity } = await import('../src/main/auth-user.ts')
 
 const CH = ['UC' + 'a'.repeat(22), 'UC' + 'b'.repeat(22), 'UC' + 'c'.repeat(22)]
 const runs = (t) => ({ runs: [{ text: t }] })
@@ -49,7 +51,9 @@ function menu(entry) {
       ]
     }
   }
-  const channelId = typeof entry === 'string' ? entry : null
+  // A brand-owning entry: the menu shows whichever identity the browser has
+  // active there (menuChannel), by default the Google account's own channel.
+  const channelId = typeof entry === 'string' ? entry : (entry.menuChannel ?? entry.channel ?? null)
   const tag = channelId ? channelId.slice(-1) : 'x'
   const item = {
     compactLinkRenderer: {
@@ -109,10 +113,40 @@ function emailList(email) {
   }
 }
 
+// accounts_list of a Google account with brand channels: its own item
+// first, then one item per brand (pageIdToken + offlineCacheKeyToken).
+function identityList(entry) {
+  const item = (name, cacheKey, pageId) => {
+    const tokens = []
+    if (pageId) tokens.push({ pageIdToken: { pageId } })
+    if (cacheKey) tokens.push({ offlineCacheKeyToken: { clientCacheKey: cacheKey } })
+    return {
+      accountItem: {
+        accountName: runs(name),
+        channelHandle: runs('@' + name.replace(/\W/g, '')),
+        isDisabled: false,
+        serviceEndpoint: { selectActiveIdentityEndpoint: { supportedTokens: tokens } }
+      }
+    }
+  }
+  const own = entry.channel ? item('Own ' + entry.channel.slice(-1), entry.channel.slice(2), null) : item('Own', null, null)
+  const brands = (entry.brands ?? []).map((b) => item(b.name, b.channelId ? b.channelId.slice(2) : null, b.pageId))
+  const j = emailList(entry.email ?? '')
+  const section = j.actions[0].getMultiPageMenuAction.menu.multiPageMenuRenderer.sections[0].accountSectionListRenderer
+  section.contents = [{ accountItemSectionRenderer: { contents: [own, ...brands] } }]
+  return j
+}
+
 h.fetch = (endpoint, authUser, activeIndex) => {
   if (h.brokenPages.has(activeIndex)) throw new CodedError('auth', 'proxy-not-logged-in')
   if (endpoint === '/account/accounts_list') {
+    const listLeft = h.listFailures.get(authUser) ?? 0
+    if (listLeft > 0) {
+      h.listFailures.set(authUser, listLeft - 1)
+      throw new CodedError('network', 'fetch failed')
+    }
     const e = h.browserAccounts[authUser]
+    if (e && typeof e === 'object' && (e.channel || e.brands)) return identityList(e)
     return e && typeof e === 'object' && e.email ? emailList(e.email) : {}
   }
   const authLeft = h.menuAuthFailures.get(authUser) ?? 0
@@ -138,6 +172,7 @@ function reset({ accounts, selected = null, active = 0, broken = [] }) {
   h.brokenPages = new Set(broken)
   h.menuFailures = new Map()
   h.menuAuthFailures = new Map()
+  h.listFailures = new Map()
 }
 
 // Single account, nothing selected: auto-select and save.
@@ -583,6 +618,195 @@ function restoreLogs() {
   h.browserAccounts = []
   assert.equal(await acc.resolveActiveAccount('session-refresh'), true)
   assert.equal(acc.getAccountState().status, 'empty')
+}
+
+// ---- Brand channels ----
+const PAGE = '1'.repeat(21)
+const PAGE2 = '2'.repeat(21)
+const BR = ['UC' + 'p'.repeat(22), 'UC' + 'r'.repeat(22)]
+const withBrand = (channel, brands = [{ channelId: BR[0], pageId: PAGE, name: 'Brand' }], extra = {}) => ({
+  channel,
+  email: 'g@example.invalid',
+  brands,
+  ...extra
+})
+
+// One Google account with a brand, nothing chosen: its own identity is
+// auto-selected; the brand is listed after it with the parent's data.
+{
+  reset({ accounts: [withBrand(CH[0])] })
+  await acc.resolveActiveAccount('connect')
+  const s = acc.getAccountState()
+  assert.equal(s.status, 'ok')
+  assert.equal(s.selectedChannelId, CH[0])
+  assert.equal(h.selected.channelId, CH[0])
+  assert.equal(h.selected.pageId ?? null, null)
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: null })
+  assert.equal(s.activePageId, null)
+  assert.equal(s.accounts.length, 2)
+  assert.equal(s.accounts[0].pageId, null)
+  assert.equal(s.accounts[0].parentKey, null)
+  assert.equal(s.accounts[1].channelId, BR[0])
+  assert.equal(s.accounts[1].pageId, PAGE)
+  assert.equal(s.accounts[1].parentKey, CH[0])
+  assert.equal(s.accounts[1].index, 0)
+  assert.equal(s.accounts[1].email, 'g@example.invalid')
+  assert.equal(s.accounts[1].premium, s.accounts[0].premium)
+  assert.equal(s.accounts[1].name, 'Brand')
+}
+
+// Selecting the brand on the same index is a real switch; so is going back.
+{
+  reset({ accounts: [withBrand(CH[0])], selected: { channelId: CH[0], name: 'A', handle: null, lastIndex: 0 } })
+  await acc.resolveActiveAccount('refresh')
+  const resets = h.resets
+  let r = await acc.selectAccount(BR[0])
+  assert.deepEqual(r, { ok: true, changed: true })
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: PAGE })
+  assert.ok(h.resets > resets, 'youtubei.js reset on a brand switch')
+  assert.equal(h.selected.channelId, BR[0])
+  assert.equal(h.selected.lastIndex, 0)
+  assert.equal(h.selected.pageId, PAGE)
+  let s = acc.getAccountState()
+  assert.equal(s.selectedChannelId, BR[0])
+  assert.equal(s.activePageId, PAGE)
+  assert.equal(s.activeIndex, 0)
+  // History keys plays by the brand, not the Google account.
+  assert.equal(acc.activeAccountIdentity().active, BR[0])
+  // Picking it again changes nothing.
+  r = await acc.selectAccount(BR[0])
+  assert.deepEqual(r, { ok: true, changed: false })
+  // A session refresh keeps the brand and reports no change.
+  assert.equal(await acc.resolveActiveAccount('session-refresh'), false)
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: PAGE })
+  r = await acc.selectAccount(CH[0])
+  assert.deepEqual(r, { ok: true, changed: true })
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: null })
+  s = acc.getAccountState()
+  assert.equal(s.activePageId, null)
+  assert.equal(acc.activeAccountIdentity().active, CH[0])
+}
+
+// Restart: the saved brand is re-found by key at its new index, its pageId
+// taken from the fresh list; the launch hints are updated.
+{
+  reset({
+    accounts: [CH[1], withBrand(CH[0], [{ channelId: BR[0], pageId: PAGE2, name: 'Brand' }])],
+    selected: { channelId: BR[0], name: 'Brand', handle: null, lastIndex: 0, pageId: PAGE }
+  })
+  await acc.primeAccountIndex()
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: PAGE })
+  const changed = await acc.resolveActiveAccount('startup')
+  assert.equal(changed, true)
+  assert.deepEqual(getActiveIdentity(), { authUser: 1, pageId: PAGE2 })
+  assert.equal(acc.getAccountState().status, 'ok')
+  assert.equal(h.selected.lastIndex, 1)
+  assert.equal(h.selected.pageId, PAGE2)
+  // Same place on the next start: nothing to update.
+  h.writes = []
+  await acc.primeAccountIndex()
+  assert.equal(await acc.resolveActiveAccount('startup'), false)
+  assert.deepEqual(h.writes, [])
+}
+
+// A brand without a usable channel id is keyed 'pg:<pageId>' and selectable.
+{
+  reset({ accounts: [withBrand(CH[0], [{ channelId: null, pageId: PAGE, name: 'NoId' }])] })
+  await acc.resolveActiveAccount('connect')
+  const key = 'pg:' + PAGE
+  assert.equal(acc.getAccountState().accounts[1].channelId, key)
+  const r = await acc.selectAccount(key)
+  assert.equal(r.ok, true)
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: PAGE })
+  assert.equal(h.selected.channelId, key)
+}
+
+// The selected brand vanished (deleted, or its Google account signed out):
+// 'missing' on the default Google account, reported as a change.
+{
+  reset({ accounts: [withBrand(CH[0]), CH[1]], selected: { channelId: BR[0], name: 'Brand', handle: null, lastIndex: 0 } })
+  await acc.resolveActiveAccount('refresh')
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: PAGE })
+  h.browserAccounts = [withBrand(CH[0], []), CH[1]]
+  const changed = await acc.resolveActiveAccount('session-refresh')
+  assert.equal(changed, true)
+  const s = acc.getAccountState()
+  assert.equal(s.status, 'missing')
+  assert.equal(s.selectedChannelId, BR[0])
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: null })
+  assert.equal(h.selected.channelId, BR[0], 'the choice is kept for when it comes back')
+}
+
+// accounts_list fails for the brand's index: its brands are unknown, so the
+// selected brand is not called missing; the identity stays.
+{
+  reset({ accounts: [withBrand(CH[0])], selected: { channelId: BR[0], name: 'Brand', handle: null, lastIndex: 0 } })
+  await acc.resolveActiveAccount('refresh')
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: PAGE })
+  h.listFailures.set(0, 2)
+  const changed = await acc.resolveActiveAccount('session-refresh')
+  assert.equal(changed, false)
+  assert.equal(acc.getAccountState().status, 'error')
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: PAGE })
+  assert.equal(h.selected.channelId, BR[0])
+}
+
+// The browser has the brand active at that index, so account_menu shows the
+// brand: the Google account is still listed under its own channel.
+{
+  reset({ accounts: [withBrand(CH[0], undefined, { menuChannel: BR[0] })] })
+  await acc.resolveActiveAccount('connect')
+  const s = acc.getAccountState()
+  assert.equal(s.accounts.length, 2)
+  assert.equal(s.accounts[0].channelId, CH[0])
+  assert.equal(s.accounts[0].name, 'Own a')
+  assert.equal(s.accounts[0].pageId, null)
+  assert.equal(s.accounts[1].channelId, BR[0])
+  assert.equal(s.selectedChannelId, CH[0])
+}
+
+// Two Google accounts, one with brands: the chooser, as before.
+{
+  reset({
+    accounts: [
+      withBrand(CH[0], [
+        { channelId: BR[0], pageId: PAGE, name: 'B1' },
+        { channelId: BR[1], pageId: PAGE2, name: 'B2' }
+      ]),
+      CH[1]
+    ]
+  })
+  await acc.resolveActiveAccount('connect')
+  const s = acc.getAccountState()
+  assert.equal(s.status, 'needs-choice')
+  assert.deepEqual(
+    s.accounts.map((a) => [a.channelId, a.index, a.pageId, a.parentKey]),
+    [
+      [CH[0], 0, null, null],
+      [BR[0], 0, PAGE, CH[0]],
+      [BR[1], 0, PAGE2, CH[0]],
+      [CH[1], 1, null, null]
+    ]
+  )
+  // Switching from one brand to another on the same index is a change.
+  assert.equal((await acc.selectAccount(BR[0])).changed, true)
+  assert.equal((await acc.selectAccount(BR[1])).changed, true)
+  assert.deepEqual(getActiveIdentity(), { authUser: 0, pageId: PAGE2 })
+}
+
+// Brand pageIds never reach the log.
+{
+  reset({ accounts: [withBrand(CH[0])] })
+  captureLogs()
+  try {
+    await acc.resolveActiveAccount('connect')
+    await acc.selectAccount(BR[0])
+  } finally {
+    restoreLogs()
+  }
+  const all = logged.join('\n')
+  assert.ok(!all.includes(PAGE), 'pageId logged')
+  assert.match(all, /brands=1/)
 }
 
 console.log('accounts-flow: all tests passed')

@@ -501,6 +501,10 @@ const ID2 = 'abcdefghijk'
   // Same account: send. Another person at the active index: drop.
   assert.equal(accountVerdict(A, { active: A, known: 2 }), 'send')
   assert.equal(accountVerdict(A, { active: B, known: 1 }), 'drop')
+  // Untagged (pre-1.13) plays go only to the single Google account's own
+  // identity, never to a brand channel.
+  assert.equal(accountVerdict(undefined, { active: A, known: 1, activeIsBrand: false }), 'send')
+  assert.equal(accountVerdict(undefined, { active: A, known: 1, activeIsBrand: true }), 'drop')
   // Not known who would receive it: wait.
   assert.equal(accountVerdict(A, { active: null, known: 0 }), 'hold')
   assert.equal(accountVerdict(undefined, { active: null, known: 0 }), 'hold')

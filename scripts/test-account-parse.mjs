@@ -2,6 +2,7 @@
 // real names, emails or channel ids). Node 23.6+ loads the .ts file directly.
 // Run: node scripts/test-account-parse.mjs
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   decideStatus,
   emailKey,
@@ -11,7 +12,9 @@ import {
   isPremiumFromMenu,
   menuItems,
   parseAccountMenu,
+  pageKey,
   parseAccountsListEmail,
+  parseAccountsListIdentities,
   pickIndex,
   shouldRetryOnDefaultIndex,
   upsizePhoto
@@ -190,44 +193,54 @@ assert.equal(isChannelId(CH_A + '"'), false)
 assert.equal(isChannelId(null), false)
 
 // pickIndex / decideStatus
-const acc = (index, channelId) => ({ index, channelId, name: 'n', handle: null, photo: null, email: null, premium: null })
+const acc = (index, channelId, pageId = null, parentKey = null) => ({
+  index,
+  channelId,
+  name: 'n',
+  handle: null,
+  photo: null,
+  email: null,
+  premium: null,
+  pageId,
+  parentKey
+})
 const two = [acc(0, CH_A), acc(1, CH_B)]
-assert.equal(pickIndex(two, CH_B), 1)
+assert.deepEqual(pickIndex(two, CH_B), { index: 1, pageId: null })
 assert.equal(pickIndex(two, 'UC' + 'z'.repeat(22)), null)
 assert.equal(pickIndex(two, null), null)
 
 const C = { connected: true, failed: false, complete: true }
 assert.deepEqual(decideStatus({ ...C, connected: false, accounts: two, selectedChannelId: CH_A }), {
   status: 'not-connected',
-  activeIndex: 0,
+  activeIndex: 0, activePageId: null,
   autoSelect: null
 })
 assert.deepEqual(decideStatus({ ...C, accounts: [], selectedChannelId: null, failed: true }), {
   status: 'error',
-  activeIndex: null,
+  activeIndex: null, activePageId: null,
   autoSelect: null
 })
 // A browser with no signed-in account is its own state, not an error.
 assert.deepEqual(decideStatus({ ...C, accounts: [], selectedChannelId: CH_A }), {
   status: 'empty',
-  activeIndex: 0,
+  activeIndex: 0, activePageId: null,
   autoSelect: null
 })
 assert.deepEqual(decideStatus({ ...C, accounts: two, selectedChannelId: CH_B }), {
   status: 'ok',
-  activeIndex: 1,
+  activeIndex: 1, activePageId: null,
   autoSelect: null
 })
 assert.deepEqual(decideStatus({ ...C, accounts: two, selectedChannelId: 'UC' + 'z'.repeat(22) }), {
   status: 'missing',
-  activeIndex: 0,
+  activeIndex: 0, activePageId: null,
   autoSelect: null
 })
 // The walk stopped on a rejected index: a selected account not seen so far
 // is not 'missing', the current index stays.
 assert.deepEqual(decideStatus({ ...C, complete: false, accounts: [two[0]], selectedChannelId: CH_B }), {
   status: 'error',
-  activeIndex: null,
+  activeIndex: null, activePageId: null,
   autoSelect: null,
   incomplete: true
 })
@@ -243,7 +256,7 @@ assert.equal(decideStatus({ ...C, complete: false, accounts: [two[0]], selectedC
 assert.equal(decideStatus({ ...C, complete: false, accounts: [two[0]], selectedChannelId: null }).status, 'needs-choice')
 assert.deepEqual(decideStatus({ ...C, accounts: two, selectedChannelId: null }), {
   status: 'needs-choice',
-  activeIndex: 0,
+  activeIndex: 0, activePageId: null,
   autoSelect: null
 })
 // Index 0 signed in without any key, index 1 with a channel, nothing chosen:
@@ -251,13 +264,13 @@ assert.deepEqual(decideStatus({ ...C, accounts: two, selectedChannelId: null }),
 {
   const noKey = { ...acc(0, ''), selectable: false }
   const d = decideStatus({ ...C, accounts: [noKey, two[1]], selectedChannelId: null })
-  assert.deepEqual(d, { status: 'needs-choice', activeIndex: 0, autoSelect: null })
+  assert.deepEqual(d, { status: 'needs-choice', activeIndex: 0, activePageId: null, autoSelect: null })
   // Such an entry never matches a selection.
   assert.equal(pickIndex([noKey], ''), null)
   // The only signed-in account has no key: plain 'ok' on it, nothing saved.
   assert.deepEqual(decideStatus({ ...C, accounts: [noKey], selectedChannelId: null }), {
     status: 'ok',
-    activeIndex: 0,
+    activeIndex: 0, activePageId: null,
     autoSelect: null
   })
 }
@@ -269,7 +282,7 @@ assert.deepEqual(decideStatus({ ...C, accounts: two, selectedChannelId: null }),
   assert.notEqual(emailKey('other@example.invalid'), em)
   const byEmail = acc(0, em)
   const d = decideStatus({ ...C, accounts: [byEmail, two[1]], selectedChannelId: em })
-  assert.deepEqual(d, { status: 'ok', activeIndex: 0, autoSelect: null })
+  assert.deepEqual(d, { status: 'ok', activeIndex: 0, activePageId: null, autoSelect: null })
   assert.equal(decideStatus({ ...C, accounts: [byEmail], selectedChannelId: null }).autoSelect, byEmail)
   assert.equal(isAccountKey(em), true)
   assert.equal(idTail(em), '(email key)', 'the hash never reaches the log')
@@ -282,6 +295,224 @@ assert.equal(isAccountKey(7), false)
 
 assert.equal(idTail(CH_A), '…aaaa')
 assert.equal(idTail(''), '(none)')
+
+// ---- Brand channels ----
+
+// accounts_list identities, real responses (anonymised).
+{
+  const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'))
+  const plain = fixture('accounts-list-plain.json')
+  const p = parseAccountsListIdentities(plain)
+  assert.equal(p.email, 'test.user@example.com')
+  assert.deepEqual(p.own, {
+    channelId: 'UC' + 'C'.repeat(22),
+    name: 'Main Person',
+    handle: '@MainPerson',
+    photo: 'https://yt3.ggpht.com/photo=s176-c-k-c0x00ffffff-no-rj'
+  })
+  assert.deepEqual(p.brands, [])
+  assert.equal(parseAccountsListEmail(plain), 'test.user@example.com')
+
+  const brand = fixture('accounts-list-brand.json')
+  const b = parseAccountsListIdentities(brand)
+  assert.equal(b.email, 'test.user@example.com')
+  assert.equal(b.own.channelId, 'UC' + 'A'.repeat(22))
+  assert.equal(b.own.name, 'Test Person')
+  assert.equal(b.own.handle, '@TestPerson-x1')
+  assert.deepEqual(b.brands, [
+    {
+      channelId: 'UC' + 'B'.repeat(22),
+      pageId: '1'.repeat(21),
+      name: 'Brand Channel',
+      handle: '@BrandChannel',
+      photo: 'https://yt3.ggpht.com/photo=s176-c-k-c0x00ffffff-no-rj'
+    }
+  ])
+  assert.equal(parseAccountsListEmail(brand), 'test.user@example.com')
+}
+
+// accounts_list identities, synthetic edge cases.
+{
+  const item = ({ name, pageId, cacheKey, disabled, handle } = {}) => {
+    const tokens = []
+    if (pageId !== undefined) tokens.push({ pageIdToken: pageId === null ? {} : { pageId } })
+    if (cacheKey) tokens.push({ offlineCacheKeyToken: { clientCacheKey: cacheKey } })
+    return {
+      accountItem: {
+        accountName: runs(name ?? 'n'),
+        channelHandle: runs(handle ?? ''),
+        isDisabled: !!disabled,
+        serviceEndpoint: { selectActiveIdentityEndpoint: { supportedTokens: tokens } }
+      }
+    }
+  }
+  const list = (items, email = 'x@example.invalid') => ({
+    actions: [
+      {
+        getMultiPageMenuAction: {
+          menu: {
+            multiPageMenuRenderer: {
+              sections: [
+                {
+                  accountSectionListRenderer: {
+                    header: { googleAccountHeaderRenderer: { email: runs(email) } },
+                    contents: [{ accountItemSectionRenderer: { contents: items } }]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    ]
+  })
+  // No items at all.
+  assert.deepEqual(parseAccountsListIdentities(list([])), { email: 'x@example.invalid', own: null, brands: [] })
+  assert.deepEqual(parseAccountsListIdentities({}), { email: null, own: null, brands: [] })
+  assert.deepEqual(parseAccountsListIdentities(null), { email: null, own: null, brands: [] })
+  const r = parseAccountsListIdentities(
+    list([
+      item({ name: 'Own', cacheKey: 'o'.repeat(22), handle: '@own' }),
+      // Brand without a usable cache key: keyed by its pageId.
+      item({ name: 'NoKey', pageId: '123456' }),
+      // Disabled: skipped.
+      item({ name: 'Off', pageId: '222', cacheKey: 'd'.repeat(22), disabled: true }),
+      // pageIdToken without a (valid) pageId: skipped.
+      item({ name: 'NoPage', pageId: null, cacheKey: 'e'.repeat(22) }),
+      item({ name: 'BadPage', pageId: '12ab', cacheKey: 'f'.repeat(22) }),
+      // Cache key that doesn't make a channel id: falls back to the pg: key.
+      item({ name: 'Short', pageId: '333', cacheKey: 'short' }),
+      item({ name: 'Good', pageId: '444', cacheKey: 'g'.repeat(22), handle: 'not-a-handle' }),
+      // Same brand twice: listed once.
+      item({ name: 'Good again', pageId: '444', cacheKey: 'g'.repeat(22) }),
+      // A second item without a pageId is not taken as the own identity.
+      item({ name: 'Second own', cacheKey: 'h'.repeat(22) })
+    ])
+  )
+  assert.deepEqual(r.own, { channelId: 'UC' + 'o'.repeat(22), name: 'Own', handle: '@own', photo: null })
+  assert.deepEqual(
+    r.brands.map((x) => [x.channelId, x.pageId, x.name, x.handle]),
+    [
+      ['pg:123456', '123456', 'NoKey', null],
+      ['pg:333', '333', 'Short', null],
+      ['UC' + 'g'.repeat(22), '444', 'Good', null]
+    ]
+  )
+  // Own identity disabled: none.
+  assert.equal(parseAccountsListIdentities(list([item({ name: 'Own', cacheKey: 'o'.repeat(22), disabled: true })])).own, null)
+}
+
+// Brand keys.
+assert.equal(isAccountKey('pg:123456789012345678901'), true)
+assert.equal(isAccountKey('pg:'), false)
+assert.equal(isAccountKey('pg:12a'), false)
+assert.equal(isAccountKey('pg:' + '1'.repeat(31)), false)
+assert.equal(pageKey('42'), 'pg:42')
+assert.equal(idTail('pg:123456'), '(page key)', 'pageIds never reach the log')
+
+// pickIndex / decideStatus with brand channels.
+{
+  const PAGE = '9'.repeat(21)
+  const CH_BRAND = 'UC' + 'q'.repeat(22)
+  const google = acc(0, CH_A)
+  const brand = acc(0, CH_BRAND, PAGE, CH_A)
+  const other = acc(1, CH_B)
+  assert.deepEqual(pickIndex([google, brand], CH_BRAND), { index: 0, pageId: PAGE })
+  assert.deepEqual(pickIndex([google, brand], CH_A), { index: 0, pageId: null })
+
+  // One Google account with a brand, nothing chosen: its own identity is
+  // auto-selected (brands are not separate sign-ins).
+  const d1 = decideStatus({ ...C, accounts: [google, brand], selectedChannelId: null })
+  assert.equal(d1.status, 'ok')
+  assert.equal(d1.activeIndex, 0)
+  assert.equal(d1.activePageId, null)
+  assert.equal(d1.autoSelect, google)
+  // ...but not on an incomplete walk.
+  assert.equal(decideStatus({ ...C, complete: false, accounts: [google, brand], selectedChannelId: null }).status, 'needs-choice')
+  // Two Google accounts (one with a brand): the chooser.
+  assert.deepEqual(decideStatus({ ...C, accounts: [google, brand, other], selectedChannelId: null }), {
+    status: 'needs-choice',
+    activeIndex: 0,
+    activePageId: null,
+    autoSelect: null
+  })
+  // The brand is selected: its index and pageId.
+  assert.deepEqual(decideStatus({ ...C, accounts: [google, brand, other], selectedChannelId: CH_BRAND }), {
+    status: 'ok',
+    activeIndex: 0,
+    activePageId: PAGE,
+    autoSelect: null
+  })
+  // A brand at a later index.
+  const brand1 = acc(1, CH_BRAND, PAGE, CH_B)
+  assert.deepEqual(decideStatus({ ...C, accounts: [google, other, brand1], selectedChannelId: CH_BRAND }), {
+    status: 'ok',
+    activeIndex: 1,
+    activePageId: PAGE,
+    autoSelect: null
+  })
+  // The selected brand is gone: 'missing' on the default Google account...
+  assert.deepEqual(decideStatus({ ...C, accounts: [google, other], selectedChannelId: CH_BRAND }), {
+    status: 'missing',
+    activeIndex: 0,
+    activePageId: null,
+    autoSelect: null
+  })
+  // ...unless some brand list could not be read: then it may still exist.
+  assert.deepEqual(
+    decideStatus({
+      ...C,
+      brandsComplete: false,
+      selectedIsBrand: true,
+      accounts: [google, other],
+      selectedChannelId: CH_BRAND
+    }),
+    { status: 'error', activeIndex: null, activePageId: null, autoSelect: null, incomplete: true }
+  )
+  // A selected Google account not found while some brand list could not be
+  // read is not declared gone either: its entry may carry the active brand's
+  // channel id (account_menu showed the brand). The identity is kept.
+  assert.deepEqual(
+    decideStatus({ ...C, brandsComplete: false, selectedIsBrand: false, accounts: [other], selectedChannelId: CH_A }),
+    { status: 'error', activeIndex: null, activePageId: null, autoSelect: null, incomplete: true }
+  )
+  // ...but on a full walk it is 'missing'.
+  assert.equal(decideStatus({ ...C, accounts: [other], selectedChannelId: CH_A }).status, 'missing')
+  // Auto-select is not saved while brand lists are missing (the key may be a
+  // brand's); the index is still used.
+  {
+    const d = decideStatus({ ...C, brandsComplete: false, accounts: [acc(0, CH_BRAND)], selectedChannelId: null })
+    assert.equal(d.status, 'ok')
+    assert.equal(d.activeIndex, 0)
+    assert.equal(d.autoSelect, null)
+  }
+  // accounts_list failed and account_menu showed the active brand: the
+  // Google-account entry carries the brand's channel id. A brand selection
+  // does not take it: the current identity is kept.
+  const menuAsBrand = acc(0, CH_BRAND)
+  assert.deepEqual(
+    decideStatus({
+      ...C,
+      brandsComplete: false,
+      selectedIsBrand: true,
+      accounts: [menuAsBrand],
+      selectedChannelId: CH_BRAND
+    }),
+    { status: 'error', activeIndex: null, activePageId: null, autoSelect: null, incomplete: true }
+  )
+  // A selected Google account is found whatever the brand lists say.
+  assert.equal(decideStatus({ ...C, brandsComplete: false, accounts: [google], selectedChannelId: CH_A }).status, 'ok')
+  // The only Google account has no key but owns a brand: nothing is saved,
+  // the Google account is used, the brand stays selectable.
+  const noKey = { ...acc(0, ''), selectable: false }
+  const orphan = acc(0, CH_BRAND, PAGE, null)
+  assert.deepEqual(decideStatus({ ...C, accounts: [noKey, orphan], selectedChannelId: null }), {
+    status: 'ok',
+    activeIndex: 0,
+    activePageId: null,
+    autoSelect: null
+  })
+}
 
 // Discovery retry from index 0: only for auth-shaped failures on a non-default index.
 assert.equal(shouldRetryOnDefaultIndex('auth', 1), true)

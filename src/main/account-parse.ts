@@ -5,6 +5,12 @@
 // signs in or out in the browser, so eCoda keys the choice by channel id and
 // re-resolves the index on every reconnect.
 //
+// Each Google account may own brand channels. They share the Google
+// account's index and are reached by acting on behalf of their pageId
+// (context.user.onBehalfOfUser + X-Goog-PageId). Discovery lists them right
+// after their Google account; the selection key is the brand's own channel
+// id, so a pick survives reordering just the same.
+//
 // Pure module: no Electron or relative imports, so Node can load it directly
 // in tests (scripts/test-account-parse.mjs). accounts.ts does the fetching.
 
@@ -21,10 +27,16 @@ export interface ParsedAccount {
 }
 
 export interface AccountInfo extends ParsedAccount {
+  // The Google account's email (brand channels carry their parent's).
   email: string | null
   // false: signed in, but neither a channel id nor an email to key the
   // choice by. Listed so the user sees it, never selectable.
   selectable?: boolean
+  // Brand channel: its pageId (digits). The Google account itself: null.
+  pageId: string | null
+  // Brand channel: the key (channelId) of its Google account, null when
+  // that account has no key. The Google account itself: null.
+  parentKey: string | null
 }
 
 export type AccountStatus =
@@ -38,16 +50,24 @@ export type AccountStatus =
 
 const CHANNEL_ID_RE = /^UC[\w-]{20,30}$/
 const EMAIL_KEY_RE = /^em:[0-9a-f]{16}$/
+// Brand channel whose channel id could not be derived: keyed by its pageId.
+const PAGE_KEY_RE = /^pg:\d{1,30}$/
+const PAGE_ID_RE = /^\d{1,30}$/
 
 export function isChannelId(v: unknown): v is string {
   return typeof v === 'string' && CHANNEL_ID_RE.test(v)
 }
 
 // Key of an account: its channel id, or for a Google account without a
-// YouTube channel a hash of its email (emailKey). The contract keeps the
-// field name `channelId` for both.
+// YouTube channel a hash of its email (emailKey), or for a brand channel
+// without a usable channel id 'pg:' + its pageId (pageKey). The contract
+// keeps the field name `channelId` for all of them.
 export function isAccountKey(v: unknown): v is string {
-  return typeof v === 'string' && (CHANNEL_ID_RE.test(v) || EMAIL_KEY_RE.test(v))
+  return typeof v === 'string' && (CHANNEL_ID_RE.test(v) || EMAIL_KEY_RE.test(v) || PAGE_KEY_RE.test(v))
+}
+
+export function pageKey(pageId: string): string {
+  return `pg:${pageId}`
 }
 
 // Stable key for an account without a channel: 'em:' + the first 16 hex
@@ -223,21 +243,108 @@ export function parseAccountsListEmail(json: unknown): string | null {
   return email.includes('@') ? email : null
 }
 
-// Index of the selected account among the discovered ones, or null.
-// Entries that cannot be selected never match.
+export interface AccountsListIdentity {
+  // UC… channel id ('' when none could be derived), or for a brand the
+  // selection key: UC… when derivable, else 'pg:<pageId>'.
+  channelId: string
+  name: string
+  handle: string | null
+  photo: string | null
+}
+
+export interface AccountsListIdentities {
+  email: string | null
+  // The Google account's own identity (the item without a pageId).
+  own: AccountsListIdentity | null
+  // Its brand channels, in YouTube's order.
+  brands: (AccountsListIdentity & { pageId: string })[]
+}
+
+// account/accounts_list for one index: the Google account's email and every
+// identity of that Google account. Its items come one per identity: the
+// account's own channel first (no pageIdToken), then each brand channel
+// (pageIdToken.pageId). The channel id is 'UC' + offlineCacheKeyToken
+// .clientCacheKey (verified live on both kinds). Disabled items are
+// skipped, and so is a brand item without a valid pageId: it could not be
+// acted for.
+export function parseAccountsListIdentities(json: unknown): AccountsListIdentities {
+  const section = rec(
+    dig(
+      json,
+      'actions',
+      0,
+      'getMultiPageMenuAction',
+      'menu',
+      'multiPageMenuRenderer',
+      'sections',
+      0,
+      'accountSectionListRenderer'
+    )
+  )
+  const email = runsText(dig(section, 'header', 'googleAccountHeaderRenderer', 'email')).trim()
+  const out: AccountsListIdentities = { email: email.includes('@') ? email : null, own: null, brands: [] }
+  const seen = new Set<string>()
+  for (const c of arr(section?.contents)) {
+    for (const entry of arr(dig(c, 'accountItemSectionRenderer', 'contents'))) {
+      const item = rec(dig(entry, 'accountItem'))
+      if (!item || item.isDisabled === true) continue
+      const tokens = arr(dig(item, 'serviceEndpoint', 'selectActiveIdentityEndpoint', 'supportedTokens'))
+      let hasPageToken = false
+      let pageId: string | null = null
+      let cacheKey: string | null = null
+      for (const t of tokens) {
+        const pt = rec(dig(t, 'pageIdToken'))
+        if (pt) {
+          hasPageToken = true
+          if (typeof pt.pageId === 'string' && PAGE_ID_RE.test(pt.pageId)) pageId = pt.pageId
+        }
+        const ck = dig(t, 'offlineCacheKeyToken', 'clientCacheKey')
+        if (typeof ck === 'string') cacheKey = ck
+      }
+      const uc = cacheKey !== null && isChannelId(`UC${cacheKey}`) ? `UC${cacheKey}` : ''
+      const handle = runsText(item.channelHandle).trim()
+      const base = {
+        name: runsText(item.accountName).trim(),
+        handle: handle.startsWith('@') ? handle : null,
+        photo: upsizePhoto(dig(item, 'accountPhoto', 'thumbnails', 0, 'url'))
+      }
+      if (!hasPageToken) {
+        if (!out.own) out.own = { channelId: uc, ...base }
+        continue
+      }
+      if (!pageId) continue
+      const key = uc || pageKey(pageId)
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.brands.push({ channelId: key, pageId, ...base })
+    }
+  }
+  return out
+}
+
+export interface PickedIdentity {
+  index: number
+  pageId: string | null
+}
+
+// Identity (index + brand pageId) of the selected account among the
+// discovered ones, or null. Entries that cannot be selected never match.
 export function pickIndex(
-  accounts: readonly { index: number; channelId: string; selectable?: boolean }[],
+  accounts: readonly { index: number; channelId: string; selectable?: boolean; pageId?: string | null }[],
   selectedChannelId: string | null
-): number | null {
+): PickedIdentity | null {
   if (!selectedChannelId) return null
   const hit = accounts.find((a) => a.selectable !== false && a.channelId === selectedChannelId)
-  return hit ? hit.index : null
+  return hit ? { index: hit.index, pageId: hit.pageId ?? null } : null
 }
 
 export interface StatusDecision {
   status: AccountStatus
-  // Index to use for all requests; null = keep the current one.
+  // Index to use for all requests; null = keep the current identity.
   activeIndex: number | null
+  // Brand pageId to act for along with activeIndex (null = the Google
+  // account itself). Meaningless when activeIndex is null.
+  activePageId: string | null
   // Account to store as the selection (single account, nothing chosen yet).
   autoSelect: AccountInfo | null
   // 'error' because the walk stopped early on a rejected index and the
@@ -248,46 +355,73 @@ export interface StatusDecision {
 // What the discovery result means for the app. `accounts` holds every
 // signed-in index (selectable or not). `complete` is true when the walk
 // ended on a signed-out index (or the cap); false when YouTube rejected a
-// later index, so accounts past it are unknown.
+// later index, so accounts past it are unknown. `brandsComplete` (default
+// true) is false when some index's brand channels could not be read
+// (accounts_list failed): a selected brand not found is then not 'missing'.
+// `selectedIsBrand`: the saved selection is a brand channel (it carries a
+// pageId or a 'pg:' key). Only then do missing brand lists matter, and only
+// a brand entry (with a pageId) can stand for it: a Google-account entry
+// carrying the same channel id (account_menu showed the active brand while
+// accounts_list failed) is not the brand.
 export function decideStatus(o: {
   connected: boolean
   accounts: readonly AccountInfo[]
   selectedChannelId: string | null
   failed: boolean
   complete: boolean
+  brandsComplete?: boolean
+  selectedIsBrand?: boolean
 }): StatusDecision {
-  if (!o.connected) return { status: 'not-connected', activeIndex: 0, autoSelect: null }
-  if (o.failed) return { status: 'error', activeIndex: null, autoSelect: null }
+  const keep = (status: AccountStatus, incomplete?: boolean): StatusDecision =>
+    incomplete
+      ? { status, activeIndex: null, activePageId: null, autoSelect: null, incomplete: true }
+      : { status, activeIndex: null, activePageId: null, autoSelect: null }
+  const at = (status: AccountStatus, index: number, pageId: string | null = null): StatusDecision => ({
+    status,
+    activeIndex: index,
+    activePageId: pageId,
+    autoSelect: null
+  })
+  if (!o.connected) return at('not-connected', 0)
+  if (o.failed) return keep('error')
   if (o.accounts.length === 0) {
     // The walk ended on index 0 itself: the browser has no signed-in
     // account. Not an error: the user has to sign in there.
-    if (o.complete) return { status: 'empty', activeIndex: 0, autoSelect: null }
-    return { status: 'error', activeIndex: null, autoSelect: null, incomplete: true }
+    if (o.complete) return at('empty', 0)
+    return keep('error', true)
   }
   if (o.selectedChannelId) {
-    const idx = pickIndex(o.accounts, o.selectedChannelId)
-    if (idx !== null) return { status: 'ok', activeIndex: idx, autoSelect: null }
-    // The selected account may sit past the rejected index: only a complete
-    // walk can say it is gone. Until then keep the current index.
-    if (!o.complete) return { status: 'error', activeIndex: null, autoSelect: null, incomplete: true }
+    const hit = pickIndex(o.accounts, o.selectedChannelId)
+    if (hit !== null) {
+      if (o.selectedIsBrand && hit.pageId === null) return keep('error', true)
+      return at('ok', hit.index, hit.pageId)
+    }
+    // The selected account may sit past the rejected index (or be a brand
+    // of an index whose list failed): only a complete walk can say it is
+    // gone. Until then keep the current identity.
+    // With brand lists missing, a Google-account entry may also carry the
+    // active brand's channel id (account_menu showed the brand), so even a
+    // Google-account selection can't be declared gone.
+    if (!o.complete || o.brandsComplete === false) return keep('error', true)
     // Never silent: keep working on the browser's default account and let
     // the renderer warn and offer the chooser.
-    return { status: 'missing', activeIndex: 0, autoSelect: null }
+    return at('missing', 0)
   }
-  const selectable = o.accounts.filter((a) => a.selectable !== false)
-  // Auto-select only when the browser has exactly one signed-in account at
-  // all: a second one without a channel still means a choice to make.
-  if (o.complete && o.accounts.length === 1) {
-    const only = o.accounts[0]
-    return {
-      status: 'ok',
-      activeIndex: only.index,
-      autoSelect: only.selectable !== false ? only : null
-    }
+  // Brand channels are not separate sign-ins: count the Google accounts.
+  const google = o.accounts.filter((a) => !a.pageId)
+  // Auto-select only when the browser has exactly one signed-in Google
+  // account at all: a second one without a channel still means a choice to
+  // make. Its own identity is picked; a brand can be chosen in Settings.
+  if (o.complete && google.length === 1) {
+    const only = google[0]
+    // Without the brand lists the entry's key may be the active brand's
+    // channel id: use the index now, save the choice on a later full walk.
+    const sure = o.brandsComplete !== false && only.selectable !== false
+    return { ...at('ok', only.index), autoSelect: sure ? only : null }
   }
   // Nothing could be chosen anyway: stay on the browser's default account.
-  if (selectable.length === 0) return { status: 'ok', activeIndex: 0, autoSelect: null }
-  return { status: 'needs-choice', activeIndex: 0, autoSelect: null }
+  if (!o.accounts.some((a) => a.selectable !== false)) return at('ok', 0)
+  return at('needs-choice', 0)
 }
 
 // Last 4 characters of a channel id, for logs. Email keys are hashes of an
@@ -295,6 +429,7 @@ export function decideStatus(o: {
 export function idTail(channelId: string): string {
   if (!channelId) return '(none)'
   if (channelId.startsWith('em:')) return '(email key)'
+  if (channelId.startsWith('pg:')) return '(page key)'
   return `…${channelId.slice(-4)}`
 }
 

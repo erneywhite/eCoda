@@ -5,7 +5,15 @@ import { getLocale } from './auth'
 import { CodedError, codeFromUnknown } from './errors'
 import { classifyInnertubeResponse, loggedInFlag } from './innertube-response'
 import { authCallStarted, noteAuthSuccess, withAuthRetry } from './session-refresh'
-import { getActiveAuthUser, normalizeAuthUser, storeActiveAuthUser } from './auth-user'
+import {
+  delegationFor,
+  getActiveIdentity,
+  normalizeAuthUser,
+  normalizePageId,
+  sameIdentity,
+  storeActiveIdentity,
+  type Identity
+} from './auth-user'
 import { buildPlaybackPingUrl } from './history-logic'
 
 // music.youtube.com for the given account index. ?authuser=N makes the page
@@ -15,12 +23,13 @@ function musicUrl(authUser: number): string {
   return authUser > 0 ? `https://music.youtube.com/?authuser=${authUser}` : 'https://music.youtube.com/'
 }
 
-// Switches every later YouTube request to another account index. Harvested
-// tokens and the proxy page belong to the old index, so both are dropped
-// (calls already running on the old page finish first, see
-// retireProxyWindow). Returns true when the index actually changed.
-export function setActiveAuthUser(n: number): boolean {
-  if (!storeActiveAuthUser(n)) return false
+// Switches every later YouTube request to another identity: a Google
+// account index and, for a brand channel of it, the channel's pageId.
+// Harvested tokens and the proxy page belong to the old identity, so both
+// are dropped (calls already running on the old page finish first, see
+// retireProxyWindow). Returns true when either part actually changed.
+export function setActiveIdentity(authUser: number, pageId: string | null): boolean {
+  if (!storeActiveIdentity(authUser, pageId)) return false
   cache = null
   harvestGen++
   // Later callers must not join a harvest running for the old index.
@@ -44,7 +53,7 @@ const TTL_MS = 30 * 60 * 1000
 let cache: { tokens: HarvestedTokens; at: number } | null = null
 let inflight: Promise<HarvestedTokens | null> | null = null
 // Bumped whenever the session behind the tokens changes (resetHarvest,
-// setActiveAuthUser): a harvest that started earlier read the old page and
+// setActiveIdentity): a harvest that started earlier read the old page and
 // its result is returned to its callers but never cached.
 let harvestGen = 0
 
@@ -72,15 +81,16 @@ export async function harvestTokens(): Promise<HarvestedTokens | null> {
   await authReadyGate
   if (cache && Date.now() - cache.at < TTL_MS) return cache.tokens
   if (inflight) return inflight
-  const authUser = getActiveAuthUser()
+  const identity = getActiveIdentity()
+  const authUser = identity.authUser
   const gen = harvestGen
   const p = doHarvest(authUser)
   inflight = p
   try {
     const r = await p
-    // Tokens harvested for an index or a session that is no longer active
-    // are not kept.
-    if (r && gen === harvestGen && authUser === getActiveAuthUser()) cache = { tokens: r, at: Date.now() }
+    // Tokens harvested for an identity or a session that is no longer
+    // active are not kept.
+    if (r && gen === harvestGen && sameIdentity(identity, getActiveIdentity())) cache = { tokens: r, at: Date.now() }
     return r
   } finally {
     // An account switch may have started a newer harvest meanwhile: leave
@@ -176,11 +186,12 @@ let proxyGen = 0
 // session refresh used to kill concurrent library loads that way). Counted
 // per window, so one stuck call can pin only its own window.
 const proxyInFlight = new Map<BrowserWindow, number>()
-// Account index each proxy window's page was loaded for. A call without an
-// explicit index sends this one, so the header always names the same
-// account as the page's ytcfg, even if the active index changed between
-// handing out the window and building the request.
-const proxyAuthUser = new WeakMap<BrowserWindow, number>()
+// Identity (account index + brand pageId) each proxy window's page was
+// loaded for. A call without an explicit index sends this one, so the
+// headers always name the same account as the page's ytcfg, even if the
+// active identity changed between handing out the window and building the
+// request.
+const proxyIdentity = new WeakMap<BrowserWindow, Identity>()
 const retiringWindows = new Set<BrowserWindow>()
 let sweepScheduled = false
 // Upper bound for one proxied call. The in-page fetch aborts a bit earlier,
@@ -208,9 +219,10 @@ async function getProxyWindow(): Promise<BrowserWindow> {
   if (proxyWindow && !proxyWindow.isDestroyed()) return proxyWindow
   if (proxyReady) return proxyReady
   const gen = proxyGen
-  // An index change retires the proxy (bumping proxyGen), so a page loaded
-  // for the old index is never adopted.
-  const authUser = getActiveAuthUser()
+  // An identity change retires the proxy (bumping proxyGen), so a page
+  // loaded for the old identity is never adopted.
+  const identity = getActiveIdentity()
+  const authUser = identity.authUser
   const ready = (async () => {
     await ensureMusicSessionCookies().catch(() => undefined)
     const win = new BrowserWindow({
@@ -225,7 +237,7 @@ async function getProxyWindow(): Promise<BrowserWindow> {
     })
     lockToYouTube(win)
     try {
-      proxyAuthUser.set(win, authUser)
+      proxyIdentity.set(win, identity)
       await win.loadURL(musicUrl(authUser))
     } catch (err) {
       win.destroy()
@@ -319,6 +331,8 @@ export interface ProxyPin {
   readonly win: BrowserWindow
   // Account index the page was loaded for.
   readonly authUser: number
+  // Brand channel the page's calls act for; null = the Google account.
+  readonly pageId: string | null
   release(): void
 }
 
@@ -326,11 +340,12 @@ export async function pinProxyWindow(): Promise<ProxyPin> {
   await authReadyGate
   const win = await getProxyWindow()
   proxyInFlight.set(win, (proxyInFlight.get(win) ?? 0) + 1)
-  const authUser = proxyAuthUser.get(win) ?? getActiveAuthUser()
+  const { authUser, pageId } = proxyIdentity.get(win) ?? getActiveIdentity()
   let released = false
   return {
     win,
     authUser,
+    pageId,
     release(): void {
       if (released) return
       released = true
@@ -440,14 +455,14 @@ async function attemptInnertube(
   let res: { status: number; text: string }
   const win = pin ? pin.win : await getProxyWindow()
   if (win.isDestroyed()) throw new CodedError('network', `${endpoint}: pinned proxy page is gone`)
-  // The page's own index (see proxyAuthUser), not the global one.
-  const pageAuthUser = proxyAuthUser.get(win) ?? getActiveAuthUser()
-  const authUser = authUserOverride ?? pageAuthUser
-  // A probe for another index (account discovery) reuses this page's ytcfg
-  // context, which belongs to the page's account. Its delegation fields
-  // (a brand channel active there) would ask for that account's channel on
-  // behalf of a different Google account, so they are left out.
-  const foreignIndex = authUser !== pageAuthUser
+  // The page's own identity (see proxyIdentity), not the global one.
+  const pageIdentity = proxyIdentity.get(win) ?? getActiveIdentity()
+  const authUser = authUserOverride ?? pageIdentity.authUser
+  // The page's ytcfg context carries whatever brand channel the browser has
+  // active for that index (onBehalfOfUser and friends). It is always
+  // stripped in the page; the call then acts for the brand eCoda chose, if
+  // any. Discovery probes (explicit index) never act for a brand.
+  const { onBehalfOfUser } = delegationFor({ callAuthUser: authUserOverride, windowIdentity: pageIdentity })
   proxyInFlight.set(win, (proxyInFlight.get(win) ?? 0) + 1)
   try {
     const bodyJson = JSON.stringify(body)
@@ -461,7 +476,7 @@ async function attemptInnertube(
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const call = win.webContents.executeJavaScript(
-        `(async (endpoint, bodyJson, localeJson, fetchTimeoutMs, authUser, foreignIndex) => {
+        `(async (endpoint, bodyJson, localeJson, fetchTimeoutMs, authUser, onBehalfOfUser) => {
           const cfg = (window).ytcfg.data_;
           const ctx = cfg.INNERTUBE_CONTEXT;
           const visitorData = cfg.VISITOR_DATA || (ctx.client && ctx.client.visitorData);
@@ -493,32 +508,35 @@ async function attemptInnertube(
           const contextForBody = Object.assign({}, ctx, {
             client: Object.assign({}, ctx.client, locale)
           });
-          if (foreignIndex && ctx.user) {
-            const user = Object.assign({}, ctx.user);
+          if (ctx.user || onBehalfOfUser) {
+            const user = Object.assign({}, ctx.user || {});
             delete user.onBehalfOfUser;
             delete user.delegationContext;
             delete user.serializedDelegationContext;
+            if (onBehalfOfUser) user.onBehalfOfUser = onBehalfOfUser;
             contextForBody.user = user;
           }
           const callerBody = JSON.parse(bodyJson);
           const finalBody = Object.assign({}, callerBody, { context: contextForBody });
+          const headers = {
+            'content-type': 'application/json',
+            'Authorization': auth,
+            'X-Origin': origin,
+            'X-Goog-AuthUser': String(authUser),
+            'X-Goog-Visitor-Id': visitorData || '',
+            'X-YouTube-Client-Name': String(clientName),
+            'X-YouTube-Client-Version': String(clientVersion || '')
+          };
+          if (onBehalfOfUser) headers['X-Goog-PageId'] = onBehalfOfUser;
           const r = await fetch('/youtubei/v1' + endpoint + '?prettyPrint=false', {
             method: 'POST',
             credentials: 'include',
-            headers: {
-              'content-type': 'application/json',
-              'Authorization': auth,
-              'X-Origin': origin,
-              'X-Goog-AuthUser': String(authUser),
-              'X-Goog-Visitor-Id': visitorData || '',
-              'X-YouTube-Client-Name': String(clientName),
-              'X-YouTube-Client-Version': String(clientVersion || '')
-            },
+            headers,
             body: JSON.stringify(finalBody),
             signal: AbortSignal.timeout(fetchTimeoutMs)
           });
           return { status: r.status, text: await r.text() };
-        })(${JSON.stringify(endpoint)}, ${JSON.stringify(bodyJson)}, ${JSON.stringify(localeJson)}, ${PROXY_FETCH_TIMEOUT_MS}, ${authUser}, ${foreignIndex})`
+        })(${JSON.stringify(endpoint)}, ${JSON.stringify(bodyJson)}, ${JSON.stringify(localeJson)}, ${PROXY_FETCH_TIMEOUT_MS}, ${authUser}, ${JSON.stringify(onBehalfOfUser)})`
       )
       // A stalled page (half-open connection after sleep, frozen renderer)
       // must not hold the call, and with it this window, forever.
@@ -596,7 +614,12 @@ export async function browseViaPage(browseId: string): Promise<unknown> {
 // PING_MIN_FALLBACK_MS is left.
 //
 // `pin`: the page /player ran on (history.ts), so the tracking URL and the
-// ping belong to the same page and account.
+// ping belong to the same page and account. For a brand channel the same-origin
+// ping also sends X-Goog-PageId; the no-cors fallback cannot carry custom
+// headers.
+// shortcut: whether the ping needs X-Goog-PageId to land in a brand's
+// history is not verified live; check FEmusic_history (debug:historyTop)
+// for a brand and drop the header if it turns out irrelevant.
 const PING_BUDGET_MS = PROXY_CALL_TIMEOUT_MS - 3000
 const PING_MIN_FALLBACK_MS = 5000
 
@@ -604,6 +627,7 @@ export async function sendPlaybackPing(baseUrl: string, cpn: string, pin: ProxyP
   const win = pin.win
   if (win.isDestroyed()) throw new CodedError('network', 'playback ping: pinned proxy page is gone')
   const authUser = pin.authUser
+  const pageId = normalizePageId(pin.pageId)
   const sameOrigin = buildPlaybackPingUrl(baseUrl, cpn, authUser, 'music')
   const original = buildPlaybackPingUrl(baseUrl, cpn, authUser, 'original')
   if (!sameOrigin || !original) throw new CodedError('invalid', 'unexpected playback tracking URL')
@@ -612,13 +636,15 @@ export async function sendPlaybackPing(baseUrl: string, cpn: string, pin: ProxyP
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const call = win.webContents.executeJavaScript(
-      `(async (sameOrigin, original, authUser, budgetMs, minFallbackMs) => {
+      `(async (sameOrigin, original, authUser, pageId, budgetMs, minFallbackMs) => {
         const deadline = Date.now() + budgetMs;
         const isTimeout = (e) => e && (e.name === 'TimeoutError' || e.name === 'AbortError');
         try {
+          const headers = { 'X-Goog-AuthUser': String(authUser) };
+          if (pageId) headers['X-Goog-PageId'] = pageId;
           const r = await fetch(sameOrigin, {
             credentials: 'include',
-            headers: { 'X-Goog-AuthUser': String(authUser) },
+            headers,
             signal: AbortSignal.timeout(budgetMs - minFallbackMs)
           });
           if (r.status !== 404) return { via: 'music', status: r.status };
@@ -633,7 +659,7 @@ export async function sendPlaybackPing(baseUrl: string, cpn: string, pin: ProxyP
           signal: AbortSignal.timeout(left)
         });
         return { via: 'original', status: 0 };
-      })(${JSON.stringify(sameOrigin)}, ${JSON.stringify(original)}, ${authUser}, ${PING_BUDGET_MS}, ${PING_MIN_FALLBACK_MS})`
+      })(${JSON.stringify(sameOrigin)}, ${JSON.stringify(original)}, ${authUser}, ${JSON.stringify(pageId)}, ${PING_BUDGET_MS}, ${PING_MIN_FALLBACK_MS})`
     )
     // Keep a late rejection of an abandoned call out of the log.
     call.catch(() => undefined)

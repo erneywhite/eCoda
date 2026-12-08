@@ -2,10 +2,10 @@
 // innertubeFetch answers from globalThis.__acct.fetch(endpoint, authUser,
 // activeIndex). The active index is taken when the call starts, like the
 // real proxy page, which is loaded for the index active at that moment.
-import { getActiveAuthUser, storeActiveAuthUser } from '../../../src/main/auth-user.ts'
+import { getActiveAuthUser, storeActiveIdentity } from '../../../src/main/auth-user.ts'
 
-export function setActiveAuthUser(n) {
-  return storeActiveAuthUser(n)
+export function setActiveIdentity(n, pageId) {
+  return storeActiveIdentity(n, pageId)
 }
 
 export async function innertubeFetch(endpoint, _body, opts = {}) {

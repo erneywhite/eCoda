@@ -1,4 +1,5 @@
 import { isAccountKey } from './account-parse'
+import { normalizePageId } from './auth-user'
 import { browserSpec, getActiveProfile, profileSourceFor, type ProfileSource } from './browser-profiles'
 import { app } from 'electron'
 import { existsSync, readdirSync, statSync } from 'node:fs'
@@ -485,11 +486,14 @@ export interface EqualizerState {
 // browser's account index (X-Goog-AuthUser) changes whenever the user signs
 // in or out there, so it is re-resolved on every reconnect. `lastIndex` is
 // only a hint for the first page load at launch; discovery always checks it.
+// `pageId`: for a brand channel, its pageId at the last discovery; a launch
+// hint like lastIndex (discovery takes the current one from the fresh list).
 export interface SelectedAccount {
   channelId: string
   name: string
   handle: string | null
   lastIndex?: number
+  pageId?: string | null
 }
 
 // The browser profile picked in Settings → Account (or the only one there
@@ -747,7 +751,8 @@ export async function clearBrowserProfile(): Promise<void> {
   await writeConfig(config)
 }
 
-// Same rule as the IPC validation: a channel id or an 'em:' email key.
+// Same rule as the IPC validation: a channel id, an 'em:' email key or a
+// 'pg:' brand page key.
 function normalizeSelectedAccount(raw: unknown): SelectedAccount | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
@@ -760,6 +765,8 @@ function normalizeSelectedAccount(raw: unknown): SelectedAccount | null {
   if (typeof r.lastIndex === 'number' && Number.isInteger(r.lastIndex) && r.lastIndex >= 0 && r.lastIndex < 100) {
     out.lastIndex = r.lastIndex
   }
+  const pageId = normalizePageId(r.pageId)
+  if (pageId) out.pageId = pageId
   return out
 }
 
