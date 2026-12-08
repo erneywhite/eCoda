@@ -153,14 +153,23 @@ export function menuItems(popupRenderer: unknown): MenuItem[] {
 }
 
 // A non-Premium account's menu carries an upsell item ("Get Music Premium",
-// localised, always containing "Premium"); a Premium account has none.
-// shortcut: text/endpoint heuristic, revisit if YT renames the upsell item.
+// localised, browseId SPunlimited). A Premium account (payer or family
+// member) instead has "Paid memberships" (FEmemberships_and_purchases,
+// MONETIZATION_ON). In regions where Premium isn't sold (Russia, found
+// 2026-12-08) a non-Premium menu has NEITHER item, so the mere absence of
+// the upsell must not count as Premium.
+// shortcut: menu heuristic; a non-Premium account with other paid
+// memberships in a no-Premium region would read as Premium. Revisit if YT
+// renames these items or a reliable Premium flag turns up.
 export function isPremiumFromMenu(items: MenuItem[]): boolean | null {
   if (items.length === 0) return null
   const upsell = items.some(
     (i) => i.title.toLowerCase().includes('premium') || /SPunlimited|premium/i.test(i.endpoint)
   )
-  return !upsell
+  if (upsell) return false
+  return items.some(
+    (i) => i.browseId === 'FEmemberships_and_purchases' || i.iconType === 'MONETIZATION_ON'
+  )
 }
 
 function channelIdFromItems(items: MenuItem[]): string {

@@ -106,6 +106,16 @@ function menu({ signedIn = true, channelId = CH_A, premium = true, upsellText = 
   assert.equal(isPremiumFromMenu(items), false)
   assert.equal(isPremiumFromMenu([]), null)
 }
+// Region where Premium isn't sold: no upsell AND no paid-memberships item
+// -> not Premium (it used to read as Premium because the upsell was absent).
+{
+  const item = (title, iconType, browseId = null) => ({ title, endpoint: '', iconType, browseId, pageType: null })
+  const base = [item('Мой канал', 'ACCOUNT_BOX', 'UCxxxxxxxxxxxxxxxxxxxxxx'), item('Настройки', 'SETTINGS'), item('История', 'WATCH_HISTORY', 'FEmusic_history')]
+  assert.equal(isPremiumFromMenu(base), false)
+  // Premium (payer or family member): paid memberships item, matched by id or icon.
+  assert.equal(isPremiumFromMenu([...base, item('Платные подписки', 'MONETIZATION_ON', 'FEmemberships_and_purchases')]), true)
+  assert.equal(isPremiumFromMenu([...base, item('Paid memberships', 'MONETIZATION_ON')]), true)
+}
 
 // Signed-out index: no header → null.
 assert.equal(parseAccountMenu(menu({ signedIn: false }), 3), null)
