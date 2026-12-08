@@ -328,7 +328,9 @@ export function parseAccountsListIdentities(json: unknown): AccountsListIdentiti
         photo: upsizePhoto(dig(item, 'accountPhoto', 'thumbnails', 0, 'url'))
       }
       if (!hasPageToken) {
-        if (!out.own) out.own = { channelId: uc, ...base }
+        // A Google account without a YouTube channel still carries a cache key;
+        // it is not a channel id, so the account stays keyed by its email.
+        if (!out.own) out.own = { channelId: item.hasChannel === false ? '' : uc, ...base }
         continue
       }
       if (!pageId) continue

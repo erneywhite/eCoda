@@ -333,7 +333,7 @@ assert.equal(idTail(''), '(none)')
 
 // accounts_list identities, synthetic edge cases.
 {
-  const item = ({ name, pageId, cacheKey, disabled, handle } = {}) => {
+  const item = ({ name, pageId, cacheKey, disabled, handle, hasChannel } = {}) => {
     const tokens = []
     if (pageId !== undefined) tokens.push({ pageIdToken: pageId === null ? {} : { pageId } })
     if (cacheKey) tokens.push({ offlineCacheKeyToken: { clientCacheKey: cacheKey } })
@@ -342,6 +342,7 @@ assert.equal(idTail(''), '(none)')
         accountName: runs(name ?? 'n'),
         channelHandle: runs(handle ?? ''),
         isDisabled: !!disabled,
+        ...(hasChannel === undefined ? {} : { hasChannel }),
         serviceEndpoint: { selectActiveIdentityEndpoint: { supportedTokens: tokens } }
       }
     }
@@ -397,6 +398,11 @@ assert.equal(idTail(''), '(none)')
       ['pg:333', '333', 'Short', null],
       ['UC' + 'g'.repeat(22), '444', 'Good', null]
     ]
+  )
+  // Own identity without a channel: its cache key is not taken as a channel id.
+  assert.deepEqual(
+    parseAccountsListIdentities(list([item({ name: 'Own', cacheKey: 'o'.repeat(22), hasChannel: false })])).own,
+    { channelId: '', name: 'Own', handle: null, photo: null }
   )
   // Own identity disabled: none.
   assert.equal(parseAccountsListIdentities(list([item({ name: 'Own', cacheKey: 'o'.repeat(22), disabled: true })])).own, null)
