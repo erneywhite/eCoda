@@ -5405,7 +5405,12 @@
       cursor,
       expiresAt: r.expiresAt ?? null
     }
-    playingListLikesGen = likesGen
+    // A list carried over from the previous track (Next, auto-advance, queue)
+    // keeps the like flags of the account it was loaded under; only a list
+    // taken fresh from a view counts as current.
+    if (!(prevP && (liveList === prevP.sourceList || liveList === latestList(prevP.sourceList)))) {
+      playingListLikesGen = likesGen
+    }
 
     playStatus = 'playing'
     // Reset transport state so the UI doesn't briefly show old times. For

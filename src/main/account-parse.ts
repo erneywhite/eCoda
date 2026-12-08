@@ -399,7 +399,10 @@ export function decideStatus(o: {
     // The selected account may sit past the rejected index (or be a brand
     // of an index whose list failed): only a complete walk can say it is
     // gone. Until then keep the current identity.
-    if (!o.complete || (o.brandsComplete === false && o.selectedIsBrand === true)) return keep('error', true)
+    // With brand lists missing, a Google-account entry may also carry the
+    // active brand's channel id (account_menu showed the brand), so even a
+    // Google-account selection can't be declared gone.
+    if (!o.complete || o.brandsComplete === false) return keep('error', true)
     // Never silent: keep working on the browser's default account and let
     // the renderer warn and offer the chooser.
     return at('missing', 0)
@@ -411,7 +414,10 @@ export function decideStatus(o: {
   // make. Its own identity is picked; a brand can be chosen in Settings.
   if (o.complete && google.length === 1) {
     const only = google[0]
-    return { ...at('ok', only.index), autoSelect: only.selectable !== false ? only : null }
+    // Without the brand lists the entry's key may be the active brand's
+    // channel id: use the index now, save the choice on a later full walk.
+    const sure = o.brandsComplete !== false && only.selectable !== false
+    return { ...at('ok', only.index), autoSelect: sure ? only : null }
   }
   // Nothing could be chosen anyway: stay on the browser's default account.
   if (!o.accounts.some((a) => a.selectable !== false)) return at('ok', 0)
