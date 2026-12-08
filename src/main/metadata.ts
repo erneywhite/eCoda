@@ -5,7 +5,7 @@ import type { Innertube } from 'youtubei.js'
 import { getCookiesFilePath, getLocale } from './auth'
 import { readYouTubeCookies } from './cookie-file'
 import { harvestTokens, innertubeFetch } from './token-harvest'
-import { getActiveAuthUser } from './auth-user'
+import { getActiveIdentity, sameIdentity } from './auth-user'
 import { removeActionFor } from './validate'
 
 let innertube: Innertube | null = null
@@ -52,18 +52,21 @@ async function getInnertube(): Promise<Innertube> {
     const opts: Record<string, unknown> = { lang: hl, location: gl }
     if (cookie) opts.cookie = cookie
     if (tokens?.visitorData) opts.visitor_data = tokens.visitorData
-    // Same Google account as the page proxy and yt-dlp (X-Goog-AuthUser).
-    // An index change calls resetInnertube, so this instance never outlives
-    // its index.
-    const accountIndex = getActiveAuthUser()
+    // Same Google account as the page proxy and yt-dlp (X-Goog-AuthUser),
+    // and the same brand channel as the page proxy: youtubei.js sets
+    // context.user.onBehalfOfUser and X-Goog-PageId itself. An identity
+    // change calls resetInnertube, so this instance never outlives it.
+    const identity = getActiveIdentity()
+    const accountIndex = identity.authUser
     if (accountIndex > 0) opts.account_index = accountIndex
+    if (identity.pageId) opts.on_behalf_of_user = identity.pageId
     console.log(
-      `[metadata] creating Innertube cookie=${!!cookie} visitor_data=${!!tokens?.visitorData} lang=${hl} gl=${gl} authuser=${accountIndex}`
+      `[metadata] creating Innertube cookie=${!!cookie} visitor_data=${!!tokens?.visitorData} lang=${hl} gl=${gl} authuser=${accountIndex} brand=${!!identity.pageId}`
     )
     const created = await mod.Innertube.create(opts)
-    // The account or the cookies changed while this was being built: serve
+    // The identity or the cookies changed while this was being built: serve
     // this call, but don't keep an instance bound to the old session.
-    if (gen !== innertubeGen || getActiveAuthUser() !== accountIndex) return created
+    if (gen !== innertubeGen || !sameIdentity(getActiveIdentity(), identity)) return created
     innertube = created
     innertubeCreatedAt = Date.now()
   }

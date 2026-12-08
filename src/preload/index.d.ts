@@ -30,7 +30,8 @@ export interface DetectedBrowser {
 export interface AccountInfo {
   index: number            // X-Goog-AuthUser index at discovery time
   // Stable key: the UC… channel id, or 'em:' + 16 hex chars (sha256 of the
-  // email) for a Google account without a channel; '' when not selectable.
+  // email) for a Google account without a channel, 'pg:' + pageId for a
+  // brand channel without a usable channel id; '' when not selectable.
   channelId: string
   name: string
   handle: string | null    // '@…'
@@ -38,6 +39,11 @@ export interface AccountInfo {
   email: string | null
   premium: boolean | null  // null = unknown
   selectable?: boolean     // false: signed in, but no channel and no email to key it by
+  // Brand channel of a Google account: its pageId (digits); it shares the
+  // parent's index, email and premium. The Google account itself: null.
+  // A brand's key is its UC… channel id, or 'pg:' + pageId when none.
+  pageId: string | null
+  parentKey: string | null // brand: the parent Google account's channelId key; Google account: null
 }
 // 'empty' = the browser has no signed-in YouTube account.
 export type AccountStatus =
@@ -54,6 +60,7 @@ export interface AccountState {
   selectedChannelId: string | null
   selectedName: string | null      // from config, so 'missing' can name it
   activeIndex: number              // index currently used for all requests
+  activePageId: string | null      // brand channel acted for; null = the Google account itself
   audioFollowsAccount: boolean | null // false = yt-dlp patch failed to apply; null = unknown yet
   error: string | null             // ECODA_ERR-coded message on 'error'
 }

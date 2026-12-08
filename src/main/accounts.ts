@@ -6,13 +6,20 @@
 // browser, so the choice is stored by channel id (config.selectedAccount)
 // and the index is re-resolved here on every startup reconnect, connect,
 // session refresh and manual refresh. The resolved index goes to every
-// request path through setActiveAuthUser (page proxy, harvested tokens),
+// request path through setActiveIdentity (page proxy, harvested tokens),
 // resetInnertube (youtubei.js) and the yt-dlp calls, which read it per
 // request.
 //
+// Brand channels: each Google account may own some. They share its index;
+// requests act for one through its pageId (setActiveIdentity: proxy page
+// and youtubei.js). yt-dlp stays on the Google account. Switching between
+// identities on one index is a full account switch (caches, history queue,
+// views).
+//
 // Discovery: account/account_menu for index 0, 1, … until the first index
 // that is not signed in (cap MAX_ACCOUNTS); account/accounts_list for the
-// email of each signed-in index (optional, failures ignored). A signed-in
+// email and the brand channels of each signed-in index (a failure leaves
+// them out and marks the brand list incomplete). A signed-in
 // index without a channel is keyed by a hash of its email; with neither it
 // is listed but not selectable.
 
@@ -22,7 +29,7 @@ import {
   getSelectedAccount,
   setSelectedAccount
 } from './auth'
-import { getActiveAuthUser } from './auth-user'
+import { getActiveAuthUser, getActiveIdentity, getActivePageId, sameIdentity, type Identity } from './auth-user'
 import {
   decideStatus,
   emailKey,
@@ -30,13 +37,14 @@ import {
   idTail,
   isAccountKey,
   parseAccountMenu,
-  parseAccountsListEmail,
+  parseAccountsListIdentities,
   type AccountInfo,
+  type AccountsListIdentities,
   type AccountStatus
 } from './account-parse'
 import { CodedError, codeFromUnknown, isCoded, toCoded } from './errors'
 import { getAudioPatchStatus, onAudioPatchStatus } from './ytdlp'
-import { innertubeFetch, setActiveAuthUser } from './token-harvest'
+import { innertubeFetch, setActiveIdentity } from './token-harvest'
 import { resetInnertube } from './metadata'
 import { clearResolverCache } from './resolver'
 
@@ -48,6 +56,7 @@ export interface AccountState {
   selectedChannelId: string | null
   selectedName: string | null
   activeIndex: number
+  activePageId: string | null
   audioFollowsAccount: boolean | null
   error: string | null
 }
@@ -64,6 +73,7 @@ let state: AccountState = {
   selectedChannelId: null,
   selectedName: null,
   activeIndex: 0,
+  activePageId: null,
   audioFollowsAccount: null,
   error: null
 }
@@ -75,6 +85,9 @@ interface Discovery {
   // false: YouTube rejected a later index twice, so the walk stopped before
   // reaching a signed-out index and accounts past it are unknown.
   complete: boolean
+  // false: accounts_list failed for some index, so its brand channels are
+  // unknown this time.
+  brandsComplete: boolean
 }
 // True when status 'error' came from an incomplete walk whose account list
 // is current (indices fresh); picks from that list are allowed.
@@ -96,10 +109,11 @@ export function setAutoSelectGate(fn: () => boolean): void {
   autoSelectAllowed = fn
 }
 
-// Channel id (or email key) of the account listed at `index`; null when
-// the list has nothing there.
-function accountAt(list: readonly AccountInfo[], index: number): string | null {
-  return list.find((a) => a.index === index)?.channelId || null
+// Key (channel id, email key or brand key) of the identity listed at the
+// identity's index with its brand pageId (null = the Google account
+// itself); null when the list has nothing there.
+function accountAt(list: readonly AccountInfo[], id: Identity): string | null {
+  return list.find((a) => a.index === id.authUser && (a.pageId ?? null) === (id.pageId ?? null))?.channelId || null
 }
 
 // Commit queue: every step that reads or writes the saved selection and
@@ -120,7 +134,13 @@ function snapshot(): AccountState {
 }
 
 function setState(patch: Partial<AccountState>): void {
-  state = { ...state, ...patch, activeIndex: getActiveAuthUser(), audioFollowsAccount: getAudioPatchStatus() }
+  state = {
+    ...state,
+    ...patch,
+    activeIndex: getActiveAuthUser(),
+    activePageId: getActivePageId(),
+    audioFollowsAccount: getAudioPatchStatus()
+  }
   const s = snapshot()
   for (const cb of listeners) {
     try {
@@ -138,7 +158,8 @@ export function getAccountState(): AccountState {
 }
 
 // Who requests go to right now, per the last account discovery: the key
-// (channel id or email key) of the account at the active index. null while
+// (channel id, email key or brand key) of the identity active now (index +
+// brand pageId), so plays never cross channels. null while
 // that is not known: discovery still running, or failed with a list that
 // may be stale, or nobody listed at that index. `known`: signed-in
 // accounts with a key in that list.
@@ -155,7 +176,7 @@ export function activeAccountIdentity(): {
     state.status !== 'loading' && state.status !== 'not-connected' && (state.status !== 'error' || partialListFresh)
   const stale = (state.status === 'error' && !partialListFresh) || state.status === 'loading'
   return {
-    active: fresh ? accountAt(state.accounts, getActiveAuthUser()) : null,
+    active: fresh ? accountAt(state.accounts, getActiveIdentity()) : null,
     known: fresh ? state.accounts.filter((a) => !!a.channelId).length : 0,
     selected: state.selectedChannelId,
     needsDiscovery: stale && resolvesRunning === 0
@@ -167,41 +188,47 @@ export function onAccountState(cb: (s: AccountState) => void): () => void {
   return () => listeners.delete(cb)
 }
 
-// Points every later request at account index n. Returns true when it
-// changed; caches bound to the old account are dropped.
-function applyIndex(n: number): boolean {
-  const changed = setActiveAuthUser(n)
+// Points every later request at account index n, acting for brand pageId
+// (null = the Google account itself). Returns true when either changed;
+// caches bound to the old identity are dropped.
+function applyIdentity(n: number, pageId: string | null): boolean {
+  const changed = setActiveIdentity(n, pageId)
   if (changed) {
     resetInnertube()
     clearResolverCache()
-    console.log(`[accounts] active account index -> ${getActiveAuthUser()}`)
+    console.log(
+      `[accounts] active account index -> ${getActiveAuthUser()}${getActivePageId() ? ' (brand channel)' : ''}`
+    )
   }
   return changed
 }
 
-// Launch: start on the index the selected account had last time, so the
-// first page load is usually already right. Discovery verifies it.
+// Launch: start on the identity (index + brand pageId) the selected account
+// had last time, so the first page load is usually already right.
+// Discovery verifies it.
 export async function primeAccountIndex(): Promise<void> {
   try {
     const sel = await getSelectedAccount()
-    if (sel?.lastIndex !== undefined) setActiveAuthUser(sel.lastIndex)
+    if (sel?.lastIndex !== undefined) setActiveIdentity(sel.lastIndex, sel.pageId ?? null)
     setState({ selectedChannelId: sel?.channelId ?? null, selectedName: sel?.name || null })
   } catch (err) {
     console.warn('[accounts] could not read the saved account:', err)
   }
 }
 
-// failed=true means the request itself failed (not "no email in the answer").
-async function fetchEmail(index: number): Promise<{ email: string | null; failed: boolean }> {
+// The email and brand channels of the Google account at `index`. null =
+// the request itself failed (not "no email in the answer"). Always for the
+// Google account itself (an explicit index never acts for a brand).
+async function fetchIdentities(index: number): Promise<AccountsListIdentities | null> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const json = await innertubeFetch('/account/accounts_list', {}, { authUser: index })
-      return { email: parseAccountsListEmail(json), failed: false }
+      return parseAccountsListIdentities(json)
     } catch (err) {
       console.warn(`[accounts] accounts_list for index ${index} failed (try ${attempt + 1}): ${codeFromUnknown(err)}`)
     }
   }
-  return { email: null, failed: true }
+  return null
 }
 
 async function fetchMenu(index: number): Promise<unknown> {
@@ -223,6 +250,7 @@ async function discover(): Promise<Discovery> {
   // walk is then incomplete so a saved email-keyed choice is never reported
   // missing because of a passing network error.
   let complete = true
+  let brandsComplete = true
   for (let i = 0; i < MAX_ACCOUNTS; i++) {
     let json: unknown
     try {
@@ -234,30 +262,63 @@ async function discover(): Promise<Discovery> {
       // missing on this result.
       if (i > 0 && isCoded(err) && err.code === 'auth') {
         console.warn(`[accounts] index ${i}: rejected twice (auth); the account list is incomplete`)
-        return { accounts: found, complete: false }
+        return { accounts: found, complete: false, brandsComplete }
       }
       throw err
     }
-    const parsed = parseAccountMenu(json, i)
-    if (!parsed) return { accounts: found, complete }
-    const { email, failed: emailFailed } = await fetchEmail(i)
-    if (!parsed.channelId && emailFailed) complete = false
+    const menu = parseAccountMenu(json, i)
+    if (!menu) return { accounts: found, complete, brandsComplete }
+    const ids = await fetchIdentities(i)
+    if (!ids) brandsComplete = false
+    const email = ids?.email ?? null
+    let parsed = menu
+    // The menu belongs to whichever identity the browser has active for this
+    // index; with a brand active there it shows the brand. The Google
+    // account's own identity then comes from accounts_list.
+    if (ids?.own && menu.channelId && ids.brands.some((b) => b.channelId === menu.channelId)) {
+      parsed = {
+        ...menu,
+        channelId: ids.own.channelId,
+        name: ids.own.name || menu.name,
+        handle: ids.own.handle,
+        photo: ids.own.photo
+      }
+    }
+    if (!parsed.channelId && !ids) complete = false
     const key = parsed.channelId || (email ? emailKey(email) : '')
     // An index that falls back to an account already listed.
     if (key && seen.has(key)) continue
     if (key) seen.add(key)
-    // Names may be logged once per discovery; emails and their hashes never.
+    const brands: AccountInfo[] = []
+    for (const b of ids?.brands ?? []) {
+      if (seen.has(b.channelId)) continue
+      seen.add(b.channelId)
+      brands.push({
+        index: i,
+        channelId: b.channelId,
+        name: b.name,
+        handle: b.handle,
+        photo: b.photo,
+        // Premium belongs to the Google account.
+        premium: parsed.premium,
+        email,
+        pageId: b.pageId,
+        parentKey: key || null
+      })
+    }
+    // Names may be logged once per discovery; emails, their hashes and
+    // pageIds never.
     const what = parsed.channelId
       ? idTail(parsed.channelId)
       : key
         ? 'no channel'
         : 'no channel, no email (not selectable)'
-    console.log(`[accounts] index ${i}: ${parsed.name} ${what} premium=${parsed.premium}`)
-    const info: AccountInfo = { ...parsed, channelId: key, email }
+    console.log(`[accounts] index ${i}: ${parsed.name} ${what} premium=${parsed.premium} brands=${brands.length}`)
+    const info: AccountInfo = { ...parsed, channelId: key, email, pageId: null, parentKey: null }
     if (!key) info.selectable = false
-    found.push(info)
+    found.push(info, ...brands)
   }
-  return { accounts: found, complete }
+  return { accounts: found, complete, brandsComplete }
 }
 
 function discoverShared(): Promise<Discovery> {
@@ -294,7 +355,7 @@ export async function resolveActiveAccount(
       } catch (err) {
         console.warn('[accounts] could not clear the saved account:', err)
       }
-      const changed = applyIndex(0)
+      const changed = applyIdentity(0, null)
       setState({
         status: 'not-connected',
         accounts: [],
@@ -334,10 +395,10 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
 
   // The result reports a change against this, so a retry on index 0 that
   // ends there (or fails there) is announced too.
-  const startIndex = getActiveAuthUser()
+  const start = getActiveIdentity()
   // Who the views on screen were loaded for, when the previous list says.
-  const startWho = accountAt(state.accounts, startIndex)
-  let found: Discovery = { accounts: [], complete: true }
+  const startWho = accountAt(state.accounts, start)
+  let found: Discovery = { accounts: [], complete: true, brandsComplete: true }
   let failure: unknown = null
   try {
     found = await discoverShared()
@@ -348,10 +409,10 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
     console.log(`[accounts] ${reason}: superseded by connect/disconnect; result dropped`)
     return false
   }
-  // Index the retry moved away from; restored if the retry fails too.
-  let retriedFrom: number | null = null
-  const failedOn = getActiveAuthUser()
-  if (failure !== null && shouldRetryOnDefaultIndex(isCoded(failure) ? failure.code : null, failedOn)) {
+  // Identity the retry moved away from; restored if the retry fails too.
+  let retriedFrom: Identity | null = null
+  const failedOn = getActiveIdentity()
+  if (failure !== null && shouldRetryOnDefaultIndex(isCoded(failure) ? failure.code : null, failedOn.authUser)) {
     // The proxy page is loaded for the active index. If that account is gone
     // from the browser, the page may come back without a usable ytcfg and
     // every probe fails, whatever index it names. Retry once from the
@@ -359,8 +420,8 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
     // queue and only happens when no commit (a user's pick) has moved the
     // index meanwhile; otherwise the retry runs on that newer index.
     const moved = await exclusive(async () => {
-      if (superseded() || getActiveAuthUser() !== failedOn) return false
-      applyIndex(0)
+      if (superseded() || !sameIdentity(getActiveIdentity(), failedOn)) return false
+      applyIdentity(0, null)
       return true
     })
     if (superseded()) {
@@ -368,7 +429,7 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
       return false
     }
     console.warn(
-      `[accounts] ${reason}: discovery failed on index ${failedOn}, retrying from index ${getActiveAuthUser()}`
+      `[accounts] ${reason}: discovery failed on index ${failedOn.authUser}, retrying from index ${getActiveAuthUser()}`
     )
     if (moved) retriedFrom = failedOn
     failure = null
@@ -395,7 +456,8 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
       accounts,
       selectedChannelId: sel?.channelId ?? null,
       failed: failure !== null,
-      complete: found.complete
+      complete: found.complete,
+      brandsComplete: found.brandsComplete
     })
 
     if (d.status === 'error') {
@@ -405,7 +467,9 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
           : new CodedError('account-partial', 'account list incomplete: YouTube rejected a later index')
       // The retry moved to index 0 and failed as well: go back to the index
       // the saved choice pointed at, unless a commit moved it meanwhile.
-      if (retriedFrom !== null && getActiveAuthUser() === 0) applyIndex(retriedFrom)
+      if (retriedFrom !== null && sameIdentity(getActiveIdentity(), { authUser: 0, pageId: null })) {
+        applyIdentity(retriedFrom.authUser, retriedFrom.pageId)
+      }
       console.warn(
         `[accounts] ${reason}: discovery failed, keeping index ${getActiveAuthUser()}: ${err.message}`
       )
@@ -419,14 +483,14 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
         selectedName: sel?.name || null,
         error: err.message
       })
-      return getActiveAuthUser() !== startIndex
+      return !sameIdentity(getActiveIdentity(), start)
     }
 
     partialListFresh = false
     let selected = sel
     if (d.autoSelect) {
       const a = d.autoSelect
-      selected = { channelId: a.channelId, name: a.name, handle: a.handle, lastIndex: a.index }
+      selected = { channelId: a.channelId, name: a.name, handle: a.handle, lastIndex: a.index, pageId: a.pageId }
       if (!autoSelectAllowed()) {
         console.log('[accounts] browser profile not chosen yet: the only account is used but not saved')
       } else {
@@ -436,14 +500,20 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
           console.warn('[accounts] could not save the account:', err)
         }
       }
-    } else if (d.status === 'ok' && sel && d.activeIndex !== null && sel.lastIndex !== d.activeIndex) {
-      // Keep the launch hint (and the display name) current.
+    } else if (
+      d.status === 'ok' &&
+      sel &&
+      d.activeIndex !== null &&
+      (sel.lastIndex !== d.activeIndex || (sel.pageId ?? null) !== d.activePageId)
+    ) {
+      // Keep the launch hints (and the display name) current.
       const hit = accounts.find((a) => a.channelId === sel.channelId)
       selected = {
         channelId: sel.channelId,
         name: hit?.name || sel.name,
         handle: hit?.handle ?? sel.handle,
-        lastIndex: d.activeIndex
+        lastIndex: d.activeIndex,
+        pageId: d.activePageId
       }
       try {
         await setSelectedAccount(selected)
@@ -453,7 +523,7 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
     }
     if (superseded()) return false
 
-    if (d.activeIndex !== null) applyIndex(d.activeIndex)
+    if (d.activeIndex !== null) applyIdentity(d.activeIndex, d.activePageId)
     console.log(
       `[accounts] ${reason}: ${accounts.length} account(s), status=${d.status}, index=${getActiveAuthUser()}, selected=${idTail(selected?.channelId ?? '')}`
     )
@@ -464,10 +534,10 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
       selectedName: selected?.name || null,
       error: null
     })
-    const endIndex = getActiveAuthUser()
-    if (endIndex !== startIndex) return true
-    // Same index, someone else behind it: the views must reload as well.
-    return startWho !== null && accountAt(accounts, endIndex) !== startWho
+    const end = getActiveIdentity()
+    if (!sameIdentity(end, start)) return true
+    // Same identity, someone else behind it: the views must reload as well.
+    return startWho !== null && accountAt(accounts, end) !== startWho
   })
 }
 
@@ -493,7 +563,7 @@ export async function clearAccountsForProfileSwitch(opts: { keepSelection?: bool
       }
     }
     partialListFresh = false
-    applyIndex(0)
+    applyIdentity(0, null)
     setState(
       opts.keepSelection
         ? { status: 'loading', accounts: [], error: null }
@@ -559,13 +629,14 @@ export async function selectAccount(
         error: new CodedError('account-gone', 'account not found in the browser').message
       }
     }
-    const before = getActiveAuthUser()
+    const before = getActiveIdentity()
     try {
       await setSelectedAccount({
         channelId: t.channelId,
         name: t.name,
         handle: t.handle,
-        lastIndex: t.index
+        lastIndex: t.index,
+        pageId: t.pageId ?? null
       })
     } catch (err) {
       return { ok: false, changed: changedByRefresh, error: toCoded(err, 'unknown').message }
@@ -575,14 +646,15 @@ export async function selectAccount(
       // which runs after this; nothing to undo here.
       return disconnected()
     }
-    applyIndex(t.index)
-    console.log(`[accounts] selected ${idTail(t.channelId)} at index ${t.index}`)
+    applyIdentity(t.index, t.pageId ?? null)
+    console.log(`[accounts] selected ${idTail(t.channelId)} at index ${t.index}${t.pageId ? ' (brand channel)' : ''}`)
     setState({
       status: 'ok',
       selectedChannelId: t.channelId,
       selectedName: t.name,
       error: null
     })
-    return { ok: true, changed: getActiveAuthUser() !== before || changedByRefresh }
+    // Another brand channel on the same index is a switch too.
+    return { ok: true, changed: !sameIdentity(getActiveIdentity(), before) || changedByRefresh }
   })
 }

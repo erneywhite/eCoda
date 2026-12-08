@@ -27,7 +27,7 @@ import { app } from 'electron'
 import { join } from 'node:path'
 import { readFile, rename, writeFile, unlink } from 'node:fs/promises'
 import { getBrowser, getReportHistory } from './auth'
-import { getActiveAuthUser } from './auth-user'
+import { getActiveIdentity, sameIdentity } from './auth-user'
 import { CodedError, codeFromUnknown } from './errors'
 import { expiredReason, isSessionRefreshed } from './session-refresh'
 import { innertubeFetch, isPinnedBroken, pinProxyWindow, sendPlaybackPing, type ProxyPin } from './token-harvest'
@@ -218,8 +218,8 @@ async function sendPair(videoId: string, pin: ProxyPin, brokenPinIsAuth: boolean
     throw new CodedError(code, `no playback tracking (status ${tracking.status || 'none'})`)
   }
   // A session refresh during /player may have moved requests to another
-  // account; the pinned page still belongs to the old one.
-  if (getActiveAuthUser() !== pin.authUser) throw new AccountChangedError('account changed during the report')
+  // account or brand channel; the pinned page still belongs to the old one.
+  if (!sameIdentity(getActiveIdentity(), pin)) throw new AccountChangedError('account changed during the report')
   return await sendPlaybackPing(tracking.baseUrl, makeCpn(), pin)
 }
 
