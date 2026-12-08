@@ -349,7 +349,7 @@ const RU: Strings = {
   'account.premium': 'Premium',
   'account.noPremium': 'Без Premium',
   'account.missing':
-    'Аккаунт {name} не найден в браузере. Войди в него в {browser} или выбери другой. Если это канал бренда, переключись на него на YouTube в том же аккаунте Google.',
+    'Аккаунт или канал {name} не найден в браузере. Войди в его аккаунт Google в {browser} или выбери другой.',
   'account.needsChoice': 'В браузере несколько аккаунтов. Выбери, с какого слушать музыку в eCoda.',
   'account.audioFallback':
     'Звук идёт через основной аккаунт браузера: переключить на выбранный не получилось. Плейлисты и лайки берутся из выбранного.',
@@ -357,11 +357,13 @@ const RU: Strings = {
   'account.selectFailed': 'Не получилось переключить аккаунт',
   'account.selectRetry': 'попробуй ещё раз или нажми «Обновить список» в настройках.',
   'account.noChannel': 'Нет канала YouTube, выбрать нельзя',
+  'account.channel': 'канал',
+  'account.channelOf': 'Канал аккаунта Google {name}',
   'account.chooser.title': 'Какой аккаунт использовать?',
   'account.chooser.body':
     'В {browser} открыто несколько аккаунтов Google. Музыка, плейлисты и лайки будут из того, который выберешь. Поменять можно потом в настройках, в разделе «Аккаунт».',
   'account.chooser.missingBody':
-    'Аккаунт {name} не найден в {browser}, пока работает основной аккаунт браузера. Выбери другой или войди в {name} в браузере. Если это канал бренда, переключись на него на YouTube в том же аккаунте Google.',
+    'Аккаунт или канал {name} не найден в {browser}, пока работает основной аккаунт браузера. Выбери другой или войди в нужный аккаунт Google в браузере.',
   'account.chooser.later': 'Позже',
   'settings.profile.title': 'Профиль {browser}',
   'settings.account.youtube': 'Аккаунт YouTube',
@@ -890,7 +892,7 @@ const EN: Strings = {
   'account.premium': 'Premium',
   'account.noPremium': 'No Premium',
   'account.missing':
-    'Account {name} was not found in the browser. Sign in to it in {browser} or pick another one. If it is a brand channel, switch to it on YouTube in the same Google account.',
+    'Account or channel {name} was not found in the browser. Sign in to its Google account in {browser} or pick another one.',
   'account.needsChoice': 'The browser has several accounts. Pick the one eCoda should use.',
   'account.audioFallback':
     "Audio comes through the browser's main account: switching it to the selected one failed. Playlists and likes come from the selected account.",
@@ -898,11 +900,13 @@ const EN: Strings = {
   'account.selectFailed': "Couldn't switch the account",
   'account.selectRetry': 'try again or press "Refresh list" in Settings.',
   'account.noChannel': "No YouTube channel, can't be picked",
+  'account.channel': 'channel',
+  'account.channelOf': 'Channel of the Google account {name}',
   'account.chooser.title': 'Which account should eCoda use?',
   'account.chooser.body':
     '{browser} is signed in to several Google accounts. Music, playlists and likes will come from the one you pick. You can change it later in Settings → Account.',
   'account.chooser.missingBody':
-    "Account {name} was not found in {browser}, so the browser's main account is used for now. Pick another one or sign in to {name} in the browser. If it is a brand channel, switch to it on YouTube in the same Google account.",
+    "Account or channel {name} was not found in {browser}, so the browser's main account is used for now. Pick another one or sign in to its Google account in the browser.",
   'account.chooser.later': 'Later',
   'settings.profile.title': '{browser} profile',
   'settings.account.youtube': 'YouTube account',

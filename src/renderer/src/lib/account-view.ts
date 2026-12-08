@@ -13,6 +13,12 @@ export interface AccountInfo {
   premium: boolean | null
   // false: signed in, but no channel and no email to key it by.
   selectable?: boolean
+  // Brand channel → its pageId (digits); the Google account itself → null.
+  // Optional here so an older preload shape still type-checks; undefined
+  // reads as null.
+  pageId?: string | null
+  // Brand → the parent Google account's channelId key; Google account → null.
+  parentKey?: string | null
 }
 
 export type AccountStatus =
@@ -30,6 +36,8 @@ export interface AccountState {
   selectedChannelId: string | null
   selectedName: string | null
   activeIndex: number
+  // pageId of the identity requests go through (a brand channel), or null.
+  activePageId?: string | null
   audioFollowsAccount: boolean | null
   error: string | null
 }
@@ -51,6 +59,12 @@ export interface AccountViewModel {
   current: AccountInfo | null
   // Switcher rows, only when there is something to switch between.
   list: AccountInfo[]
+  // All known accounts grouped as Google account → its brand channels.
+  // Settings (when `list` is not empty) and the chooser both render this.
+  groups: AccountGroup[]
+  // The Google account `current` belongs to when `current` is a brand
+  // channel; null otherwise (or when the parent is not in the list).
+  currentParent: AccountInfo | null
   // Row marked aria-pressed: the saved choice, when it is in the list.
   selectedId: string | null
   // Warnings / prompts under the card, in display order.
@@ -62,13 +76,75 @@ export interface AccountViewModel {
   failed: boolean
 }
 
+export interface AccountGroup {
+  google: AccountInfo
+  channels: AccountInfo[]
+}
+
+function pageIdOf(a: AccountInfo): string | null {
+  return a.pageId ?? null
+}
+
+// A brand channel of some Google account (not the account's own identity).
+export function isBrand(a: AccountInfo): boolean {
+  return pageIdOf(a) !== null
+}
+
+// The Google account a brand channel belongs to: by parentKey first, then
+// by the shared X-Goog-AuthUser index (brands carry their parent's index).
+export function parentOf(list: AccountInfo[], a: AccountInfo): AccountInfo | null {
+  if (!isBrand(a)) return null
+  if (a.parentKey) {
+    const byKey = list.find((g) => !isBrand(g) && g.channelId === a.parentKey)
+    if (byKey) return byKey
+  }
+  return list.find((g) => !isBrand(g) && g.index === a.index) ?? null
+}
+
+// Google accounts in list order, each followed by its brand channels.
+// A brand whose parent is not in the list is shown as its own top-level
+// row (no channels under it).
+export function groupAccounts(list: AccountInfo[]): AccountGroup[] {
+  const groups: AccountGroup[] = []
+  const byGoogle = new Map<AccountInfo, AccountGroup>()
+  for (const a of list) {
+    if (isBrand(a)) continue
+    const g: AccountGroup = { google: a, channels: [] }
+    byGoogle.set(a, g)
+    groups.push(g)
+  }
+  for (const a of list) {
+    if (!isBrand(a)) continue
+    const parent = parentOf(list, a)
+    const g = parent ? byGoogle.get(parent) : undefined
+    if (g) {
+      g.channels.push(a)
+    } else {
+      // Orphan: keep its place relative to the list order.
+      const at = list.indexOf(a)
+      const pos = groups.findIndex((x) => list.indexOf(x.google) > at)
+      const orphan: AccountGroup = { google: a, channels: [] }
+      if (pos < 0) groups.push(orphan)
+      else groups.splice(pos, 0, orphan)
+    }
+  }
+  return groups
+}
+
 function byChannel(list: AccountInfo[], id: string | null): AccountInfo | null {
   if (!id) return null
   return list.find((a) => a.channelId === id) ?? null
 }
 
-function byIndex(list: AccountInfo[], index: number): AccountInfo | null {
-  return list.find((a) => a.index === index) ?? null
+// The identity requests go through: (index, pageId). Falls back to the
+// Google account at that index, then to anything at that index.
+function byIdentity(list: AccountInfo[], index: number, pageId: string | null): AccountInfo | null {
+  return (
+    list.find((a) => a.index === index && pageIdOf(a) === pageId) ??
+    list.find((a) => a.index === index && !isBrand(a)) ??
+    list.find((a) => a.index === index) ??
+    null
+  )
 }
 
 export function accountView(s: AccountState | null, browser: string): AccountViewModel {
@@ -76,6 +152,8 @@ export function accountView(s: AccountState | null, browser: string): AccountVie
     card: 'loading',
     current: null,
     list: [],
+    groups: [],
+    currentParent: null,
     selectedId: null,
     notes: [],
     // No state yet (the first getState failed or is still pending): the
@@ -108,13 +186,20 @@ export function accountView(s: AccountState | null, browser: string): AccountVie
   const selected = byChannel(accounts, s.selectedChannelId)
   vm.selectedId = selected ? selected.channelId : null
   vm.current =
-    (s.status === 'ok' ? selected : null) ?? byIndex(accounts, s.activeIndex) ?? selected ?? accounts[0]
+    (s.status === 'ok' ? selected : null) ??
+    byIdentity(accounts, s.activeIndex, s.activePageId ?? null) ??
+    selected ??
+    accounts[0]
+  vm.currentParent = parentOf(accounts, vm.current)
+  vm.groups = groupAccounts(accounts)
   if (accounts.length > 1) vm.list = accounts
   if (s.status === 'missing') {
     vm.notes.push({ key: 'account.missing', vars: { name: s.selectedName ?? '?', browser } })
   } else if (s.status === 'needs-choice') {
     vm.notes.push({ key: 'account.needsChoice' })
   }
+  // Keyed on the Google account index only: a brand channel streams through
+  // its parent account by design, which is not a fallback.
   if (s.audioFollowsAccount === false && s.activeIndex > 0) {
     vm.notes.push({ key: 'account.audioFallback' })
   }
