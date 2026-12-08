@@ -98,7 +98,7 @@ The look follows whatever is playing: the track's cover, blurred, is the backgro
 - Windows 10/11 x64, or macOS 13 Ventura or newer on Apple Silicon.
 - A browser signed into YouTube. Almost all work: Firefox, Chrome, Edge, Brave, Opera, Vivaldi, Chromium, Whale, Safari (macOS only) and Firefox forks (Waterfox, LibreWolf, Floorp, Zen).
   > The browser doesn't need to stay open: eCoda reads the cookies when you connect and refreshes them itself when the session gets stale.
-- YouTube Premium is recommended. With it, tracks come as 256 kbps Opus with no ad breaks. Without it eCoda still works, but with ads and at most 128 kbps.
+- YouTube Premium. YouTube gives audio to third-party apps only on Premium accounts: without it, tracks in eCoda usually won't play or download, though your library, playlists and likes still work. With Premium, tracks come as 256 kbps Opus with no ad breaks. More in the FAQ: [I don't have YouTube Premium](#no-premium).
 
 No signup, no telemetry; everything stays on your disk.
 
@@ -156,6 +156,15 @@ yt-dlp, which eCoda uses to get music from YouTube, updates on its own. When You
 <summary><b>My browser has several accounts or profiles</b></summary>
 
 eCoda shows the list and asks which one to use. The choice is remembered, so the account doesn't change between launches. Change it in Settings → Account: the browser profile, the YouTube account and whether it has Premium.
+
+</details>
+
+<details id="no-premium">
+<summary><b>I don't have YouTube Premium</b></summary>
+
+For accounts without Premium, YouTube asks third-party apps for an extra proof-of-origin token (PO token) before it hands out audio. eCoda doesn't generate these tokens, so without Premium tracks usually won't play or download, and eCoda tells you that in the error message. For normal use of eCoda you need Premium.
+
+For reference: eCoda gets music through [yt-dlp](https://github.com/yt-dlp/yt-dlp), and yt-dlp picks up its own plugins from the standard plugin folder, eCoda's copy included. eCoda doesn't ship, install or support such plugins; what they are and how they work is described in the [yt-dlp documentation](https://github.com/yt-dlp/yt-dlp#plugins).
 
 </details>
 

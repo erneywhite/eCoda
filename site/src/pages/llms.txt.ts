@@ -22,7 +22,7 @@ eCoda is a free, open-source (AGPL-3.0) desktop client for YouTube Music, an alt
 - macOS 13 Ventura or newer on Apple Silicon (M1–M4): eCoda-<version>-arm64.dmg, about 190 MB.
 - No Linux build yet; no mobile version planned.
 - Needs a browser signed into YouTube (Firefox, Chrome, Edge, Brave, Opera, Vivaldi, Chromium, Whale, Safari on macOS, Firefox forks). eCoda reads the session cookies; no passwords, no signup, no telemetry.
-- YouTube Premium recommended: 256 kbps Opus without ads. Without Premium it works with ads and up to 128 kbps.
+- YouTube Premium needed for playback: YouTube gives audio to third-party apps only on Premium accounts (256 kbps Opus, no ads). Without Premium, tracks usually don't play or download; library, playlists and likes still work.
 
 ## Features
 
