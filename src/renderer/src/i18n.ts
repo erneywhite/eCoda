@@ -338,6 +338,8 @@ const RU: Strings = {
     'eCoda берёт твою сессию YouTube из этого браузера. Если войдёшь там в другой аккаунт, нажми «Обновить список».',
   'settings.account.disconnect': 'Отключить',
   'settings.account.via': 'Вход через {browser}',
+  'settings.account.noPremiumHint':
+    'Без YouTube Premium YouTube не отдаёт звук сторонним приложениям, поэтому треки в eCoda могут не играть и не скачиваться. Библиотека, плейлисты и лайки работают.',
   'settings.account.refresh': 'Обновить список',
   'settings.account.refreshing': 'Ищу аккаунты…',
   'settings.account.retry': 'Повторить',
@@ -547,6 +549,8 @@ const RU: Strings = {
     'YouTube не принял вход. Открой YouTube в браузере, убедись, что ты залогинен, и перезапусти eCoda.',
   'err.reason.notConnected': 'eCoda не видит вход в YouTube. Переподключи браузер в настройках.',
   'err.reason.noAudio': 'YouTube не отдал звук. Обычно помогает перезапуск eCoda.',
+  'err.reason.noPremium':
+    'У этого аккаунта нет YouTube Premium, а без него YouTube не отдаёт звук сторонним приложениям.',
   'err.reason.unavailable':
     'YouTube пишет, что это недоступно: удалено, скрыто или закрыто в твоей стране.',
   'err.reason.rateLimited': 'YouTube временно ограничил запросы. Подожди пару минут.',
@@ -875,6 +879,8 @@ const EN: Strings = {
     'eCoda reads your YouTube session from this browser. If you sign in to another account there, press "Refresh list".',
   'settings.account.disconnect': 'Disconnect',
   'settings.account.via': 'Signed in through {browser}',
+  'settings.account.noPremiumHint':
+    "Without YouTube Premium, YouTube doesn't give audio to third-party apps, so tracks in eCoda may not play or download. Your library, playlists and likes still work.",
   'settings.account.refresh': 'Refresh list',
   'settings.account.refreshing': 'Looking for accounts…',
   'settings.account.retry': 'Retry',
@@ -1083,6 +1089,8 @@ const EN: Strings = {
     "YouTube didn't accept your sign-in. Open YouTube in your browser, make sure you're signed in, and restart eCoda.",
   'err.reason.notConnected': "eCoda can't see a YouTube sign-in. Reconnect your browser in Settings.",
   'err.reason.noAudio': "YouTube didn't return audio. Restarting eCoda usually helps.",
+  'err.reason.noPremium':
+    "This account has no YouTube Premium, and without it YouTube doesn't give audio to third-party apps.",
   'err.reason.unavailable':
     'YouTube says this is unavailable: removed, private or blocked in your country.',
   'err.reason.rateLimited': 'YouTube is limiting requests for now. Wait a couple of minutes.',

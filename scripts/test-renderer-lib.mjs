@@ -111,6 +111,19 @@ const kindOf = (msg, opts) => humanizeError(msg, 'playback', opts).kind
   assert.deepEqual(errorKeys(net), { lead: 'err.lead.playback', reason: 'err.reason.offline' })
 }
 
+// ---- no Premium: format failure on a known non-Premium account ----
+{
+  const fmt = 'ECODA_ERR:resolve: ERROR: [youtube] x: Requested format is not available'
+  assert.equal(classifyError(fmt, { premium: false }), 'noPremium')
+  assert.equal(classifyError(fmt, { premium: true }), 'noAudio')
+  assert.equal(classifyError(fmt, { premium: null }), 'noAudio')
+  assert.equal(classifyError(fmt), 'noAudio')
+  // Other failures keep their own kind even without Premium.
+  assert.equal(classifyError('ECODA_ERR:network: down', { premium: false }), 'offline')
+  assert.equal(classifyError(fmt, { premium: false, online: false }), 'offline')
+  assert.ok(ERROR_KINDS.includes('noPremium'))
+}
+
 // ---- hotkeys ----
 {
   const info = (o) => ({ tag: 'DIV', type: '', editable: false, role: '', focusFromPointer: true, ...o })

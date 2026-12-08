@@ -24,6 +24,7 @@ export type ErrorKind =
   | 'timeout'
   | 'accountGone'
   | 'accountPartial'
+  | 'noPremium'
   | 'unknown'
 
 export interface HumanError {
@@ -56,6 +57,7 @@ export const ERROR_KINDS: readonly ErrorKind[] = [
   'timeout',
   'accountGone',
   'accountPartial',
+  'noPremium',
   'unknown'
 ]
 
@@ -136,7 +138,24 @@ export function rawErrorText(e: unknown): string {
     .trim()
 }
 
-export function classifyError(raw: string, opts?: { online?: boolean }): ErrorKind {
+// Without Premium YouTube asks third-party clients for a PO token before it
+// hands out audio, and yt-dlp then finds no usable format. With a known
+// non-Premium account that failure gets its own plain explanation.
+const NO_PREMIUM_HINT = /Requested format is not available|PO Token/i
+
+export interface ClassifyOptions {
+  online?: boolean
+  // The active account's Premium status; null/undefined = unknown.
+  premium?: boolean | null
+}
+
+export function classifyError(raw: string, opts?: ClassifyOptions): ErrorKind {
+  const kind = classifyBase(raw, opts)
+  if (kind === 'noAudio' && opts?.premium === false && NO_PREMIUM_HINT.test(raw)) return 'noPremium'
+  return kind
+}
+
+function classifyBase(raw: string, opts?: ClassifyOptions): ErrorKind {
   if (opts?.online === false) return 'offline'
   for (const [kind, re] of OVERRIDES) if (re.test(raw)) return kind
   const code = ECODA_CODE.exec(raw)
@@ -151,7 +170,7 @@ const DETAIL_MAX = 120
 export function humanizeError(
   e: unknown,
   context: ErrorContext,
-  opts?: { online?: boolean }
+  opts?: ClassifyOptions
 ): HumanError {
   // Classify on the full message: the ECODA_ERR tag is stripped from `raw`.
   const kind = classifyError(messageOf(e), opts)

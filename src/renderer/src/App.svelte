@@ -4330,7 +4330,10 @@
   // language switch re-translates whatever is on screen. Raw text goes to
   // the log only.
   function presentError(e: unknown, ctx: ErrorContext): HumanError {
-    const h = humanizeError(e, ctx, { online: navigator.onLine })
+    const h = humanizeError(e, ctx, {
+      online: navigator.onLine,
+      premium: acctView.current?.premium ?? null
+    })
     console.warn(`[error:${ctx}:${h.kind}]`, h.raw)
     return h
   }
@@ -8902,6 +8905,9 @@
                         <p class="settings-hint">
                           {t('settings.account.via', { browser: browserName(connectedBrowser) })}
                         </p>
+                        {#if cur.premium === false}
+                          <p class="settings-hint acct-no-premium">{t('settings.account.noPremiumHint')}</p>
+                        {/if}
                       </div>
                     {:else}
                       <div class="set-row-text">
@@ -14530,6 +14536,9 @@
     font-weight: 600;
     line-height: 1.4;
     white-space: nowrap;
+  }
+  .acct-no-premium {
+    color: var(--ink-1);
   }
   .acct-chip.premium {
     border-color: transparent;
