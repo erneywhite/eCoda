@@ -162,13 +162,15 @@ export function getAccountState(): AccountState {
 // brand pageId), so plays never cross channels. null while
 // that is not known: discovery still running, or failed with a list that
 // may be stale, or nobody listed at that index. `known`: signed-in
-// accounts with a key in that list.
+// Google accounts with a key in that list (brands not counted).
+// `activeIsBrand`: requests currently act for a brand channel.
 // `needsDiscovery`: active is unknown and nothing will fix that by itself
 // (the last discovery failed with a stale list, or none ever ran), so a
 // caller that needs the account (history flush) may start one.
 export function activeAccountIdentity(): {
   active: string | null
   known: number
+  activeIsBrand: boolean
   selected: string | null
   needsDiscovery: boolean
 } {
@@ -177,7 +179,9 @@ export function activeAccountIdentity(): {
   const stale = (state.status === 'error' && !partialListFresh) || state.status === 'loading'
   return {
     active: fresh ? accountAt(state.accounts, getActiveIdentity()) : null,
-    known: fresh ? state.accounts.filter((a) => !!a.channelId).length : 0,
+    // Google accounts only: brand channels are not separate sign-ins.
+    known: fresh ? state.accounts.filter((a) => !!a.channelId && !a.pageId).length : 0,
+    activeIsBrand: getActiveIdentity().pageId != null,
     selected: state.selectedChannelId,
     needsDiscovery: stale && resolvesRunning === 0
   }
@@ -457,14 +461,17 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
       selectedChannelId: sel?.channelId ?? null,
       failed: failure !== null,
       complete: found.complete,
-      brandsComplete: found.brandsComplete
+      brandsComplete: found.brandsComplete,
+      selectedIsBrand: !!sel && (!!sel.pageId || sel.channelId.startsWith('pg:'))
     })
 
     if (d.status === 'error') {
       const err =
         failure !== null
           ? toCoded(failure, codeFromUnknown(failure))
-          : new CodedError('account-partial', 'account list incomplete: YouTube rejected a later index')
+          : found.complete
+            ? new CodedError('account-partial', 'account list incomplete: brand channels could not be read')
+            : new CodedError('account-partial', 'account list incomplete: YouTube rejected a later index')
       // The retry moved to index 0 and failed as well: go back to the index
       // the saved choice pointed at, unless a commit moved it meanwhile.
       if (retriedFrom !== null && sameIdentity(getActiveIdentity(), { authUser: 0, pageId: null })) {
@@ -504,7 +511,10 @@ async function resolveConnected(reason: AccountReason, isCurrent: () => boolean)
       d.status === 'ok' &&
       sel &&
       d.activeIndex !== null &&
-      (sel.lastIndex !== d.activeIndex || (sel.pageId ?? null) !== d.activePageId)
+      (sel.lastIndex !== d.activeIndex || (sel.pageId ?? null) !== d.activePageId) &&
+      // A brand selection never loses its pageId hint to a match on a
+      // Google-account entry (decideStatus refuses that match anyway).
+      !(sel.pageId && d.activePageId === null)
     ) {
       // Keep the launch hints (and the display name) current.
       const hit = accounts.find((a) => a.channelId === sel.channelId)

@@ -460,7 +460,33 @@ assert.equal(idTail('pg:123456'), '(page key)', 'pageIds never reach the log')
   })
   // ...unless some brand list could not be read: then it may still exist.
   assert.deepEqual(
-    decideStatus({ ...C, brandsComplete: false, accounts: [google, other], selectedChannelId: CH_BRAND }),
+    decideStatus({
+      ...C,
+      brandsComplete: false,
+      selectedIsBrand: true,
+      accounts: [google, other],
+      selectedChannelId: CH_BRAND
+    }),
+    { status: 'error', activeIndex: null, activePageId: null, autoSelect: null, incomplete: true }
+  )
+  // A selected Google account that is gone on a complete walk is 'missing'
+  // even when some brand list could not be read.
+  assert.deepEqual(
+    decideStatus({ ...C, brandsComplete: false, selectedIsBrand: false, accounts: [other], selectedChannelId: CH_A }),
+    { status: 'missing', activeIndex: 0, activePageId: null, autoSelect: null }
+  )
+  // accounts_list failed and account_menu showed the active brand: the
+  // Google-account entry carries the brand's channel id. A brand selection
+  // does not take it: the current identity is kept.
+  const menuAsBrand = acc(0, CH_BRAND)
+  assert.deepEqual(
+    decideStatus({
+      ...C,
+      brandsComplete: false,
+      selectedIsBrand: true,
+      accounts: [menuAsBrand],
+      selectedChannelId: CH_BRAND
+    }),
     { status: 'error', activeIndex: null, activePageId: null, autoSelect: null, incomplete: true }
   )
   // A selected Google account is found whatever the brand lists say.

@@ -284,9 +284,12 @@ function isAccountTag(v: unknown): v is string {
 // Who a flush would send to right now. `active`: key of the account at the
 // active index per the last account discovery, null while unknown
 // (discovery running or failed). `known`: signed-in accounts in that list.
+// `activeIsBrand`: the active identity is a brand channel, not the Google
+// account itself.
 export interface ActiveAccount {
   active: string | null
   known: number
+  activeIsBrand?: boolean
 }
 
 // Whether a queued play may go out to the active account. A play belongs
@@ -294,11 +297,12 @@ export interface ActiveAccount {
 // (the browser may now be signed in to someone else at the same index).
 // 'hold': who would receive it is not known yet, so the flush waits.
 // Plays queued before entries carried an account go out only when the
-// browser has exactly one account, the only case where it can't be someone
-// else's.
+// browser has exactly one Google account, the only case where it can't be
+// someone else's, and only to that account's own identity: they were counted
+// before brand channels could be selected.
 export function accountVerdict(entryAccount: string | undefined, a: ActiveAccount): 'send' | 'drop' | 'hold' {
   if (a.active === null) return 'hold'
-  if (entryAccount === undefined) return a.known === 1 ? 'send' : 'drop'
+  if (entryAccount === undefined) return a.known === 1 && !a.activeIsBrand ? 'send' : 'drop'
   return entryAccount === a.active ? 'send' : 'drop'
 }
 

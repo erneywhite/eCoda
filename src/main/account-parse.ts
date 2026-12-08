@@ -358,6 +358,11 @@ export interface StatusDecision {
 // later index, so accounts past it are unknown. `brandsComplete` (default
 // true) is false when some index's brand channels could not be read
 // (accounts_list failed): a selected brand not found is then not 'missing'.
+// `selectedIsBrand`: the saved selection is a brand channel (it carries a
+// pageId or a 'pg:' key). Only then do missing brand lists matter, and only
+// a brand entry (with a pageId) can stand for it: a Google-account entry
+// carrying the same channel id (account_menu showed the active brand while
+// accounts_list failed) is not the brand.
 export function decideStatus(o: {
   connected: boolean
   accounts: readonly AccountInfo[]
@@ -365,6 +370,7 @@ export function decideStatus(o: {
   failed: boolean
   complete: boolean
   brandsComplete?: boolean
+  selectedIsBrand?: boolean
 }): StatusDecision {
   const keep = (status: AccountStatus, incomplete?: boolean): StatusDecision =>
     incomplete
@@ -386,11 +392,14 @@ export function decideStatus(o: {
   }
   if (o.selectedChannelId) {
     const hit = pickIndex(o.accounts, o.selectedChannelId)
-    if (hit !== null) return at('ok', hit.index, hit.pageId)
+    if (hit !== null) {
+      if (o.selectedIsBrand && hit.pageId === null) return keep('error', true)
+      return at('ok', hit.index, hit.pageId)
+    }
     // The selected account may sit past the rejected index (or be a brand
     // of an index whose list failed): only a complete walk can say it is
     // gone. Until then keep the current identity.
-    if (!o.complete || o.brandsComplete === false) return keep('error', true)
+    if (!o.complete || (o.brandsComplete === false && o.selectedIsBrand === true)) return keep('error', true)
     // Never silent: keep working on the browser's default account and let
     // the renderer warn and offer the chooser.
     return at('missing', 0)
