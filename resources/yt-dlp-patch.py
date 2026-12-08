@@ -8,16 +8,28 @@
 # ytcfg of the webpage it downloaded, which without `authuser` belongs to
 # whichever account (or brand channel) the browser used last, not to index 0.
 #
-# apply(get_index) installs two hooks on YoutubeBaseInfoExtractor:
+# apply(get_index) installs three hooks on YoutubeBaseInfoExtractor:
 #   * _extract_session_index returns get_index(), so every InnerTube request
 #     carries X-Goog-AuthUser: N;
 #   * _download_webpage_with_retries adds authuser=N to the query of
 #     youtube.com / m.youtube.com / music.youtube.com page downloads, so the
-#     ytcfg (DATASYNC_ID, SESSION_INDEX) belongs to the same account.
+#     ytcfg (DATASYNC_ID, SESSION_INDEX) belongs to the same account;
+#   * _extract_delegated_session_id returns None, so no request carries
+#     X-Goog-PageId: audio always comes from the Google account itself,
+#     never from a brand channel the browser happens to have active.
 # Index 0 is applied too: without it the page's ytcfg (SESSION_INDEX, a
 # delegated DATASYNC_ID -> X-Goog-PageId) came from the browser's last-used
 # account, and audio was requested as an account without Premium. Only an
 # unusable index (-1) falls through to the original code.
+#
+# The index alone is not enough (verified live on a Mac, 2026-12-08): the
+# web_music client config comes from music.youtube.com, which ignores
+# ?authuser, so its DATASYNC_ID still carried the last-used account's brand
+# channel as the delegated session. yt-dlp then sent X-Goog-PageId for that
+# brand and YouTube answered as a non-Premium identity: the format was found,
+# but its URL lacked ctier and the full download got HTTP 403 ("media error
+# 4: Format error" in the player). With the delegated session dropped the
+# same cookies give the Premium URL (ctier, full HTTP 200).
 #
 # get_index is called on every request, so one long-lived YoutubeDL can
 # follow index changes (the daemon still keys its instances by index).
@@ -74,7 +86,12 @@ def apply(get_index) -> bool:
 
     orig_session = Base.__dict__.get("_extract_session_index")
     orig_download = Base.__dict__.get("_download_webpage_with_retries")
-    if not isinstance(orig_session, staticmethod) or not callable(orig_download):
+    orig_delegated = Base.__dict__.get("_extract_delegated_session_id")
+    if (
+        not isinstance(orig_session, staticmethod)
+        or not callable(orig_download)
+        or not callable(orig_delegated)
+    ):
         sys.stderr.write("[yt-dlp-patch] expected yt-dlp internals not found, not applied\n")
         return False
     orig_session_fn = orig_session.__func__
@@ -95,7 +112,13 @@ def apply(get_index) -> bool:
                 kwargs["query"] = {**query, "authuser": str(n)}
         return orig_download(self, *args, **kwargs)
 
+    def _extract_delegated_session_id(self, *args):
+        if _safe_index(get_index) >= 0:
+            return None
+        return orig_delegated(self, *args)
+
     Base._extract_session_index = staticmethod(_extract_session_index)
     Base._download_webpage_with_retries = _download_webpage_with_retries
+    Base._extract_delegated_session_id = _extract_delegated_session_id
     setattr(Base, _MARK, True)
     return True

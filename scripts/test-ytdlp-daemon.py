@@ -53,6 +53,7 @@ class YoutubeDL:
         js = ie._download_webpage_with_retries("https://www.youtube.com/iframe_api", "vid")
         title = json.dumps({
             "session": B._extract_session_index({"SESSION_INDEX": 0}),
+            "delegated": ie._extract_delegated_session_id({}),
             "page": page, "cfg": cfg, "js": js, "n": self.n,
         })
         return {"title": title, "ext": "webm", "url": "http://stream/x"}
@@ -69,6 +70,9 @@ class YoutubeBaseInfoExtractor:
 
     def _download_webpage_with_retries(self, *args, **kwargs):
         return kwargs.get("query")
+
+    def _extract_delegated_session_id(self, *args):
+        return "brand-page"
 """
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -170,6 +174,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # No authuser / 0: index 0 is applied too (the browser's last-used account
     t = info()
     assert t["session"] == 0 and t["page"] == {"bpctr": "1", "authuser": "0"} and t["cfg"] == {"authuser": "0"}, t
+    # The page's brand channel never reaches the request (no X-Goog-PageId).
+    assert t["delegated"] is None, t
     first = t["n"]
     t = info(authuser=0)
     assert t["session"] == 0 and t["cfg"] == {"authuser": "0"} and t["n"] == first, t

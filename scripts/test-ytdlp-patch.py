@@ -53,8 +53,9 @@ def run_all():
 
 
 # Index 0 is applied too: the page's ytcfg must not decide the account (it
-# belongs to whichever account the browser used last; here it says 3).
-FAKE_PAGE = 'ytcfg.set({"SESSION_INDEX": 3, "LOGGED_IN": true});'
+# belongs to whichever account the browser used last; here it says 3, with
+# that account's brand channel as the delegated session).
+FAKE_PAGE = 'ytcfg.set({"SESSION_INDEX": 3, "LOGGED_IN": true, "DATASYNC_ID": "999||888"});'
 state["index"] = 0
 c, session, headers = run_all()
 assert c[0][0] == f"https://music.youtube.com/watch?v={VID}", c
@@ -62,6 +63,8 @@ assert c[0][1].get("authuser") == "0", c
 assert c[1] == ("https://music.youtube.com", {"authuser": "0"}), c
 assert session == 0, session
 assert str(headers.get("X-Goog-AuthUser")) == "0", headers
+# No X-Goog-PageId: audio never comes from the page's brand channel.
+assert "X-Goog-PageId" not in headers, headers
 FAKE_PAGE = 'ytcfg.set({"SESSION_INDEX": 0, "LOGGED_IN": true});'
 
 # Index 2: watch page and client-config page carry authuser=2, session
@@ -85,11 +88,15 @@ assert calls == [
     ("https://example.com/page", None),
 ], calls
 
-# A broken index getter falls through to yt-dlp's own choice, never a crash.
+# A broken index getter falls through to yt-dlp's own choice, never a crash
+# (and the delegated session from the page is used again).
 state["index"] = "junk"
+FAKE_PAGE = 'ytcfg.set({"SESSION_INDEX": 0, "LOGGED_IN": true, "DATASYNC_ID": "999||888"});'
 c, session, headers = run_all()
 assert c[1] == ("https://music.youtube.com", None), c
 assert "authuser" not in (c[0][1] or {}), c
+assert headers.get("X-Goog-PageId") == "999", headers
+FAKE_PAGE = 'ytcfg.set({"SESSION_INDEX": 0, "LOGGED_IN": true});'
 
 # The per-call launcher applies the patch quietly and runs yt-dlp's CLI.
 import subprocess  # noqa: E402
