@@ -24,7 +24,7 @@ def _authuser() -> int:
         n = int(os.environ.get("ECODA_AUTHUSER", "0"))
     except ValueError:
         return 0
-    return n if 0 < n < 100 else 0
+    return n if 0 <= n < 100 else 0
 
 
 def _load_patch():
@@ -38,15 +38,16 @@ def _load_patch():
 
 
 def main() -> None:
+    # Index 0 is applied too: without it yt-dlp follows the account the
+    # browser used last (see yt-dlp-patch.py).
     index = _authuser()
-    if index > 0:
-        try:
-            ok = _load_patch().apply(lambda: index)
-        except Exception as err:  # noqa: BLE001
-            sys.stderr.write(f"[yt-dlp-patch] failed to load: {err}\n")
-            ok = False
-        if not ok:
-            sys.stderr.write("[yt-dlp-patch] not applied; using the browser's default account\n")
+    try:
+        ok = _load_patch().apply(lambda: index)
+    except Exception as err:  # noqa: BLE001
+        sys.stderr.write(f"[yt-dlp-patch] failed to load: {err}\n")
+        ok = False
+    if not ok:
+        sys.stderr.write("[yt-dlp-patch] not applied; using the browser's default account\n")
     import yt_dlp  # noqa: E402
 
     # yt-dlp reads its program name from argv[0] for messages only.
