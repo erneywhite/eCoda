@@ -37,7 +37,7 @@ The look follows whatever is playing: the track's cover, blurred, is the backgro
 - Edits playlists: add and remove tracks with a right-click, and the changes go straight to YT. Likes sync too.
 - Adds your plays to YouTube history, so YT Music recommendations take into account what you played in eCoda. Plays made offline wait for the network. You can turn this off in Settings.
 - When a list ends, keeps going with similar tracks, like a YT Music radio. They show up as their own group in the queue.
-- Lets you pick the browser profile and the YouTube account when there are several. You listen from the account that has Premium, and it doesn't flip between launches.
+- Lets you pick the browser profile and the YouTube account when there are several, brand channels inside one Google account included. You listen from the account that has Premium, and it doesn't flip between launches.
 
 **Sound and player**
 
@@ -155,7 +155,7 @@ yt-dlp, which eCoda uses to get music from YouTube, updates on its own. When You
 <details>
 <summary><b>My browser has several accounts or profiles</b></summary>
 
-eCoda shows the list and asks which one to use. The choice is remembered, so the account doesn't change between launches. Change it in Settings → Account: the browser profile, the YouTube account and whether it has Premium.
+eCoda shows the list and asks which one to use. The choice is remembered, so the account doesn't change between launches. Change it in Settings → Account: the browser profile, the YouTube account and whether it has Premium. Brand channels of a Google account are listed right under it: likes, playlists and history then go to the chosen channel, and Premium comes from the Google account.
 
 </details>
 
