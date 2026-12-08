@@ -16,8 +16,10 @@
 // identities on one index is a full account switch (caches, history queue,
 // views).
 //
-// Discovery: account/account_menu for index 0, 1, … until the first index
-// that is not signed in (cap MAX_ACCOUNTS); account/accounts_list for the
+// Discovery: account/account_menu for index 0, 1, … (cap MAX_ACCOUNTS); a
+// signed-out index is skipped and the walk ends after MAX_SIGNED_OUT_GAP of
+// them in a row (Google keeps the slot of an account signed out in the
+// middle, the accounts after it stay signed in); account/accounts_list for the
 // email and the brand channels of each signed-in index (a failure leaves
 // them out and marks the brand list incomplete). A signed-in
 // index without a channel is keyed by a hash of its email; with neither it
@@ -38,12 +40,14 @@ import {
   isAccountKey,
   parseAccountMenu,
   parseAccountsListIdentities,
+  parseHeaderlessMenu,
   type AccountInfo,
   type AccountsListIdentities,
   type AccountStatus
 } from './account-parse'
 import { CodedError, codeFromUnknown, isCoded, toCoded } from './errors'
 import { getAudioPatchStatus, onAudioPatchStatus } from './ytdlp'
+import { loggedInFlag } from './innertube-response'
 import { innertubeFetch, setActiveIdentity } from './token-harvest'
 import { resetInnertube } from './metadata'
 import { clearResolverCache } from './resolver'
@@ -66,6 +70,11 @@ export interface AccountState {
 export type AccountReason = 'startup' | 'connect' | 'session-refresh' | 'refresh' | 'disconnect' | 'profile'
 
 const MAX_ACCOUNTS = 10
+// Signed-out indices in a row that end the walk. Google leaves a hole where
+// an account was signed out: seen live on a Mac Firefox (2026-12-08) as
+// index 0 signed in, 1 signed out, 2 and 3 signed in. Stopping at the first
+// hole hid both later accounts and their brand channels.
+const MAX_SIGNED_OUT_GAP = 3
 
 let state: AccountState = {
   status: 'loading',
@@ -255,6 +264,7 @@ async function discover(): Promise<Discovery> {
   // missing because of a passing network error.
   let complete = true
   let brandsComplete = true
+  let signedOutRun = 0
   for (let i = 0; i < MAX_ACCOUNTS; i++) {
     let json: unknown
     try {
@@ -270,8 +280,15 @@ async function discover(): Promise<Discovery> {
       }
       throw err
     }
-    const menu = parseAccountMenu(json, i)
-    if (!menu) return { accounts: found, complete, brandsComplete }
+    // No header: signed out, unless the response itself says signed in
+    // (a headerless menu seen live, see parseHeaderlessMenu).
+    const menu =
+      parseAccountMenu(json, i) ?? (loggedInFlag(json) === '1' ? parseHeaderlessMenu(json, i) : null)
+    if (!menu) {
+      if (++signedOutRun >= MAX_SIGNED_OUT_GAP) break
+      continue
+    }
+    signedOutRun = 0
     const ids = await fetchIdentities(i)
     if (!ids) brandsComplete = false
     const email = ids?.email ?? null
@@ -286,6 +303,16 @@ async function discover(): Promise<Discovery> {
         name: ids.own.name || menu.name,
         handle: ids.own.handle,
         photo: ids.own.photo
+      }
+    } else if (ids?.own && !menu.channelId) {
+      // The menu links no channel (no "Your channel" item, or no header at
+      // all): the account's own identity from accounts_list fills the gaps.
+      parsed = {
+        ...menu,
+        channelId: ids.own.channelId,
+        name: menu.name || ids.own.name,
+        handle: menu.handle ?? ids.own.handle,
+        photo: menu.photo ?? ids.own.photo
       }
     }
     if (!parsed.channelId && !ids) complete = false

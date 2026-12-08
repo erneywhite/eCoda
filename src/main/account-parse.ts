@@ -224,6 +224,25 @@ export function parseAccountMenu(json: unknown, index: number): ParsedAccount | 
   }
 }
 
+// account/account_menu for an index that IS signed in (responseContext
+// logged_in=1) but whose menu has no active-account header. Seen live on a
+// Mac Firefox (2026-12-08) for a Google account at index 2; the same index
+// answered with a header a few minutes later. Name, handle and photo come
+// from accounts_list (see discover in accounts.ts); premium and, when the
+// menu links one, the channel come from the menu items.
+export function parseHeaderlessMenu(json: unknown, index: number): ParsedAccount {
+  const popup = dig(json, 'actions', 0, 'openPopupAction', 'popup', 'multiPageMenuRenderer')
+  const items = menuItems(popup)
+  return {
+    index,
+    channelId: channelIdFromItems(items),
+    name: '',
+    handle: null,
+    photo: null,
+    premium: isPremiumFromMenu(items)
+  }
+}
+
 // account/accounts_list: the Google account's email from the section header.
 export function parseAccountsListEmail(json: unknown): string | null {
   const header = dig(

@@ -51,6 +51,22 @@ function menu(entry) {
       ]
     }
   }
+  // Signed in, but the menu has no account header and no channel link
+  // (seen live); only responseContext says signed in.
+  if (typeof entry === 'object' && entry.headerless) {
+    return {
+      responseContext: {
+        serviceTrackingParams: [{ service: 'GFEEDBACK', params: [{ key: 'logged_in', value: '1' }] }]
+      },
+      actions: [
+        {
+          openPopupAction: {
+            popup: { multiPageMenuRenderer: { sections: [{ multiPageMenuSectionRenderer: { items: [] } }] } }
+          }
+        }
+      ]
+    }
+  }
   // A brand-owning entry: the menu shows whichever identity the browser has
   // active there (menuChannel), by default the Google account's own channel.
   const channelId = typeof entry === 'string' ? entry : (entry.menuChannel ?? entry.channel ?? null)
@@ -807,6 +823,59 @@ const withBrand = (channel, brands = [{ channelId: BR[0], pageId: PAGE, name: 'B
   const all = logged.join('\n')
   assert.ok(!all.includes(PAGE), 'pageId logged')
   assert.match(all, /brands=1/)
+}
+
+// A signed-out index in the middle (Google keeps the slot of an account
+// signed out there) does not end the walk: the accounts after it, with
+// their brands, are still found. Seen live on a Mac Firefox, 2026-12-08.
+{
+  reset({ accounts: [CH[0], null, withBrand(CH[1])] })
+  await acc.resolveActiveAccount('connect')
+  const s = acc.getAccountState()
+  assert.deepEqual(
+    s.accounts.map((a) => [a.channelId, a.index, a.pageId, a.parentKey]),
+    [
+      [CH[0], 0, null, null],
+      [CH[1], 2, null, null],
+      [BR[0], 2, PAGE, CH[1]]
+    ]
+  )
+}
+
+// Signed-out indices in a row end the walk: an account past the gap is not
+// asked for.
+{
+  reset({ accounts: [CH[0], null, null, null, CH[1]] })
+  const asked = new Set()
+  const realFetch = h.fetch
+  h.fetch = (endpoint, authUser, activeIndex) => {
+    asked.add(authUser)
+    return realFetch(endpoint, authUser, activeIndex)
+  }
+  try {
+    await acc.resolveActiveAccount('connect')
+  } finally {
+    h.fetch = realFetch
+  }
+  assert.deepEqual(acc.getAccountState().accounts.map((a) => a.channelId), [CH[0]])
+  assert.ok(!asked.has(4), 'stopped after three signed-out indices')
+}
+
+// A signed-in index whose menu has no header (logged_in=1 only) is an
+// account: its identity and brands come from accounts_list.
+{
+  reset({ accounts: [CH[0], withBrand(CH[1], undefined, { headerless: true })] })
+  await acc.resolveActiveAccount('connect')
+  const s = acc.getAccountState()
+  assert.deepEqual(
+    s.accounts.map((a) => [a.channelId, a.index, a.pageId, a.parentKey]),
+    [
+      [CH[0], 0, null, null],
+      [CH[1], 1, null, null],
+      [BR[0], 1, PAGE, CH[1]]
+    ]
+  )
+  assert.equal(s.accounts[1].name, 'Own ' + CH[1].slice(-1))
 }
 
 console.log('accounts-flow: all tests passed')
