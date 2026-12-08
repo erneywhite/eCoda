@@ -48,7 +48,12 @@ const osInfo: Record<OsKey, { name: string; label: string; size: string; icon: s
 const accentize = (s: string) => s.replace(/\|([^|]+)\|/g, '<span class="acc">$1</span>');
 // `путь` в ответах FAQ → <code>. Тексты свои, но экранируем на всякий случай.
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-const rich = (s: string) => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>');
+// [текст](https://…) в ответах → внешняя ссылка; адреса только https.
+const rich = (s: string) =>
+  esc(s)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\[([^\]]+)\]\((https:\/\/[^)\s]+)\)/g, '<a href="$2" rel="noopener">$1</a>');
+const plain = (s: string) => s.replace(/`/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
 
 const geo = EQ_GEOMETRY[lang];
 // 1em в наложении = 16 px кадра. У элементов со своим размером шрифта em считается от него: делим.
@@ -108,7 +113,7 @@ const graph: object[] = [
     mainEntity: t.faq.items.map((f) => ({
       '@type': 'Question',
       name: f.q,
-      acceptedAnswer: { '@type': 'Answer', text: f.a.join(' ').replace(/`/g, '') },
+      acceptedAnswer: { '@type': 'Answer', text: plain(f.a.join(' ')) },
     })),
   },
 ];

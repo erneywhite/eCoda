@@ -279,7 +279,7 @@ export const strings: Record<Lang, Strings> = {
     },
     download: {
       title: 'Download eCoda',
-      lead: 'Free, from GitHub Releases. After installing, pick the browser where you’re signed into YouTube; no passwords needed.',
+      lead: 'Free, from GitHub Releases. After installing, pick the browser where you’re signed into a YouTube account with Premium; no passwords needed.',
       windows: 'Windows 10/11, x64',
       macos: 'macOS 13+, Apple Silicon',
       size: { windows: '~170 MB', macos: '~190 MB' },
@@ -297,6 +297,13 @@ export const strings: Record<Lang, Strings> = {
           a: [
             'eCoda is a client for YouTube. It talks to the same API as the official YT Music app and only plays what’s available in your account.',
             'It is, however, an unofficial client with no connection to YouTube or Google. Use it at your own risk and respect YouTube’s terms.',
+          ],
+        },
+        {
+          q: 'I don’t have YouTube Premium',
+          a: [
+            'For accounts without Premium, YouTube asks third-party apps for an extra proof-of-origin token (PO token) before it hands out audio. eCoda doesn’t generate these tokens, so without Premium tracks usually won’t play or download, and eCoda says so in the error message. For everyday use you need Premium.',
+            'For reference: eCoda gets music through yt-dlp, and yt-dlp picks up its own plugins from the standard plugin folder, eCoda’s copy included. eCoda doesn’t ship, install or support such plugins; what they are and how they work is described in the [yt-dlp documentation](https://github.com/yt-dlp/yt-dlp#plugins).',
           ],
         },
         { q: 'Will there be a mobile version?', a: ['No, the project is desktop-only. Phones already have the official YT Music app, and it works fine.'] },
@@ -515,7 +522,7 @@ export const strings: Record<Lang, Strings> = {
     },
     download: {
       title: 'Скачать eCoda',
-      lead: 'Бесплатно, с GitHub Releases. После установки выбери браузер, в котором ты залогинен на YouTube, пароли вводить не нужно.',
+      lead: 'Бесплатно, с GitHub Releases. После установки выбери браузер, в котором ты залогинен в аккаунт YouTube с Premium, пароли вводить не нужно.',
       windows: 'Windows 10/11, x64',
       macos: 'macOS 13+, Apple Silicon',
       size: { windows: '~170 МБ', macos: '~190 МБ' },
@@ -533,6 +540,13 @@ export const strings: Record<Lang, Strings> = {
           a: [
             'eCoda — клиент к YouTube. Он ходит в тот же API, что и официальный YT Music, и играет только то, что доступно в твоём аккаунте.',
             'При этом клиент неофициальный и с YouTube и Google никак не связан. Используй на свой страх и риск и уважай правила YouTube.',
+          ],
+        },
+        {
+          q: 'У меня нет YouTube Premium',
+          a: [
+            'Для аккаунтов без Premium YouTube требует от сторонних приложений дополнительный токен подтверждения (PO token), прежде чем отдать звук. eCoda такие токены не генерирует, поэтому без Premium треки обычно не играют и не скачиваются, и eCoda прямо пишет об этом в ошибке. Для нормальной работы eCoda нужен Premium.',
+            'Для справки: eCoda получает музыку через yt-dlp, а yt-dlp подхватывает свои плагины из стандартной папки плагинов, в том числе и копия внутри eCoda. eCoda такие плагины не поставляет, не устанавливает и не поддерживает. Что это и как работает, описано в [документации yt-dlp](https://github.com/yt-dlp/yt-dlp#plugins).',
           ],
         },
         { q: 'Будет ли мобильная версия?', a: ['Нет, проект только для десктопа. На телефонах есть официальное приложение YT Music, и оно отлично работает.'] },
