@@ -3493,8 +3493,15 @@
   // auth refresh): account-bound caches are dropped and a response that
   // started before the change is ignored.
   let accountGen = 0
+  // Bumped with every account/channel switch. The playing track's list rows
+  // carry liked flags from the account they were loaded under; after a
+  // switch they're stale until the list is reloaded (playingListLikesGen).
+  let likesGen = $state(0)
+  let playingListLikesGen = $state(0)
+
   function resetAccountCaches(): void {
     accountGen++
+    likesGen++
     likeOverrides = new Map()
     likedMusicIds = new Set()
     setAddablePlaylists(null)
@@ -5398,6 +5405,8 @@
       cursor,
       expiresAt: r.expiresAt ?? null
     }
+    playingListLikesGen = likesGen
+
     playStatus = 'playing'
     // Reset transport state so the UI doesn't briefly show old times. For
     // a deferred-resume start, seed currentTime to the saved position so
@@ -6386,7 +6395,10 @@
       ? false
       : isLiked({
           id: playing.id,
-          liked: playing.sourceList?.find((t) => t.id === playing!.id)?.liked
+          liked:
+            playingListLikesGen === likesGen
+              ? playing.sourceList?.find((t) => t.id === playing!.id)?.liked
+              : undefined
         })
   )
 
@@ -6448,6 +6460,7 @@
     const list = playlistView.tracks
     const old = playing.sourceList
     playing = { ...playing, sourceList: list, cursor: rebaseCursor(list, playing.cursor) }
+    playingListLikesGen = likesGen
     // Skip a link that would close a cycle (A→B then B→A).
     if (old !== playing.sourceList && latestList(playing.sourceList) !== old) listSuccessor.set(old, playing.sourceList)
     shufflePlan = null
