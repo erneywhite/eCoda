@@ -129,7 +129,7 @@ export const strings: Record<Lang, Strings> = {
         'Your YouTube Music library: playlists, Liked Music, albums, subscriptions',
         'Plays added to YouTube history',
         'Similar tracks when a list ends',
-        'Browser profile and YouTube account picker',
+        'Browser profile, YouTube account and brand channel picker',
         'Colours from the album cover',
         'Crossfade 0–12 s',
         '10-band equalizer with presets',
@@ -186,7 +186,7 @@ export const strings: Record<Lang, Strings> = {
       points: [
         { title: 'Similar tracks when a list ends', text: 'Like a YT Music radio. They show up as their own group in the queue.' },
         { title: 'Plays go to your YouTube history', text: 'YT Music recommendations take into account what you played in eCoda. Offline plays wait for the network.' },
-        { title: 'The right account', text: 'Several browser profiles or YouTube accounts? Pick the one with Premium, and it won’t flip between launches.' },
+        { title: 'The right account', text: 'Several browser profiles, YouTube accounts or brand channels? Pick the one you need, and it won’t flip between launches.' },
       ],
       upNext: 'Up next',
       similar: 'Similar tracks',
@@ -323,7 +323,10 @@ export const strings: Record<Lang, Strings> = {
         },
         {
           q: 'My browser has several accounts or profiles',
-          a: ['eCoda shows the list and asks which one to use. The choice is remembered. Change it in Settings → Account.'],
+          a: [
+            'eCoda shows the list and asks which one to use. The choice is remembered. Change it in Settings → Account.',
+            'Brand channels of a Google account are listed right under it: likes, playlists and history then go to the chosen channel, and Premium comes from the Google account.',
+          ],
         },
         {
           q: 'On macOS, Safari doesn’t work',
@@ -372,7 +375,7 @@ export const strings: Record<Lang, Strings> = {
         'Твоя библиотека YouTube Music: плейлисты, «Понравившаяся музыка», альбомы, подписки',
         'Прослушивания в истории YouTube',
         'Похожие треки, когда список закончился',
-        'Выбор профиля браузера и аккаунта YouTube',
+        'Выбор профиля браузера, аккаунта YouTube и канала бренда',
         'Цвета от обложки трека',
         'Кроссфейд 0–12 с',
         '10-полосный эквалайзер с пресетами',
@@ -429,7 +432,7 @@ export const strings: Record<Lang, Strings> = {
       points: [
         { title: 'Похожие треки, когда список кончился', text: 'Как радио в YT Music. В очереди они идут отдельной группой.' },
         { title: 'Прослушивания попадают в историю YouTube', text: 'Рекомендации YT Music учитывают и то, что ты слушал в eCoda. Без интернета прослушивания дождутся сети.' },
-        { title: 'Нужный аккаунт', text: 'Несколько профилей браузера или аккаунтов YouTube? Выбери тот, где Premium, и он не будет скакать между запусками.' },
+        { title: 'Нужный аккаунт', text: 'Несколько профилей браузера, аккаунтов YouTube или каналов бренда? Выбери нужный, и он не будет скакать между запусками.' },
       ],
       upNext: 'Дальше в очереди',
       similar: 'Похожие треки',
@@ -566,7 +569,10 @@ export const strings: Record<Lang, Strings> = {
         },
         {
           q: 'У меня в браузере несколько аккаунтов или профилей',
-          a: ['eCoda покажет список и спросит, какой взять. Выбор запоминается. Поменять его можно в Настройках → Аккаунт.'],
+          a: [
+            'eCoda покажет список и спросит, какой взять. Выбор запоминается. Поменять его можно в Настройках → Аккаунт.',
+            'Если у аккаунта Google есть каналы бренда, они видны прямо под ним: лайки, плейлисты и история тогда идут на выбранный канал, а Premium берётся от аккаунта Google.',
+          ],
         },
         {
           q: 'На macOS не работает Safari',

@@ -8,7 +8,7 @@ import { REPO } from './links';
 export { REPO, KOFI, installerName, assetUrl } from './links';
 
 /** Запасная версия, если сайт собирают вне репозитория. */
-const FALLBACK_VERSION = '1.13.1';
+const FALLBACK_VERSION = '1.15.0';
 
 declare const __APP_VERSION__: string; // подставляет astro.config.mjs из ../package.json
 

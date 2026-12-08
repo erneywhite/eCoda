@@ -29,7 +29,7 @@ eCoda is a free, open-source (AGPL-3.0) desktop client for YouTube Music, an alt
 - Your real YouTube Music library: playlists, Liked Music, albums, subscriptions. Edit playlists with a right-click; likes sync to YouTube.
 - Plays are added to your YouTube history, so YT Music recommendations account for them (can be turned off).
 - When a list ends, continues with similar tracks, like a YT Music radio.
-- Pick the browser profile and YouTube account when there are several (for example, the one with Premium).
+- Pick the browser profile and YouTube account when there are several, brand channels inside one Google account included. With a brand channel, library, likes, playlists and history belong to that channel; Premium comes from its Google account. The choice is remembered between launches.
 - The interface takes its colour from the current track's cover; the blurred cover is the background.
 - Crossfade between tracks, 0 to 12 seconds.
 - 10-band equalizer with presets (Bass, Treble, Vocal, Rock, Pop, Electronic, Jazz, Classical, Hip-Hop) and ±12 dB sliders.
